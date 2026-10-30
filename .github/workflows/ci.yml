@@ -11,6 +11,41 @@ env:
   RUSTFLAGS: -Dwarnings
 
 jobs:
+  cross-process:
+    name: Cross-process integration
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      INSTANCY_INTEGRATION_LOG_DIR: ${{ github.workspace }}/integration-logs
+      INSTANCY_TRACE_DIR: ${{ github.workspace }}/integration-traces
+      RUST_BACKTRACE: 1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Protocol Buffers compiler
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - name: Build node binary
+        run: cargo build -p instancy-integration --bin instancy-test-node
+      - name: Cross-process tests
+        run: cargo test -p instancy-integration -- --test-threads=2
+      - name: Clippy
+        run: cargo clippy -p instancy-integration --all-targets -- -D warnings
+      - name: Formatting
+        run: cargo fmt -p instancy-integration -- --check
+      - name: Upload failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cross-process-diagnostics
+          path: |
+            integration-logs
+            integration-traces
+          if-no-files-found: ignore
+          retention-days: 14
+
   check:
     name: Check & Clippy
     runs-on: ubuntu-latest

@@ -24,6 +24,29 @@ instancy retains the core concepts of timely dataflow — timestamps, frontiers,
 - [Cookbook](./docs/cookbook.md)
 - [Design Docs](./docs/design/README.md)
 
+## Cross-process integration tests
+
+The `instancy-integration` crate starts real node processes over loopback TCP.
+It requires Rust and the Protocol Buffers compiler (`protoc`, required by
+`dactor`): install `protobuf-compiler` on Debian/Ubuntu, `protobuf` with Homebrew
+on macOS, or `protoc` with Chocolatey on Windows. Set `PROTOC` to the compiler
+path if it is not on `PATH`.
+
+```bash
+cargo build -p instancy-integration --bin instancy-test-node
+cargo test -p instancy-integration -- --test-threads=2
+cargo clippy -p instancy-integration --all-targets -- -D warnings
+cargo fmt -p instancy-integration -- --check
+```
+
+Tests use Cargo's `CARGO_BIN_EXE_instancy-test-node` path, including custom target
+directories and release profiles; the coordinator never invokes Cargo.
+Node stdout/stderr are written directly to per-run log files, so diagnostic
+output cannot fill a pipe and block a node. Logs are retained under
+`INSTANCY_INTEGRATION_LOG_DIR` (default: `instancy-integration` in the system
+temporary directory). Failure messages identify the log directory. CI uploads
+these logs and progress traces on failure.
+
 ## Quick Start
 
 Add to your `Cargo.toml`:

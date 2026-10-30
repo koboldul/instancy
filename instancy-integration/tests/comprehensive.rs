@@ -4,10 +4,17 @@
 //! multi-worker, multi-epoch, cancellation, and higher-load dataflow patterns.
 
 use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 
 use instancy_integration::coordinator::TestCoordinator;
 use instancy_integration::protocol::*;
-use serde::de::DeserializeOwned;
+use instancy_integration::test_helpers::{
+    assert_empty_output, assert_records_match, assert_records_subset, collect_routed_records,
+};
+
+fn node_binary() -> &'static Path {
+    Path::new(env!("CARGO_BIN_EXE_instancy-test-node"))
+}
 
 fn make_topology(node_ids: &[&str], workers_per_node: usize) -> SerializableTopology {
     SerializableTopology {
@@ -39,26 +46,6 @@ fn sorted_node_ids(worker_counts: &HashMap<String, usize>) -> Vec<String> {
     node_ids
 }
 
-async fn collect_all_records<T: DeserializeOwned>(
-    coord: &mut TestCoordinator,
-    dataflow_id: &str,
-    worker_counts: &HashMap<String, usize>,
-) -> Vec<(u64, T)> {
-    let mut all_records = Vec::new();
-    for node_id in sorted_node_ids(worker_counts) {
-        for worker_idx in 0..worker_counts[&node_id] {
-            let output = coord
-                .collect_output(&node_id, dataflow_id, worker_idx, "results")
-                .await;
-            for (ts, bytes) in output {
-                let batch: Vec<T> = bincode::deserialize(&bytes).unwrap();
-                all_records.extend(batch.into_iter().map(|item| (ts, item)));
-            }
-        }
-    }
-    all_records
-}
-
 async fn run_exchange_round_trip_case(
     coord: &mut TestCoordinator,
     dataflow_id: &str,
@@ -69,24 +56,27 @@ async fn run_exchange_round_trip_case(
 
     for node_id in sorted_node_ids(worker_counts) {
         for worker_idx in 0..worker_counts[&node_id] {
-            let batch = vec![
+            let mut batch = vec![
                 (next_key, format!("{node_id}-worker-{worker_idx}-record-a")),
                 (
                     next_key + 1,
                     format!("{node_id}-worker-{worker_idx}-record-b"),
                 ),
             ];
-            coord
-                .feed_data(
-                    &node_id,
-                    dataflow_id,
-                    worker_idx,
-                    "data",
-                    0,
-                    bincode::serialize(&batch).unwrap(),
-                )
-                .await;
-            expected.extend(batch);
+            batch.push(batch[0].clone());
+            for timestamp in [0, 1, 5] {
+                coord
+                    .feed_data(
+                        &node_id,
+                        dataflow_id,
+                        worker_idx,
+                        "data",
+                        timestamp,
+                        bincode::serialize(&batch).unwrap(),
+                    )
+                    .await;
+                expected.extend(batch.iter().cloned().map(|record| (timestamp, record)));
+            }
             next_key += 2;
         }
     }
@@ -94,24 +84,19 @@ async fn run_exchange_round_trip_case(
     coord.close_all_inputs(dataflow_id).await;
     coord.wait_for_completion(dataflow_id).await;
 
-    let mut actual: Vec<(u64, String)> = collect_all_records(coord, dataflow_id, worker_counts)
-        .await
-        .into_iter()
-        .map(|(_, item)| item)
-        .collect();
-    actual.sort_by_key(|(key, _)| *key);
-    expected.sort_by_key(|(key, _)| *key);
-
-    assert_eq!(
-        actual, expected,
-        "all exchanged records should be preserved"
+    assert_records_match(
+        collect_routed_records(coord, dataflow_id, worker_counts, |item: &(u64, String)| {
+            item.0
+        })
+        .await,
+        expected,
     );
 }
 
 /// Two-node ExchangeRoundTrip with one worker per node.
 #[tokio::test]
 async fn test_varied_parallelism_1_worker() {
-    let mut coord = TestCoordinator::start(&["node-a", "node-b"], 1).await;
+    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 1).await;
     let topology = make_topology(&["node-a", "node-b"], 1);
 
     let worker_counts = coord
@@ -132,7 +117,7 @@ async fn test_varied_parallelism_1_worker() {
 /// Two-node ExchangeRoundTrip with two workers per node.
 #[tokio::test]
 async fn test_varied_parallelism_2_workers() {
-    let mut coord = TestCoordinator::start(&["node-a", "node-b"], 2).await;
+    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 2).await;
     let topology = make_topology(&["node-a", "node-b"], 2);
 
     let worker_counts = coord
@@ -153,7 +138,7 @@ async fn test_varied_parallelism_2_workers() {
 /// Two-node ExchangeRoundTrip with four workers per node.
 #[tokio::test]
 async fn test_varied_parallelism_4_workers() {
-    let mut coord = TestCoordinator::start(&["node-a", "node-b"], 4).await;
+    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 4).await;
     let topology = make_topology(&["node-a", "node-b"], 4);
 
     let worker_counts = coord
@@ -175,7 +160,7 @@ async fn test_varied_parallelism_4_workers() {
 #[tokio::test]
 async fn test_asymmetric_workers() {
     let nodes = [("node-a", 1usize), ("node-b", 2usize), ("node-c", 4usize)];
-    let mut coord = TestCoordinator::start_asymmetric(&nodes).await;
+    let mut coord = TestCoordinator::start_asymmetric(node_binary(), &nodes).await;
     let topology = make_asymmetric_topology(&nodes);
 
     let worker_counts = coord
@@ -200,7 +185,7 @@ async fn test_asymmetric_workers() {
 /// `x * 2 + 1` before gathering results back.
 #[tokio::test]
 async fn test_staged_fan_out_fan_in() {
-    let mut coord = TestCoordinator::start(&["node-a", "node-b"], 2).await;
+    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 2).await;
     let topology = make_topology(&["node-a", "node-b"], 2);
 
     let worker_counts = coord
@@ -237,18 +222,15 @@ async fn test_staged_fan_out_fan_in() {
     coord.close_all_inputs("df-staged-fan-out-fan-in").await;
     coord.wait_for_completion("df-staged-fan-out-fan-in").await;
 
-    let mut actual: Vec<i64> =
-        collect_all_records(&mut coord, "df-staged-fan-out-fan-in", &worker_counts)
-            .await
-            .into_iter()
-            .map(|(_, item)| item)
-            .collect();
-    actual.sort();
-    expected.sort();
-
-    assert_eq!(
-        actual, expected,
-        "fan-out/fan-in should preserve all transformed values"
+    assert_records_match(
+        collect_routed_records(
+            &mut coord,
+            "df-staged-fan-out-fan-in",
+            &worker_counts,
+            |_: &i64| 0,
+        )
+        .await,
+        expected.into_iter().map(|record| (0, record)).collect(),
     );
     coord.shutdown().await;
 }
@@ -256,7 +238,7 @@ async fn test_staged_fan_out_fan_in() {
 /// Two-node filter + aggregate pipeline with thresholding.
 #[tokio::test]
 async fn test_auto_parallelism_filter_aggregate() {
-    let mut coord = TestCoordinator::start(&["node-a", "node-b"], 2).await;
+    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 2).await;
     let topology = make_topology(&["node-a", "node-b"], 2);
 
     let worker_counts = coord
@@ -296,22 +278,23 @@ async fn test_auto_parallelism_filter_aggregate() {
     coord.close_all_inputs("df-filter-aggregate").await;
     coord.wait_for_completion("df-filter-aggregate").await;
 
-    let actual_values: Vec<i64> =
-        collect_all_records(&mut coord, "df-filter-aggregate", &worker_counts)
-            .await
-            .into_iter()
-            .map(|(_, item)| item)
-            .collect();
-
-    assert!(!actual_values.is_empty(), "aggregate should emit a result");
-    assert_eq!(actual_values.iter().sum::<i64>(), expected_sum);
+    assert_records_match(
+        collect_routed_records(
+            &mut coord,
+            "df-filter-aggregate",
+            &worker_counts,
+            |_: &i64| 0,
+        )
+        .await,
+        vec![(0, expected_sum)],
+    );
     coord.shutdown().await;
 }
 
 /// Two-node multi-epoch aggregation over ten epochs.
 #[tokio::test]
 async fn test_multi_epoch_many_epochs() {
-    let mut coord = TestCoordinator::start(&["node-a", "node-b"], 1).await;
+    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 1).await;
     let topology = make_topology(&["node-a", "node-b"], 1);
 
     let worker_counts = coord
@@ -357,21 +340,28 @@ async fn test_multi_epoch_many_epochs() {
     coord.close_all_inputs("df-multi-epoch-many").await;
     coord.wait_for_completion("df-multi-epoch-many").await;
 
-    let mut actual: BTreeMap<u64, BTreeMap<u64, i64>> = BTreeMap::new();
-    for (ts, (key, value)) in
-        collect_all_records::<(u64, i64)>(&mut coord, "df-multi-epoch-many", &worker_counts).await
-    {
-        *actual.entry(ts).or_default().entry(key).or_default() += value;
-    }
-
-    assert_eq!(actual, expected);
+    assert_records_match(
+        collect_routed_records(
+            &mut coord,
+            "df-multi-epoch-many",
+            &worker_counts,
+            |item: &(u64, i64)| item.0,
+        )
+        .await,
+        expected
+            .into_iter()
+            .flat_map(|(timestamp, values)| {
+                values.into_iter().map(move |record| (timestamp, record))
+            })
+            .collect(),
+    );
     coord.shutdown().await;
 }
 
 /// Two-node delayed aggregation with shifted output epochs.
 #[tokio::test]
 async fn test_delayed_aggregation() {
-    let mut coord = TestCoordinator::start(&["node-a", "node-b"], 1).await;
+    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 1).await;
     let topology = make_topology(&["node-a", "node-b"], 1);
 
     let worker_counts = coord
@@ -406,22 +396,23 @@ async fn test_delayed_aggregation() {
     coord.close_all_inputs("df-delayed-aggregation").await;
     coord.wait_for_completion("df-delayed-aggregation").await;
 
-    let mut actual: BTreeMap<u64, i64> = BTreeMap::new();
-    for (ts, value) in
-        collect_all_records::<i64>(&mut coord, "df-delayed-aggregation", &worker_counts).await
-    {
-        *actual.entry(ts).or_default() += value;
-    }
-
-    let expected = BTreeMap::from([(5u64, 6i64), (6u64, 15i64), (7u64, 15i64)]);
-    assert_eq!(actual, expected);
+    assert_records_match(
+        collect_routed_records(
+            &mut coord,
+            "df-delayed-aggregation",
+            &worker_counts,
+            |_: &i64| 0,
+        )
+        .await,
+        vec![(5u64, 6i64), (6u64, 15i64), (7u64, 15i64)],
+    );
     coord.shutdown().await;
 }
 
 /// Three-node frontier propagation when only one node receives data.
 #[tokio::test]
 async fn test_frontier_stall_recovery() {
-    let mut coord = TestCoordinator::start(&["node-a", "node-b", "node-c"], 1).await;
+    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b", "node-c"], 1).await;
     let topology = make_topology(&["node-a", "node-b", "node-c"], 1);
 
     let worker_counts = coord
@@ -460,17 +451,20 @@ async fn test_frontier_stall_recovery() {
         .wait_for_completion("df-frontier-stall-recovery")
         .await;
 
-    let mut actual: BTreeMap<u64, BTreeMap<u64, i64>> = BTreeMap::new();
-    for (ts, (key, value)) in
-        collect_all_records::<(u64, i64)>(&mut coord, "df-frontier-stall-recovery", &worker_counts)
-            .await
-    {
-        *actual.entry(ts).or_default().entry(key).or_default() += value;
-    }
-
-    assert_eq!(
-        actual, expected,
-        "idle nodes should still advance frontiers and complete"
+    assert_records_match(
+        collect_routed_records(
+            &mut coord,
+            "df-frontier-stall-recovery",
+            &worker_counts,
+            |item: &(u64, i64)| item.0,
+        )
+        .await,
+        expected
+            .into_iter()
+            .flat_map(|(timestamp, values)| {
+                values.into_iter().map(move |record| (timestamp, record))
+            })
+            .collect(),
     );
     coord.shutdown().await;
 }
@@ -478,10 +472,10 @@ async fn test_frontier_stall_recovery() {
 /// ExchangeRoundTrip cancellation after data has been fed.
 #[tokio::test]
 async fn test_cancellation_mid_stream() {
-    let mut coord = TestCoordinator::start(&["node-a", "node-b"], 1).await;
+    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 1).await;
     let topology = make_topology(&["node-a", "node-b"], 1);
 
-    coord
+    let worker_counts = coord
         .setup_and_spawn_dataflow(
             "df-cancellation-mid-stream",
             &topology,
@@ -519,16 +513,30 @@ async fn test_cancellation_mid_stream() {
         .await;
 
     assert!(!success, "cancelled dataflow should report cancellation");
+    assert_records_subset(
+        collect_routed_records(
+            &mut coord,
+            "df-cancellation-mid-stream",
+            &worker_counts,
+            |item: &(u64, String)| item.0,
+        )
+        .await,
+        batch_a
+            .into_iter()
+            .chain(batch_b)
+            .map(|record| (0, record))
+            .collect(),
+    );
     coord.shutdown().await;
 }
 
 /// IterativeExchange cancellation for a non-converging threshold.
 #[tokio::test]
 async fn test_cancellation_iterative() {
-    let mut coord = TestCoordinator::start(&["node-a", "node-b"], 1).await;
+    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 1).await;
     let topology = make_topology(&["node-a", "node-b"], 1);
 
-    coord
+    let worker_counts = coord
         .setup_and_spawn_dataflow(
             "df-cancellation-iterative",
             &topology,
@@ -558,16 +566,15 @@ async fn test_cancellation_iterative() {
         !success,
         "cancelled iterative dataflow should not report success"
     );
+    assert_empty_output(&mut coord, "df-cancellation-iterative", &worker_counts).await;
     coord.shutdown().await;
 }
 
 /// Branch / merge / aggregate correctness across both nodes.
 #[tokio::test]
 async fn test_branch_merge_correctness() {
-    // Use 1 worker per node: the exchange routes all records to a single
-    // worker (hash key 0), so additional workers would be idle and can
-    // cause frontier-stall timeouts in the cross-process reduce.
-    let mut coord = TestCoordinator::start(&["node-a", "node-b"], 1).await;
+    // The final exchange gathers both branches on global worker zero.
+    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 1).await;
     let topology = make_topology(&["node-a", "node-b"], 1);
 
     let worker_counts = coord
@@ -601,25 +608,17 @@ async fn test_branch_merge_correctness() {
     coord.close_all_inputs("df-branch-merge").await;
     coord.wait_for_completion("df-branch-merge").await;
 
-    let actual_values: Vec<i64> =
-        collect_all_records(&mut coord, "df-branch-merge", &worker_counts)
-            .await
-            .into_iter()
-            .map(|(_, item)| item)
-            .collect();
-
-    assert!(
-        !actual_values.is_empty(),
-        "branch/merge should emit a reduced sum"
+    assert_records_match(
+        collect_routed_records(&mut coord, "df-branch-merge", &worker_counts, |_: &i64| 0).await,
+        vec![(0, expected_sum)],
     );
-    assert_eq!(actual_values.iter().sum::<i64>(), expected_sum);
     coord.shutdown().await;
 }
 
 /// IterativeExchange should only emit values that reach the threshold.
 #[tokio::test]
 async fn test_iterative_exchange_convergence() {
-    let mut coord = TestCoordinator::start(&["node-a", "node-b"], 1).await;
+    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 1).await;
     let topology = make_topology(&["node-a", "node-b"], 1);
 
     let worker_counts = coord
@@ -658,29 +657,22 @@ async fn test_iterative_exchange_convergence() {
         .wait_for_completion("df-iterative-exchange-convergence")
         .await;
 
-    let mut actual: Vec<i64> = collect_all_records(
+    let actual = collect_routed_records(
         &mut coord,
         "df-iterative-exchange-convergence",
         &worker_counts,
+        |value: &i64| (*value / 2) as u64,
     )
-    .await
-    .into_iter()
-    .map(|(_, item)| item)
-    .collect();
-    actual.sort();
-
-    let mut expected = vec![112i64, 192, 192];
-    expected.sort();
-
-    assert_eq!(actual, expected);
-    assert!(actual.iter().all(|value| *value >= 100));
+    .await;
+    assert!(actual.iter().all(|(_, value)| *value >= 100));
+    assert_records_match(actual, vec![(0, 112i64), (0, 192), (0, 192)]);
     coord.shutdown().await;
 }
 
 /// Large ExchangeRoundTrip batch across four workers.
 #[tokio::test]
 async fn test_large_batch_exchange() {
-    let mut coord = TestCoordinator::start(&["node-a", "node-b"], 2).await;
+    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 2).await;
     let topology = make_topology(&["node-a", "node-b"], 2);
 
     let worker_counts = coord
@@ -719,24 +711,25 @@ async fn test_large_batch_exchange() {
     coord.close_all_inputs("df-large-batch-exchange").await;
     coord.wait_for_completion("df-large-batch-exchange").await;
 
-    let mut actual: Vec<(u64, String)> =
-        collect_all_records(&mut coord, "df-large-batch-exchange", &worker_counts)
-            .await
-            .into_iter()
-            .map(|(_, item)| item)
-            .collect();
-    actual.sort_by_key(|(key, _)| *key);
-    expected.sort_by_key(|(key, _)| *key);
-
+    let actual = collect_routed_records(
+        &mut coord,
+        "df-large-batch-exchange",
+        &worker_counts,
+        |item: &(u64, String)| item.0,
+    )
+    .await;
     assert_eq!(actual.len(), 10_000);
-    assert_eq!(actual, expected);
+    assert_records_match(
+        actual,
+        expected.into_iter().map(|record| (0, record)).collect(),
+    );
     coord.shutdown().await;
 }
 
 /// DistributedWordCount over multiple epochs.
 #[tokio::test]
 async fn test_many_epochs_word_count() {
-    let mut coord = TestCoordinator::start(&["node-a", "node-b"], 1).await;
+    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 1).await;
     let topology = make_topology(&["node-a", "node-b"], 1);
 
     let worker_counts = coord
@@ -776,16 +769,13 @@ async fn test_many_epochs_word_count() {
     coord.close_all_inputs("df-many-epochs-word-count").await;
     coord.wait_for_completion("df-many-epochs-word-count").await;
 
-    let mut actual: BTreeMap<u64, BTreeMap<String, u64>> = BTreeMap::new();
-    for (ts, (word, count)) in collect_all_records::<(String, u64)>(
+    let actual = collect_routed_records(
         &mut coord,
         "df-many-epochs-word-count",
         &worker_counts,
+        |item: &(String, u64)| instancy::hash::stable_hash(&item.0),
     )
-    .await
-    {
-        *actual.entry(ts).or_default().entry(word).or_default() += count;
-    }
+    .await;
 
     let expected = BTreeMap::from([
         (
@@ -818,6 +808,14 @@ async fn test_many_epochs_word_count() {
         ),
     ]);
 
-    assert_eq!(actual, expected);
+    assert_records_match(
+        actual,
+        expected
+            .into_iter()
+            .flat_map(|(timestamp, values)| {
+                values.into_iter().map(move |record| (timestamp, record))
+            })
+            .collect(),
+    );
     coord.shutdown().await;
 }
