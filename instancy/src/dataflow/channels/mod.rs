@@ -9,7 +9,14 @@ pub mod edge_materializer;
 pub mod envelope;
 pub mod exchange_channel;
 pub mod exchange_message;
-#[cfg(any(test, feature = "test-utils"))]
+#[cfg(any(
+    test,
+    feature = "test-utils",
+    all(
+        feature = "transport",
+        any(debug_assertions, feature = "progress-check")
+    )
+))]
 pub mod mock_network;
 #[cfg(feature = "transport")]
 pub mod network;
@@ -25,5 +32,6 @@ pub use envelope::{ControlSignal, Envelope, Payload};
 pub use pact::{ExchangeFn, PartitionStrategy, Router};
 pub use pushpull::{ChannelPair, Pull, Push};
 pub use spsc::{SpscPull, SpscPush, spsc_channel};
+pub(crate) use tee::NullPush;
 pub use tee::{TeePush, tee_or_single};
 pub use wake::WakeHandle;

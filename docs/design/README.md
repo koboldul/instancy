@@ -7,6 +7,9 @@ This document is the entry point for the instancy design set. It keeps the archi
 - [Execution model](./execution-model.md) — worker pool, logical workers, scheduling, inputs/outputs, load control, and per-stage parallelism.
 - [Communication layer](./communication.md) — intra-process channels, inter-process connections, pooling, shared connection mode, wire protocol, and dataflow isolation.
 - [Progress tracking](./progress-tracking.md) — reachability, frontier computation, notifications, loops, distributed progress exchange, and quiescence.
+- [Progress accounting redesign](./progress-accounting-design.md) — correctness invariants, an inventory of where work can live, candidate designs, and the port-counted progress design with its four-step plan. Approved; steps 1 (the test harness) and 2 (one executor core) are merged, and step 3 is next.
+  - [Decision log](./progress-accounting-decisions.md) — one line per design and plan decision: what, why, and who decided.
+  - [TLA+ models](./tla/README.md) — bounded model checks of the design (TLC), with their results and limits.
 - [Error handling](./error-handling.md) — error hierarchy, propagation, poison handling, panic-removal policy, and no-global-state guarantees for failure handling.
 - [Observability](./observability.md) — metrics, tracing, message envelopes, activation/frontier/transfer timelines, and cluster-level reporting.
 - [Cluster & distributed execution](./cluster.md) — cancellation, startup handshake, coordinator integration, dynamic membership, multi-cluster isolation, and cross-process testing.
@@ -34,7 +37,7 @@ This document is the entry point for the instancy design set. It keeps the archi
 9. **Configurable error policy** — each dataflow specifies whether errors should halt the pipeline or be logged and skipped, giving consumers control over fault tolerance.
 10. **Observability built-in** — per-dataflow CPU time tracking, operator-level metrics, and structured tracing for understanding performance characteristics.
 11. **Checkpointing support** — consumers can add checkpoint operators that persist state at timestamp boundaries, enabling recovery by fast-forwarding input to the stored frontier.
-12. **Per-stage dynamic parallelism** — operators in the same stage share a parallelism level; different stages can have different parallelism. Stage boundaries are auto-inferred from repartition operators (`exchange`, `rebalance`, `gather`, `broadcast`). Each stage×worker runs as an independent `StageExecutor` with inline frontier tracking. Workers only materialize operators for stages they participate in. Cross-stage data flows through boundary exchange channels with embedded frontier updates.
+12. **Per-stage dynamic parallelism** — operators in the same stage share a parallelism level; different stages can have different parallelism. Stage boundaries are auto-inferred from repartition operators (`exchange`, `rebalance`, `gather`, `broadcast`). A physical plan assigns a stage with parallelism `p` to workers `0..p`; each worker runs the uniform `DataflowExecutor` over the operators of its stages, with one progress tracker over the whole graph. Workers only materialize operators for stages they participate in. Cross-stage data flows through boundary exchange channels.
 13. **Dynamic cluster scaling** — nodes can join or leave the cluster at runtime. The hosting application detects membership changes and notifies the runtime via a `ClusterMembership` trait attached to `ClusterTopology`. The library updates the live topology, cancels affected dataflows on node departure, and makes new nodes available to subsequent `spawn_cluster` calls. Already-running dataflows are not repartitioned.
 14. **No global state** — zero static variables, `lazy_static`, or thread-locals. All state is owned by an explicit `RuntimeHandle`. Multiple isolated clusters can coexist in a single process (e.g., interactive vs batch workloads).
 15. **Pluggable task scheduling** — the task queue accepts a `SchedulePolicy` trait that determines dequeue order based on (dataflow priority, task age). Default policy uses priority-with-aging to prevent starvation of low-priority dataflows.
@@ -404,8 +407,8 @@ This section documents the cardinality (how many instances exist) and lifetime (
 
 **Phase 5 — Networking** ✅
 - Required `ConnectionFactory` + default `TcpConnectionFactory`
-- `SharedPeerManager` / `PeerPool` with connection pooling
-- Wire protocol with opt-in CRC32
+- `SharedPeerManager` with a fixed connection pool and pinned, sequenced lanes
+- Wire protocol with CRC32 on every frame
 - Cross-process `exchange`
 - Inter-process progress tracking
 - Transport-agnostic runtime over any `AsyncRead + AsyncWrite` byte stream

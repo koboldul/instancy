@@ -6,6 +6,7 @@
 //! - Dataflow spawn latency
 //! - Stateful operator throughput (unary, reduce)
 //! - Branching (branch + merge) throughput
+//! - Staged exchange (stages with different parallelism) throughput
 //!
 //! **Note:** Each iteration includes graph construction + execution. The
 //! `DataflowBuilder` creates a new graph per iteration because `LogicalDataflow`
@@ -16,7 +17,84 @@ use std::hint::black_box;
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use tokio::runtime::Runtime;
 
-use instancy::{DataflowBuilder, RuntimeConfig, RuntimeHandle, SpawnOptions};
+use instancy::{DataflowBuilder, IoMode, RuntimeConfig, RuntimeHandle, SpawnOptions};
+
+/// Exercises the external input path, including one-element batches where
+/// per-batch validation overhead is least amortized.
+fn bench_input_frontier(c: &mut Criterion) {
+    let tokio_rt = Runtime::new().unwrap();
+    let _guard = tokio_rt.enter();
+    let rt = RuntimeHandle::new(RuntimeConfig {
+        worker_threads: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut group = c.benchmark_group("input_frontier");
+    let batches = 16_384u64;
+    for batch_size in [1, 1024] {
+        let batch = vec![1u64; batch_size];
+        group.throughput(Throughput::Elements(batches * batch_size as u64));
+        for io_mode in [IoMode::Sync, IoMode::Async] {
+            for advance in [false, true] {
+                let backend = if matches!(io_mode, IoMode::Sync) {
+                    "sync"
+                } else {
+                    "async"
+                };
+                let progress = if advance {
+                    "advance_each_batch"
+                } else {
+                    "data_only"
+                };
+                group.bench_function(
+                    BenchmarkId::new(format!("{backend}_{progress}"), batch_size),
+                    |b| {
+                        b.iter(|| {
+                            let builder = DataflowBuilder::<u64>::new("input-frontier");
+                            builder.input::<u64>("data").unwrap().for_each_batch(
+                                "sink",
+                                |_t, data| {
+                                    black_box(data);
+                                },
+                            );
+                            let mut handle = rt
+                                .spawn(
+                                    builder.build().unwrap(),
+                                    SpawnOptions::new().io_mode(io_mode),
+                                )
+                                .unwrap();
+                            match io_mode {
+                                IoMode::Sync => {
+                                    let sender = handle.take_input::<u64>("data").unwrap();
+                                    for time in 0..batches {
+                                        sender.send(time, batch.clone()).unwrap();
+                                        if advance {
+                                            sender.advance_to(time + 1).unwrap();
+                                        }
+                                    }
+                                    drop(sender);
+                                    handle.join_blocking().unwrap();
+                                }
+                                IoMode::Async => tokio_rt.block_on(async {
+                                    let sender = handle.take_async_input::<u64>("data").unwrap();
+                                    for time in 0..batches {
+                                        sender.send(time, batch.clone()).await.unwrap();
+                                        if advance {
+                                            sender.advance_to(time + 1).await.unwrap();
+                                        }
+                                    }
+                                    drop(sender);
+                                    handle.join().await.unwrap();
+                                }),
+                            }
+                        });
+                    },
+                );
+            }
+        }
+    }
+    group.finish();
+}
 
 /// Cap worker threads at the machine's available parallelism to avoid
 /// oversubscription noise in benchmarks.
@@ -443,13 +521,99 @@ fn bench_worker_scaling(c: &mut Criterion) {
     group.finish();
 }
 
+// ---------------------------------------------------------------------------
+// Staged exchange: stages with different parallelism
+// ---------------------------------------------------------------------------
+
+/// An input on 2 workers feeding a stage of 4 workers through `exchange_to`:
+/// the per-stage parallelism path. Every run checks that every record was
+/// delivered.
+fn bench_staged_exchange(c: &mut Criterion) {
+    let rt_tokio = Runtime::new().unwrap();
+    let _guard = rt_tokio.enter();
+
+    let instancy_rt = RuntimeHandle::new(RuntimeConfig {
+        worker_threads: max_workers().min(4),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let mut group = c.benchmark_group("staged_exchange");
+    let input_workers = 2usize;
+    let batch_size = 1024usize;
+
+    for &element_count in &[10_000u64, 100_000] {
+        group.throughput(Throughput::Elements(element_count));
+        group.bench_with_input(
+            BenchmarkId::new("input_2_to_4", element_count),
+            &element_count,
+            |b, &count| {
+                b.iter(|| {
+                    let mut multi = instancy_rt
+                        .spawn_multi(
+                            "bench-staged",
+                            input_workers,
+                            |builder: &mut DataflowBuilder<u64>| {
+                                builder
+                                    .input::<i64>("in")?
+                                    .map("inc", |_t, x| x + 1)
+                                    .exchange_to("to-4", 4, |v: &i64| *v as u64)?
+                                    .map("double", |_t, x| x * 2)
+                                    .output("out")?;
+                                Ok(())
+                            },
+                            SpawnOptions::default(),
+                        )
+                        .unwrap();
+                    let collectors: Vec<_> = multi
+                        .take_all_outputs::<i64>("out")
+                        .unwrap()
+                        .into_iter()
+                        .map(|receiver| {
+                            std::thread::spawn(move || {
+                                let mut records = 0usize;
+                                while let Some(event) = receiver.recv() {
+                                    if let instancy::dataflow::OutputEvent::Data { data, .. } =
+                                        event
+                                    {
+                                        records += data.len();
+                                    }
+                                }
+                                records
+                            })
+                        })
+                        .collect();
+                    let mut senders = multi.take_all_inputs::<i64>("in").unwrap();
+                    senders.truncate(input_workers);
+                    let per_worker = count as usize / input_workers;
+                    for (w, sender) in senders.iter().enumerate() {
+                        let start = (w * per_worker) as i64;
+                        let values: Vec<i64> = (start..start + per_worker as i64).collect();
+                        for batch in values.chunks(batch_size) {
+                            sender.send(0, batch.to_vec()).unwrap();
+                        }
+                    }
+                    drop(senders);
+                    multi.join_blocking().unwrap();
+                    let delivered: usize = collectors.into_iter().map(|c| c.join().unwrap()).sum();
+                    assert_eq!(delivered, per_worker * input_workers, "records lost");
+                });
+            },
+        );
+    }
+
+    group.finish();
+}
+
 criterion_group!(
     benches,
+    bench_input_frontier,
     bench_pipeline_throughput,
     bench_exchange_throughput,
     bench_spawn_latency,
     bench_stateful_operator,
     bench_branching,
     bench_worker_scaling,
+    bench_staged_exchange,
 );
 criterion_main!(benches);

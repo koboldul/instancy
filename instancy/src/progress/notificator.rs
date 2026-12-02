@@ -5,10 +5,18 @@
 //! (meaning no more data at that time can arrive), the notification becomes
 //! "ready" and can be delivered to the operator on its next activation.
 //!
-//! Notifications are **capability-backed**: operators request notification by
-//! providing a capability (or a time derived from a capability they hold).
-//! This ensures that only timestamps the operator legitimately participates in
-//! can be requested.
+//! Notifications are **capability-backed** at the operator level:
+//! [`NotifyContext::notify_at`](crate::dataflow::operators::handles::NotifyContext::notify_at)
+//! holds an output capability for every requested time and rejects times the
+//! operator cannot legitimately hold (times the input frontier has already
+//! passed and that are not covered by a held capability or a pending input
+//! batch). The `Notificator` itself is the low-level bookkeeping primitive and
+//! performs no such validation.
+//!
+//! Fired notifications are delivered in timestamp order (`Ord`, a linear
+//! extension of the partial order), so an operator that carries state across
+//! times (e.g. a running total) observes completed times in order even when
+//! several complete in the same frontier update.
 //!
 //! # Usage Pattern
 //!
@@ -22,7 +30,7 @@
 //! }
 //! ```
 
-use std::collections::VecDeque;
+use std::collections::BTreeSet;
 
 use crate::progress::frontier::Antichain;
 use crate::progress::timestamp::Timestamp;
@@ -66,9 +74,10 @@ impl<T: Timestamp> FiredNotification<T> {
 /// a timestamp is complete only when ALL inputs have advanced past it.
 pub struct Notificator<T: Timestamp> {
     /// Timestamps at which notifications have been requested (pending delivery).
-    pending: Vec<T>,
-    /// Notifications that have fired and await consumption by the operator.
-    ready: VecDeque<FiredNotification<T>>,
+    pending: BTreeSet<T>,
+    /// Times whose notifications have fired and await consumption by the
+    /// operator, in `Ord` order.
+    ready: BTreeSet<T>,
     /// Current input frontier (meet of all input port frontiers for this operator).
     frontier: Antichain<T>,
 }
@@ -80,8 +89,8 @@ impl<T: Timestamp> Notificator<T> {
     /// for a freshly started dataflow.
     pub fn new(initial_frontier: Antichain<T>) -> Self {
         Self {
-            pending: Vec::new(),
-            ready: VecDeque::new(),
+            pending: BTreeSet::new(),
+            ready: BTreeSet::new(),
             frontier: initial_frontier,
         }
     }
@@ -94,28 +103,26 @@ impl<T: Timestamp> Notificator<T> {
     /// If the frontier has ALREADY advanced past `time`, the notification is
     /// immediately ready (will be returned on the next `next()` call).
     ///
-    /// Duplicate requests for the same timestamp are coalesced.
+    /// Duplicate requests for the same timestamp are coalesced. O(log n) in
+    /// the number of pending and ready notifications.
     pub fn notify_at(&mut self, time: T) {
-        // Check if already pending or ready
-        if self.pending.iter().any(|t| t == &time) {
+        if self.pending.contains(&time) || self.ready.contains(&time) {
             return;
         }
-        if self.ready.iter().any(|n| n.time == time) {
-            return;
-        }
-
         // If frontier already past this time, fire immediately
         if !self.frontier.less_equal(&time) {
-            self.ready.push_back(FiredNotification { time });
+            self.ready.insert(time);
         } else {
-            self.pending.push(time);
+            self.pending.insert(time);
         }
     }
 
     /// Returns the next ready notification, or `None` if no notifications have fired.
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Option<FiredNotification<T>> {
-        self.ready.pop_front()
+        self.ready
+            .pop_first()
+            .map(|time| FiredNotification { time })
     }
 
     /// Returns true if there are ready notifications waiting to be consumed.
@@ -137,23 +144,30 @@ impl<T: Timestamp> Notificator<T> {
     ///
     /// Called by the executor after progress propagation. Returns the number
     /// of newly fired notifications.
+    ///
+    /// Ready notifications are delivered in timestamp order (`Ord`, which the
+    /// [`Timestamp`] contract requires to be a linear extension of the partial
+    /// order), regardless of the order in which they were requested or fired.
     pub fn update_frontier(&mut self, new_frontier: &Antichain<T>) -> usize {
         self.frontier = new_frontier.clone();
 
-        let mut fired = 0;
-        // Drain pending notifications that are now past the frontier
-        let mut i = 0;
-        while i < self.pending.len() {
-            if !self.frontier.less_equal(&self.pending[i]) {
-                let time = self.pending.swap_remove(i);
-                self.ready.push_back(FiredNotification { time });
-                fired += 1;
-                // Don't increment i — swap_remove moved last element to i
+        let frontier = &self.frontier;
+        let mut fired: Vec<T> = Vec::new();
+        self.pending.retain(|time| {
+            if frontier.less_equal(time) {
+                true
             } else {
-                i += 1;
+                fired.push(time.clone());
+                false
             }
-        }
-        fired
+        });
+        debug_assert!(
+            fired.windows(2).all(|w| !w[1].less_than(&w[0])),
+            "Timestamp Ord must be a linear extension of PartialOrder: {fired:?}"
+        );
+        let count = fired.len();
+        self.ready.extend(fired);
+        count
     }
 
     /// Returns the current frontier known to this notificator.
@@ -174,6 +188,7 @@ impl<T: Timestamp> Notificator<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::order::PartialOrder;
 
     #[test]
     fn notify_at_fires_when_frontier_advances() {
@@ -304,5 +319,104 @@ mod tests {
 
         notificator.next();
         assert!(notificator.is_empty());
+    }
+
+    fn drain_times<T: Timestamp>(n: &mut Notificator<T>) -> Vec<T> {
+        std::iter::from_fn(|| n.next().map(FiredNotification::into_time)).collect()
+    }
+
+    #[test]
+    fn batch_fires_in_timestamp_order() {
+        let mut n = Notificator::new(Antichain::from_elem(0u64));
+        for t in [7u64, 3, 9, 5, 1, 8] {
+            n.notify_at(t);
+        }
+        assert_eq!(n.update_frontier(&Antichain::from_elem(10)), 6);
+        assert_eq!(drain_times(&mut n), vec![1, 3, 5, 7, 8, 9]);
+    }
+
+    #[test]
+    fn product_times_fire_in_a_linear_extension_of_the_partial_order() {
+        use crate::order::Product;
+        let mut n = Notificator::new(Antichain::from_elem(Product::new(0u64, 0u32)));
+        let times = [
+            Product::new(1u64, 0u32),
+            Product::new(0, 3),
+            Product::new(0, 1),
+            Product::new(1, 2),
+            Product::new(0, 2),
+            Product::new(2, 0),
+        ];
+        for t in times {
+            n.notify_at(t);
+        }
+        n.update_frontier(&Antichain::new());
+        let got = drain_times(&mut n);
+        assert_eq!(got.len(), times.len());
+        for i in 0..got.len() {
+            for j in i + 1..got.len() {
+                assert!(
+                    !got[j].less_than(&got[i]),
+                    "{:?} delivered before {:?}: {got:?}",
+                    got[i],
+                    got[j]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn newly_fired_times_merge_ahead_of_unconsumed_later_times() {
+        use crate::order::Product;
+        // (0,5) fires first and is left unconsumed; then (1,0) and (0,7) fire.
+        let mut n = Notificator::new(Antichain::from_elem(Product::new(0u64, 0u32)));
+        n.notify_at(Product::new(0, 5));
+        n.notify_at(Product::new(0, 7));
+        n.notify_at(Product::new(1, 0));
+        n.update_frontier(&Antichain::from_elem_iter([
+            Product::new(0, 6),
+            Product::new(1, 0),
+        ]));
+        assert_eq!(n.ready_count(), 1);
+        n.update_frontier(&Antichain::new());
+        assert_eq!(
+            drain_times(&mut n),
+            vec![Product::new(0, 5), Product::new(0, 7), Product::new(1, 0)]
+        );
+    }
+
+    #[test]
+    fn immediately_fired_request_is_ordered_among_ready_notifications() {
+        let mut n = Notificator::new(Antichain::from_elem(0u64));
+        n.notify_at(4);
+        n.notify_at(8);
+        n.update_frontier(&Antichain::from_elem(10));
+        // Already complete: fires immediately and must be delivered first.
+        n.notify_at(2);
+        assert_eq!(drain_times(&mut n), vec![2, 4, 8]);
+    }
+
+    /// Requests in any order, repeated, delivered once each in time order,
+    /// whether they were pending or already ready.
+    #[test]
+    fn duplicate_requests_coalesce_and_deliver_in_order() {
+        let mut n = Notificator::new(Antichain::from_elem(10u64));
+        for t in (0..20u64).rev().chain(0..20) {
+            n.notify_at(t);
+        }
+        // 0..10 fired at once (the frontier is past them); 10..20 pend.
+        assert_eq!(n.ready_count(), 10);
+        assert_eq!(n.pending_count(), 10);
+        n.update_frontier(&Antichain::from_elem(15));
+        n.notify_at(12);
+        n.notify_at(17);
+        let fired: Vec<u64> =
+            std::iter::from_fn(|| n.next().map(FiredNotification::into_time)).collect();
+        assert_eq!(fired, (0..15).collect::<Vec<_>>());
+        n.update_frontier(&Antichain::new());
+        let fired: Vec<u64> =
+            std::iter::from_fn(|| n.next().map(FiredNotification::into_time)).collect();
+        assert_eq!(fired, (15..20).collect::<Vec<_>>());
+        assert!(n.is_empty());
     }
 }

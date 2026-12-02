@@ -47,12 +47,25 @@
 // Inherent to the trait-object-heavy dataflow design (Push/Pull/Codec generics).
 #![allow(clippy::type_complexity)]
 
+/// Compiles its statements only into builds with the progress trace
+/// recorder (`debug_assertions`, `progress-check` or `test-utils`; see
+/// `progress::trace`).
+macro_rules! traced {
+    ($($body:tt)*) => {
+        #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
+        {
+            $($body)*
+        }
+    };
+}
+
 pub mod cancellation;
 pub mod communication;
 pub mod dataflow;
 pub mod error;
 pub mod execute;
 pub(crate) mod executor_task;
+pub mod hash;
 pub mod metrics;
 pub mod order;
 pub mod progress;

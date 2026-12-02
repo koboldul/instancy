@@ -85,14 +85,8 @@ pub enum ClusterTransport {
     /// Dedicated mode: one `TransportSession` per dataflow, one connection per peer.
     Dedicated(Arc<TransportSession>),
     /// Shared mode: lightweight handle into `SharedPeerManager`s shared across dataflows.
-    ///
-    /// Error receivers are stored separately (not behind the Arc) so they can be
-    /// taken even after the transport Arc is cloned to materializers.
     Shared {
         session: Arc<SharedTransportSession>,
-        error_receivers: Option<
-            HashMap<String, tokio_mpsc::Receiver<crate::communication::transport::TransportError>>,
-        >,
     },
 }
 
@@ -148,22 +142,15 @@ impl ClusterTransport {
         }
     }
 
-    /// Take per-peer error receivers (shared mode only).
+    /// Largest frame payload this transport can carry.
     ///
-    /// Returns `None` for dedicated mode (failures surface via channel closure).
-    /// For shared mode, returns error receivers that emit `TransportError` on
-    /// connection failures or reorder timeouts. Can only be called once — subsequent
-    /// calls return `None`.
-    pub fn take_error_receivers(
-        &mut self,
-    ) -> Option<
-        HashMap<String, tokio_mpsc::Receiver<crate::communication::transport::TransportError>>,
-    > {
+    /// Shared connections prefix every payload frame with an 8-byte sequence
+    /// number, which counts against the frame size limit.
+    pub fn max_payload_len(&self) -> usize {
+        use crate::communication::codec::MAX_MESSAGE_SIZE;
         match self {
-            Self::Dedicated(_) => None,
-            Self::Shared {
-                error_receivers, ..
-            } => error_receivers.take(),
+            Self::Dedicated(_) => MAX_MESSAGE_SIZE,
+            Self::Shared { .. } => MAX_MESSAGE_SIZE - 8,
         }
     }
 }

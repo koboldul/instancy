@@ -7,7 +7,12 @@ instancy treats failures as dataflow-level events instead of process-wide panics
 ## Error Patterns
 
 ### Recover from operator panics instead of crashing the process
-Turn panics into `join_blocking()` errors with `catch_panics(true)`.
+An operator panic never crashes the process or the shared worker pool: the
+dataflow fails with `Error::OperatorPanic` (naming the operator), its executor
+is torn down, and every `InputSender` / `OutputReceiver` of that dataflow is
+released (sends fail with `ChannelClosed`, receivers see end-of-stream).
+`catch_panics(true)` additionally catches the panic at the operator boundary,
+so the executor fails through its regular error path.
 
 ```rust
 use instancy::{DataflowBuilder, RuntimeConfig, RuntimeHandle, SpawnOptions};
@@ -105,6 +110,20 @@ handle.join_blocking().unwrap();
 
 This is useful when you want to stop a long-running or streaming dataflow without affecting others on the same runtime.
 
+#### Cancelling a Worker in a Multi-Worker Dataflow
+
+Worker handles are not independently removable participants. If
+`multi.worker_mut(i).cancel()` makes that worker complete with
+`Err(Error::Cancelled { .. })`, its completion cancels sibling workers in the
+same dataflow, even before the aggregate join is polled. This prevents dependent
+workers from continuing to wait for a participant that has stopped.
+
+When the shared dataflow token was not already cancelled, this propagation
+records `CancellationReason::WorkerFailed`; the initiating worker retains its
+own cancellation reason. First-cancellation-wins applies to each token, not to
+one global reason across the token hierarchy. Prefer `multi.cancel()` to request
+cancellation of the entire computation. Unrelated dataflows are unaffected.
+
 #### Cancelling All Dataflows (Runtime Shutdown)
 
 To shut down every dataflow on a runtime at once:
@@ -170,12 +189,14 @@ The built-in reason variants are:
 |---------|-----------|
 | `UserRequested` | Default for `cancel()` — the caller explicitly requested cancellation |
 | `RuntimeShutdown` | The runtime is shutting down (`RuntimeHandle` dropped or `shutdown()` called) |
-| `NetworkError(String)` | A network-level error caused cancellation (TCP disconnect, transport failure) |
+| `NetworkError(String)` | A network-level error caused cancellation (TCP disconnect, transport failure). In a cluster, a link to a peer that ends without its clean end-of-stream, or carries a corrupt or unexpected frame, fails the dataflow with this reason on the detecting node; its peers receive it as `PeerCancelled` |
 | `WorkerFailed(String)` | A sibling worker failed, causing cascading cancellation |
 | `HandleDropped` | The `SpawnedDataflow` handle was dropped without calling `join()` |
 | `OperatorError(String)` | An operator produced an error that caused the dataflow to be cancelled |
 
 Reasons follow **first-cancel-wins** semantics: if a token is cancelled multiple times, only the first reason is recorded. Child tokens inherit their parent's reason.
+
+A cluster dataflow never reports success with data missing: a node whose worker completed successfully but then received data it should have processed, or that received corrupt traffic from a peer, returns `Err(CommunicationError::DataLoss { .. })` from its join, and pushing records to a peer that has already finished fails the same way. A batch too large for one transport frame fails the pushing operator with `CommunicationError::FrameTooLarge`.
 
 ### Graceful Drain on Cancellation
 
@@ -193,12 +214,22 @@ let handle = rt.spawn(dataflow, opts).unwrap();
 
 When cancellation is triggered with drain enabled:
 
-1. **External inputs are closed** — no new data is accepted.
+1. **External inputs are closed** — no new data is accepted: `send()` and `advance_to()` return `Err(ChannelClosed)` and `source_async` producers are stopped. Every send that already returned `Ok` is still processed, and the drain does not wait for callers to drop their senders.
 2. **In-flight data continues flowing** through operators normally.
 3. **If all operators complete** within the timeout, the dataflow returns successfully (`Ok`).
 4. **If the timeout expires**, the dataflow returns `Err(Cancelled)` with the original reason.
 
+Cancellation caused by a failure (an operator error, a failed sibling worker, a lost peer) never drains — the computation can no longer succeed, so it stops immediately. A sibling failure reported while a drain is in progress ends that drain at once.
+
 This is useful for ETL pipelines, streaming aggregations, or any workflow where partial results are worse than slightly delayed shutdown.
+
+### Dropped output receivers
+
+Dropping an `OutputReceiver` / `AsyncOutputReceiver` (or never taking one before `join()`) abandons that output port. The dataflow keeps running and discards the port's output; it never blocks upstream operators or input senders, and it completes normally once its inputs close.
+
+### Dropping the runtime
+
+Dropping a `RuntimeHandle` cancels its dataflows with `RuntimeShutdown`. Once its worker threads stop, any dataflow that has not finished (including one still draining) is torn down: its channels close and its completion resolves to `Err(Cancelled { reason: Some(RuntimeShutdown) })`. Call `shutdown_async().await` first to let drains finish.
 
 ## Multi-Worker Failure Propagation
 
@@ -227,8 +258,20 @@ When worker 2's `process` operator panics, instancy:
 2. Cancels the shared dataflow `CancellationToken`.
 3. All other workers see `Err(Cancelled)` on their next sweep and exit.
 
-The `join_blocking()` call returns the first error, with full operator and
-worker context attached.
+An executor failure signals its execution's cancellation token before publishing
+the result. This stops async source producers and sibling workers without
+requiring a caller to poll the aggregate join. Cluster failures also trigger the
+existing best-effort peer cancellation protocol, including nodes with one worker.
+The shared runtime and unrelated dataflows are not cancelled. Cleanup remains
+cooperative: a producer or operator that blocks without yielding cannot be
+preempted, and the completion result does not wait for every source-pump thread
+to exit.
+
+Multi-worker completion observes all workers rather than waiting in worker-index
+order, cancels unresolved siblings on error, and drains their completions.
+It returns the first observed non-cancellation error when available, preserving
+the originating operator/worker context instead of a sibling's cancellation.
+This applies to `join_blocking()`, `join().wait()`, and `join().await`.
 
 ## Graceful Shutdown Recipes
 
@@ -259,7 +302,7 @@ assert!(result.is_ok()); // Data flowed through before shutdown.
 ```
 
 ### Detect drain timeout vs normal completion
-When the drain timeout expires (e.g., input stays open), the result is `Err(Cancelled)`.
+When the drain timeout expires (e.g., a stalled consumer keeps the backlog from draining), the result is `Err(Cancelled)`.
 
 ```rust
 use std::time::Duration;
@@ -274,12 +317,17 @@ let dataflow = builder.build().unwrap();
 let opts = SpawnOptions::new().drain_on_cancel(Duration::from_millis(100));
 let mut handle = rt.spawn(dataflow, opts).unwrap();
 
-// Keep sender alive — dataflow can't finish draining.
-let _sender = handle.take_input::<i32>("data").unwrap();
+let sender = handle.take_input::<i32>("data").unwrap();
+// Hold the receiver without reading: the accepted backlog cannot drain.
+let _stalled = handle.take_output::<i32>("out").unwrap();
+for x in 0..1_000 {
+    sender.send(0, vec![x]).unwrap();
+}
 
 handle.cancel();
 let result = handle.join_blocking();
 assert!(result.is_err()); // Drain timed out → Cancelled.
+assert!(sender.send(0, vec![0]).is_err()); // The drain closed the input.
 ```
 
 ## Troubleshooting Completion

@@ -12,6 +12,8 @@ pub mod codec;
 pub mod connection;
 pub(crate) mod control_protocol;
 pub mod interprocess;
+#[cfg(feature = "transport")]
+pub(crate) mod peer_link;
 pub(crate) mod probing;
 pub mod progress_exchange;
 pub mod remote_push;
@@ -38,20 +40,23 @@ pub use interprocess::{
 };
 pub use probing::{
     PROBE_MESSAGE_SIZE, PROBE_REPLY_TYPE, PROBE_REQUEST_TYPE, ProbeCounter, ProbeKind,
-    ProbeMessage, ProbeTimestamp, ScalingDriver, ScalingEvent,
+    ProbeMessage, ProbeTimestamp, RttProber,
 };
 pub use progress_exchange::{PeerProgressSender, ProgressExchange, ProgressExchangeConfig};
 pub use remote_push::{FrameReceiver, FrameSender, OutboundFrame, RemotePush, RemotePushConfig};
 pub use sequencing::{
-    BufferOverflow, InsertResult, ReorderBuffer, ReorderError, SEQUENCED_HEADER_SIZE,
-    SequenceCounter, SequencedFrame, decode_sequenced_header, encode_sequenced_header,
+    SEQUENCED_HEADER_SIZE, SequenceCounter, SequencedFrame, decode_sequenced_header,
+    encode_sequenced_header,
 };
 pub use session::{ChannelInfo, DataflowSession, DataflowSessionBuilder, SharedSession};
 pub use shared_pool::{
-    ConnectionMetrics, ConnectionMode, ConnectionSnapshot, PeerPool, RttTracker, ScalingDecision,
-    SharedConnectionConfig,
+    ConnectionMetrics, ConnectionMode, ConnectionSnapshot, RttTracker, SharedConnectionConfig,
 };
 pub use transport::{Frame, TransportError};
+
+/// Version of the cluster wire protocol spoken by this build; nodes reject
+/// peers that speak a different version during the cluster handshake.
+pub use control_protocol::PROTOCOL_VERSION as CLUSTER_PROTOCOL_VERSION;
 
 #[cfg(feature = "transport")]
 pub use transport::{
@@ -61,8 +66,9 @@ pub use transport::{
 
 #[cfg(feature = "transport")]
 pub use transport_session::{
-    CONTROL_CHANNEL_ID, ChannelRegistration, PROGRESS_CHANNEL_BASE, PeerConnection,
-    TransportSession,
+    CHANNEL_NAMESPACE_SIZE, CONTROL_CHANNEL_ID, ChannelRegistration, DATA_CHANNEL_BASE, Delivery,
+    PROGRESS_CHANNEL_BASE, PeerConnection, PeerIoEvent, PeerIoNotice, RESERVED_CHANNEL_BASE,
+    TransportSession, data_channel_id, progress_channel_id,
 };
 
 #[cfg(feature = "transport")]

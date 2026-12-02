@@ -55,7 +55,10 @@ pub enum Error {
 
     /// An operator panicked during activation.
     ///
-    /// Only returned when `catch_panics` is enabled in `ExecutorConfig`.
+    /// With `catch_panics` enabled the panic is caught at the operator
+    /// boundary; otherwise the runtime contains it at the executor boundary
+    /// and tears the dataflow down. Either way a dataflow run by the runtime
+    /// reports the panic through this variant.
     #[error("Operator '{operator}' panicked{}: {message}",
         worker_index.map(|w| format!(" (worker {w})")).unwrap_or_default())]
     OperatorPanic {
@@ -161,6 +164,16 @@ impl Error {
             },
         }
     }
+
+    pub(crate) fn is_cancellation(&self) -> bool {
+        match self {
+            Self::Cancelled { .. } => true,
+            Self::Operator { source, .. } => source
+                .downcast_ref::<Self>()
+                .is_some_and(Self::is_cancellation),
+            _ => false,
+        }
+    }
 }
 
 /// A convenience type alias for `Result<T, Error>`.
@@ -169,6 +182,16 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// Errors from the progress-tracking subsystem.
 #[derive(Debug, thiserror::Error)]
 pub enum ProgressError {
+    /// An external input batch violates its committed inclusive frontier.
+    #[error("input time {time} is not at or beyond committed frontier {frontier}")]
+    InputTimeBeforeFrontier { time: String, frontier: String },
+
+    /// An external input frontier moved backwards or to an incomparable time.
+    #[error(
+        "cannot advance input frontier from {from} to {to}: new time is not at or beyond the frontier"
+    )]
+    InvalidInputFrontier { from: String, to: String },
+
     /// Attempted to delay/downgrade a capability to a time that is not `>=` the current time.
     #[error("cannot advance capability from {from} to {to}: new time is not >= current time")]
     TimeNotAdvanced { from: String, to: String },
@@ -176,6 +199,37 @@ pub enum ProgressError {
     /// No capability in the set dominates the requested time.
     #[error("no capability in set dominates time {time}")]
     NoDominatingCapability { time: String },
+
+    /// An error envelope reached an operator input. Error envelopes are
+    /// fatal on every transport: the operator fails the dataflow.
+    #[error("operator input received an error from '{source_operator}': {message}")]
+    UpstreamError {
+        source_operator: String,
+        message: String,
+    },
+
+    /// An operator emitted output, or acquired or downgraded a capability,
+    /// at a time nothing justifies (V3): no capability it held when its
+    /// logic was called, and no input it consumed in that call, is at or
+    /// before the time. Output at such a time could arrive behind a
+    /// frontier that already passed it (late data). Hold the work with
+    /// `retain` (or `notify_at`) to emit it in a later call.
+    #[error(
+        "unjustified {what}: nothing held or consumed in this call is at or before it \
+         (justified: {justified})"
+    )]
+    Unjustified { what: String, justified: String },
+
+    /// A record reached an operator instance that had already shut down
+    /// (S3: it would be silently dropped).
+    #[error("operator '{operator}' received a record at {time} after it shut down")]
+    RecordAfterShutdown { operator: String, time: String },
+
+    /// After every worker's seal was applied, this worker's view still held
+    /// non-zero counts in its scope: an accounting bug (a leaked `+n`, or a
+    /// `-n` without its `+n`).
+    #[error("progress residual at completion: {residual}")]
+    Residual { residual: String },
 }
 
 /// Errors related to cluster topology management.
@@ -257,11 +311,34 @@ pub enum CommunicationError {
     #[error("Control protocol error: {0}")]
     Protocol(#[from] crate::communication::control_protocol::ControlProtocolError),
 
+    /// A transport-layer error (framing, channel registration, connection).
+    #[error("Transport error: {0}")]
+    Transport(#[from] crate::communication::transport::TransportError),
+
     #[error("Invalid configuration: {0}")]
     InvalidConfig(String),
 
     #[error("Setup error: {0}")]
     InvalidSetup(String),
+
+    /// Data sent over a cluster link was lost: it was sent to, or arrived
+    /// at, a node whose receiving operators had already finished, or a peer
+    /// sent traffic that could not be decoded. The dataflow fails instead of
+    /// returning an incomplete result.
+    #[cfg(feature = "transport")]
+    #[error("data lost on the link to peer {peer_id}: {detail}")]
+    DataLoss { peer_id: String, detail: String },
+
+    /// An outbound frame exceeds the transport's frame size limit.
+    #[error(
+        "frame of {size} bytes on channel {channel_id} to peer {peer_id} exceeds the transport limit of {max} bytes"
+    )]
+    FrameTooLarge {
+        peer_id: String,
+        channel_id: u64,
+        size: usize,
+        max: usize,
+    },
 }
 
 /// Extension trait to convert `PoisonError` into `Error`.

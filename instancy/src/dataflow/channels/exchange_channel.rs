@@ -59,7 +59,6 @@ use crate::error::{DataflowError, Error, Result};
 #[cfg(test)]
 use crate::progress::frontier::Antichain;
 use crate::progress::mutable_antichain::MutableAntichain;
-use crate::progress::operate::ProgressReporter;
 use crate::progress::timestamp::Timestamp;
 
 // ---------------------------------------------------------------------------
@@ -294,6 +293,16 @@ impl<T: Timestamp, D: Send + 'static> ExchangeChannelSet<T, D> {
 /// the exchange hash function. After pushing, wakes the target worker's
 /// executor via `SharedWakeRegistry`.
 ///
+/// # Backpressure
+///
+/// `try_push` hands each target its sub-batch independently, so some targets
+/// may accept theirs while another pushes back (a remote target's capacity is
+/// only known by trying). The caller gets the original envelope back and must
+/// retry it unchanged; the retry delivers only the sub-batches still owed,
+/// from the partition computed on the first attempt. Each record therefore
+/// reaches its target exactly once, and each delivered sub-batch is accounted
+/// in flight exactly once.
+///
 /// # Transport independence
 ///
 /// Holds `Vec<Box<dyn Push<T, D>>>` — the concrete transport per target
@@ -312,16 +321,22 @@ pub struct ExchangePush<T: Timestamp, D: Send + 'static> {
     wakes: Arc<SharedWakeRegistry>,
     /// Whether this push endpoint has been closed.
     closed: bool,
-    /// Reusable per-target buckets to avoid allocation on every push.
+    /// Per-target sub-batches of the envelope being delivered. Empty between
+    /// envelopes; while `pending` is set they hold exactly the records that
+    /// targets have not accepted yet.
     buckets: Vec<Vec<D>>,
+    /// The envelope a `try_push` delivered only in part. Its retry resumes from
+    /// `buckets` (data) or `owed` (control) instead of re-partitioning:
+    /// targets that accepted their part must not get it again, and routing may
+    /// be stateful (`rebalance` routes round-robin).
+    pending: Option<PendingEnvelope<T>>,
+    /// For a control signal: `owed[t]` while target `t` has not accepted it.
+    owed: Vec<bool>,
     /// Optional channel metrics collector (enabled via `MetricsConfig::channel_counters`).
     channel_metrics: Option<Arc<crate::metrics::ChannelMetricsCollector>>,
-    /// Optional in-flight message reporter. When set, each batch of `n` data
-    /// records sent records `+n` at the batch timestamp, accounting the records
-    /// as in flight toward the exchange's downstream input until they are
-    /// consumed (see [`ExchangePull`]'s reporter). Bound to the same per-worker
-    /// reporter registered on the progress tracker.
-    inflight: Option<ProgressReporter<T>>,
+    /// This pusher in the flight recorder's events (`progress::trace`).
+    #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
+    trace_tag: u32,
 }
 
 impl<T: Timestamp, D: Send + 'static> ExchangePush<T, D> {
@@ -340,8 +355,11 @@ impl<T: Timestamp, D: Send + 'static> ExchangePush<T, D> {
             wakes,
             closed: false,
             buckets,
+            pending: None,
+            owed: vec![false; num_targets],
             channel_metrics: None,
-            inflight: None,
+            #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
+            trace_tag: crate::progress::trace::next_tag(),
         }
     }
 
@@ -352,25 +370,183 @@ impl<T: Timestamp, D: Send + 'static> ExchangePush<T, D> {
         wakes: Arc<SharedWakeRegistry>,
         channel_metrics: Arc<crate::metrics::ChannelMetricsCollector>,
     ) -> Self {
-        let num_targets = targets.len();
-        let buckets = (0..num_targets).map(|_| Vec::new()).collect();
-        Self {
-            targets,
-            exchange_fn,
-            num_targets,
-            wakes,
-            closed: false,
-            buckets,
-            channel_metrics: Some(channel_metrics),
-            inflight: None,
+        let mut push = Self::new(targets, exchange_fn, wakes);
+        push.channel_metrics = Some(channel_metrics);
+        push
+    }
+
+    /// Hand every non-empty bucket to its target. A bucket a target refuses
+    /// stays in place for the retry; accepted buckets are left empty.
+    ///
+    /// Keeps going past targets that push back, so one full peer queue does not
+    /// hold up the other targets. Stops at the first other error.
+    fn deliver_buckets(&mut self, time: &T) -> Result<()> {
+        let mut backpressure = false;
+        for target_idx in 0..self.num_targets {
+            if self.buckets[target_idx].is_empty() {
+                continue;
+            }
+            let bucket = std::mem::take(&mut self.buckets[target_idx]);
+            #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
+            let records = bucket.len();
+
+            let pushed = self.targets[target_idx].try_push(Envelope::data(time.clone(), bucket));
+            traced! {
+                let outcome = match &pushed {
+                    Ok(()) => crate::progress::trace::Outcome::Accepted,
+                    Err((error, _)) => crate::progress::trace::Outcome::of_error(error),
+                };
+                trace_target(self.trace_tag, 1, target_idx, time, records, outcome);
+            }
+            match pushed {
+                Ok(()) => self.wakes.wake(target_idx),
+                Err((err, returned)) => {
+                    match returned.payload {
+                        Payload::Data { data, .. } => self.buckets[target_idx] = data,
+                        Payload::Control(_) => return Err(returned_wrong_envelope()),
+                    }
+                    if !matches!(err, Error::Backpressure) {
+                        return Err(err);
+                    }
+                    backpressure = true;
+                }
+            }
+        }
+        if backpressure {
+            Err(Error::Backpressure)
+        } else {
+            Ok(())
         }
     }
+}
+
+/// Identifies the envelope a fan-out pusher has delivered only in part, so a
+/// retry can be checked against it.
+#[derive(Debug, PartialEq)]
+enum PendingEnvelope<T: Timestamp> {
+    Data { time: T, len: usize },
+    Control(ControlSignal<T>),
+}
+
+impl<T: Timestamp> PendingEnvelope<T> {
+    fn of<D>(envelope: &Envelope<T, D, ()>) -> Self {
+        match &envelope.payload {
+            Payload::Data { time, data } => Self::Data {
+                time: time.clone(),
+                len: data.len(),
+            },
+            Payload::Control(signal) => Self::Control(signal.clone()),
+        }
+    }
+
+    /// Cheap check that `envelope` is the retry of this one.
+    fn matches<D>(&self, envelope: &Envelope<T, D, ()>) -> bool {
+        match (self, &envelope.payload) {
+            (Self::Data { time, len }, Payload::Data { time: t, data }) => {
+                time == t && *len == data.len()
+            }
+            (Self::Control(signal), Payload::Control(s)) => signal == s,
+            _ => false,
+        }
+    }
+}
+
+fn retry_mismatch() -> Error {
+    Error::Dataflow(DataflowError::InvalidConfig(
+        "retry the partially delivered envelope unchanged before submitting another".into(),
+    ))
+}
+
+fn returned_wrong_envelope() -> Error {
+    Error::Dataflow(DataflowError::InvalidGraph(
+        "channel target returned a different envelope from try_push".into(),
+    ))
+}
+
+/// The flight recorder (`progress::trace`): a fan-out pusher (`via`: 1
+/// exchange, 2 broadcast) handed `records` at `time` to `target`, which
+/// answered `outcome`.
+#[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
+fn trace_target<T: Timestamp>(
+    pusher: u32,
+    via: u64,
+    target: usize,
+    time: &T,
+    records: usize,
+    outcome: crate::progress::trace::Outcome,
+) {
+    use crate::progress::trace::{self, Ev, Kind, Site};
+    trace::with(Site::Exchange, |recorder| {
+        recorder.record(
+            Ev::new(Kind::TargetPush)
+                .a(target)
+                .b(pusher as usize)
+                .time(trace::time(time))
+                .w(2, records as u64)
+                .w(3, outcome as u64 | via << 8)
+                .w(4, trace::port()),
+        );
+    });
+}
+
+/// The flight recorder: a fan-in puller took `records` at `time` from
+/// `source`.
+#[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
+fn trace_source<T: Timestamp>(puller: u32, source: usize, time: &T, records: usize) {
+    use crate::progress::trace::{self, Ev, Kind, Site};
+    trace::with(Site::Exchange, |recorder| {
+        recorder.record(
+            Ev::new(Kind::SourcePull)
+                .a(source)
+                .b(puller as usize)
+                .time(trace::time(time))
+                .w(2, records as u64),
+        );
+    });
+}
+
+/// Offer `make()` to every target with `owed[t]` set, clearing it on success.
+/// Keeps going past targets that push back; stops at the first other error.
+fn deliver_to_owed<T: Timestamp, D>(
+    targets: &mut [Box<dyn Push<T, D, ()>>],
+    owed: &mut [bool],
+    wakes: &SharedWakeRegistry,
+    mut make: impl FnMut() -> Envelope<T, D, ()>,
+) -> Result<()> {
+    let mut backpressure = false;
+    for (target_idx, target) in targets.iter_mut().enumerate() {
+        if !owed[target_idx] {
+            continue;
+        }
+        match target.try_push(make()) {
+            Ok(()) => {
+                owed[target_idx] = false;
+                wakes.wake(target_idx);
+            }
+            Err((Error::Backpressure, _)) => backpressure = true,
+            Err((err, _)) => return Err(err),
+        }
+    }
+    if backpressure {
+        Err(Error::Backpressure)
+    } else {
+        Ok(())
+    }
+}
+
+impl<T: Timestamp, D: Clone + Send + 'static> crate::dataflow::channels::pushpull::sealed::Sealed
+    for ExchangePush<T, D>
+{
 }
 
 impl<T: Timestamp, D: Clone + Send + 'static> Push<T, D> for ExchangePush<T, D> {
     fn push(&mut self, envelope: Envelope<T, D, ()>) -> Result<()> {
         if self.closed {
             return Err(Error::ChannelClosed);
+        }
+
+        if self.pending.is_some() {
+            return Err(retry_mismatch());
         }
 
         // No-op when there are no targets (idle worker in staged execution).
@@ -390,35 +566,19 @@ impl<T: Timestamp, D: Clone + Send + 'static> Push<T, D> for ExchangePush<T, D> 
                     self.buckets[target].push(record);
                 }
 
-                // Push non-empty buckets and wake target workers.
-                for target_idx in 0..self.num_targets {
-                    if !self.buckets[target_idx].is_empty() {
-                        let bucket = std::mem::take(&mut self.buckets[target_idx]);
-                        match self.targets[target_idx].push(Envelope::data(time.clone(), bucket)) {
-                            Ok(()) => self.wakes.wake(target_idx),
-                            Err(err) => {
-                                // Clear remaining buckets to prevent stale data
-                                // leaking into the next push call.
-                                for b in &mut self.buckets {
-                                    b.clear();
-                                }
-                                return Err(err);
-                            }
-                        }
-                    }
+                // `push` consumes the envelope: whatever a target refused is
+                // dropped with it rather than leaking into the next push.
+                let delivered = self.deliver_buckets(&time);
+                for b in &mut self.buckets {
+                    b.clear();
                 }
+                delivered?;
 
                 // Record channel metrics after successful delivery.
                 if let Some(ref metrics) = self.channel_metrics {
                     let items = data_len as u64;
                     let bytes = (items as usize * std::mem::size_of::<D>()) as u64;
                     metrics.record_push(items, bytes);
-                }
-
-                // Account the sent records as in flight toward the downstream
-                // input until they are consumed.
-                if let Some(ref inflight) = self.inflight {
-                    inflight.update(time, data_len as i64);
                 }
             }
             Payload::Control(signal) => {
@@ -457,106 +617,58 @@ impl<T: Timestamp, D: Clone + Send + 'static> Push<T, D> for ExchangePush<T, D> 
             return Err((Error::ChannelClosed, envelope));
         }
 
-        match &envelope.payload {
+        // A partially delivered envelope resumes where it stopped; anything
+        // else must wait until it has been delivered.
+        let resuming = match &self.pending {
+            None => false,
+            Some(pending) if pending.matches(&envelope) => true,
+            Some(_) => return Err((retry_mismatch(), envelope)),
+        };
+
+        if self.num_targets == 0 {
+            return Ok(());
+        }
+
+        let delivered = match &envelope.payload {
             Payload::Data { time, data } => {
-                // Partition records into reusable per-target buckets.
-                for record in data {
-                    let hash = self.exchange_fn.route(record);
-                    let target = ExchangeFn::<D>::target_worker(hash, self.num_targets);
-                    self.buckets[target].push(record.clone());
-                }
-
-                // Pre-check ALL targets for capacity before pushing anything.
-                // This preserves all-or-nothing delivery semantics: if any
-                // target cannot accept its sub-batch, the original envelope
-                // is returned intact for retry — no partial delivery.
-                //
-                // Targets that report available_capacity() == None (e.g.,
-                // future network channels) are assumed to have capacity.
-                // This is safe because network-backed Push implementations
-                // buffer internally and their try_push handles backpressure.
-                for target_idx in 0..self.num_targets {
-                    if self.buckets[target_idx].is_empty() {
-                        continue;
-                    }
-                    if self.targets[target_idx].is_closed() {
-                        // Clear buckets before returning.
-                        for b in &mut self.buckets {
-                            b.clear();
-                        }
-                        return Err((Error::ChannelClosed, envelope));
-                    }
-                    if let Some(available) = self.targets[target_idx].available_capacity() {
-                        if available == 0 {
-                            for b in &mut self.buckets {
-                                b.clear();
-                            }
-                            return Err((Error::Backpressure, envelope));
-                        }
+                if !resuming {
+                    for record in data {
+                        let hash = self.exchange_fn.route(record);
+                        let target = ExchangeFn::<D>::target_worker(hash, self.num_targets);
+                        self.buckets[target].push(record.clone());
                     }
                 }
-
-                // Pre-check passed — push sub-batches. For local channels
-                // (single-producer per exchange matrix slot), no concurrent
-                // writer can fill the channel between check and push, so
-                // this is effectively atomic. If it fails anyway (e.g.,
-                // future concurrent access), we accept partial delivery
-                // as a last resort.
-                for target_idx in 0..self.num_targets {
-                    if !self.buckets[target_idx].is_empty() {
-                        let bucket = std::mem::take(&mut self.buckets[target_idx]);
-                        match self.targets[target_idx]
-                            .try_push(Envelope::data(time.clone(), bucket))
-                        {
-                            Ok(()) => self.wakes.wake(target_idx),
-                            Err((err, _sub)) => {
-                                // Clear remaining buckets.
-                                for b in &mut self.buckets {
-                                    b.clear();
-                                }
-                                return Err((err, envelope));
-                            }
-                        }
-                    }
+                self.deliver_buckets(time)
+            }
+            Payload::Control(signal) => {
+                if !resuming {
+                    self.owed.fill(true);
                 }
+                deliver_to_owed(&mut self.targets, &mut self.owed, &self.wakes, || {
+                    Envelope::control(signal.clone())
+                })
+            }
+        };
 
-                // Record channel metrics after successful delivery.
-                if let Some(ref metrics) = self.channel_metrics {
+        match delivered {
+            Ok(()) => {
+                self.pending = None;
+                if let (Some(metrics), Payload::Data { data, .. }) =
+                    (&self.channel_metrics, &envelope.payload)
+                {
                     let items = data.len() as u64;
                     let bytes = (items as usize * std::mem::size_of::<D>()) as u64;
                     metrics.record_push(items, bytes);
                 }
-
-                // Account the sent records as in flight toward the downstream
-                // input until they are consumed.
-                if let Some(ref inflight) = self.inflight {
-                    inflight.update(time.clone(), data.len() as i64);
-                }
+                Ok(())
             }
-            Payload::Control(signal) => {
-                // Pre-check all targets for capacity before broadcasting.
-                for target in self.targets.iter() {
-                    if target.is_closed() {
-                        return Err((Error::ChannelClosed, envelope));
-                    }
-                    if let Some(available) = target.available_capacity() {
-                        if available == 0 {
-                            return Err((Error::Backpressure, envelope));
-                        }
-                    }
+            Err(err) => {
+                if !resuming {
+                    self.pending = Some(PendingEnvelope::of(&envelope));
                 }
-
-                // All targets ready — broadcast control signal.
-                for (target_idx, target) in self.targets.iter_mut().enumerate() {
-                    match target.try_push(Envelope::control(signal.clone())) {
-                        Ok(()) => self.wakes.wake(target_idx),
-                        Err((err, _)) => return Err((err, envelope)),
-                    }
-                }
+                Err((err, envelope))
             }
         }
-
-        Ok(())
     }
 
     fn flush(&mut self) -> Result<()> {
@@ -568,6 +680,11 @@ impl<T: Timestamp, D: Clone + Send + 'static> Push<T, D> for ExchangePush<T, D> 
 
     fn close(&mut self) {
         self.closed = true;
+        // Closing abandons a partially delivered envelope.
+        self.pending = None;
+        for b in &mut self.buckets {
+            b.clear();
+        }
         for target in &mut self.targets {
             target.close();
         }
@@ -577,17 +694,14 @@ impl<T: Timestamp, D: Clone + Send + 'static> Push<T, D> for ExchangePush<T, D> 
     fn is_closed(&self) -> bool {
         self.closed
     }
-
-    fn set_inflight_reporter(&mut self, reporter: ProgressReporter<T>) {
-        self.inflight = Some(reporter);
-    }
 }
 
 impl<T: Timestamp, D: Send + 'static> Drop for ExchangePush<T, D> {
     fn drop(&mut self) {
-        // Ensure all targets are closed so pull sides see exhaustion.
+        // Close every target so pull sides see exhaustion — unless a target
+        // knows its worker did not complete (cluster endpoints).
         for target in &mut self.targets {
-            target.close();
+            target.close_on_drop();
         }
         self.wakes.wake_all();
     }
@@ -605,6 +719,10 @@ impl<T: Timestamp, D: Send + 'static> Drop for ExchangePush<T, D> {
 /// data, configuration updates, or small datasets to all workers.
 ///
 /// Requires `D: Clone` since each record is duplicated N-1 times.
+///
+/// Like [`ExchangePush`], a `try_push` that some targets accepted and another
+/// pushed back must be retried unchanged; the retry only goes to the targets
+/// still owed the envelope.
 pub struct BroadcastPush<T: Timestamp, D: Clone + Send + 'static> {
     /// One push endpoint per target worker.
     targets: Vec<Box<dyn Push<T, D, ()>>>,
@@ -614,6 +732,14 @@ pub struct BroadcastPush<T: Timestamp, D: Clone + Send + 'static> {
     wakes: Arc<SharedWakeRegistry>,
     /// Whether this push endpoint has been closed.
     closed: bool,
+    /// The envelope a `try_push` delivered only in part; its retry goes only
+    /// to the targets in `owed`.
+    pending: Option<PendingEnvelope<T>>,
+    /// `owed[t]` while target `t` has not accepted the pending envelope.
+    owed: Vec<bool>,
+    /// This pusher in the flight recorder's events (`progress::trace`).
+    #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
+    trace_tag: u32,
 }
 
 impl<T: Timestamp, D: Clone + Send + 'static> BroadcastPush<T, D> {
@@ -628,14 +754,27 @@ impl<T: Timestamp, D: Clone + Send + 'static> BroadcastPush<T, D> {
             num_targets,
             wakes,
             closed: false,
+            pending: None,
+            owed: vec![false; num_targets],
+            #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
+            trace_tag: crate::progress::trace::next_tag(),
         }
     }
+}
+
+impl<T: Timestamp, D: Clone + Send + 'static> crate::dataflow::channels::pushpull::sealed::Sealed
+    for BroadcastPush<T, D>
+{
 }
 
 impl<T: Timestamp, D: Clone + Send + 'static> Push<T, D> for BroadcastPush<T, D> {
     fn push(&mut self, envelope: Envelope<T, D, ()>) -> Result<()> {
         if self.closed {
             return Err(Error::ChannelClosed);
+        }
+
+        if self.pending.is_some() {
+            return Err(retry_mismatch());
         }
 
         // No-op when there are no targets (idle worker in staged execution).
@@ -655,13 +794,35 @@ impl<T: Timestamp, D: Clone + Send + 'static> Push<T, D> for BroadcastPush<T, D>
                         data.clone()
                     };
                     if !batch.is_empty() {
-                        target.push(Envelope::data(time.clone(), batch))?;
+                        #[cfg(any(
+                            debug_assertions,
+                            feature = "progress-check",
+                            feature = "test-utils"
+                        ))]
+                        let records = batch.len();
+                        let pushed = target.push(Envelope::data(time.clone(), batch));
+                        traced! {
+                            let outcome = crate::progress::trace::Outcome::of(&pushed);
+                            trace_target(self.trace_tag, 2, target_idx, &time, records, outcome);
+                        }
+                        pushed?;
                         self.wakes.wake(target_idx);
                     }
                 }
                 // Send owned data to the last target.
                 if !data.is_empty() {
-                    self.targets[last_idx].push(Envelope::data(time, data))?;
+                    #[cfg(any(
+                        debug_assertions,
+                        feature = "progress-check",
+                        feature = "test-utils"
+                    ))]
+                    let (records, at) = (data.len(), time.clone());
+                    let pushed = self.targets[last_idx].push(Envelope::data(time, data));
+                    traced! {
+                        let outcome = crate::progress::trace::Outcome::of(&pushed);
+                        trace_target(self.trace_tag, 2, last_idx, &at, records, outcome);
+                    }
+                    pushed?;
                     self.wakes.wake(last_idx);
                 }
             }
@@ -696,55 +857,56 @@ impl<T: Timestamp, D: Clone + Send + 'static> Push<T, D> for BroadcastPush<T, D>
             return Err((Error::ChannelClosed, envelope));
         }
 
-        match &envelope.payload {
-            Payload::Data { time, data } => {
-                // Pre-check all targets for capacity.
-                for target in self.targets.iter() {
-                    if target.is_closed() {
-                        return Err((Error::ChannelClosed, envelope));
-                    }
-                    if let Some(available) = target.available_capacity() {
-                        if available == 0 {
-                            return Err((Error::Backpressure, envelope));
-                        }
-                    }
-                }
-
-                // All targets ready — broadcast data.
-                for (target_idx, target) in self.targets.iter_mut().enumerate() {
-                    let batch = data.clone();
-                    if !batch.is_empty() {
-                        match target.try_push(Envelope::data(time.clone(), batch)) {
-                            Ok(()) => self.wakes.wake(target_idx),
-                            Err((err, _)) => return Err((err, envelope)),
-                        }
-                    }
-                }
+        // A partially delivered envelope resumes with the targets still owed;
+        // anything else must wait until it has been delivered.
+        let resuming = match &self.pending {
+            None => false,
+            Some(pending) if pending.matches(&envelope) => true,
+            Some(_) => return Err((retry_mismatch(), envelope)),
+        };
+        if !resuming {
+            if matches!(&envelope.payload, Payload::Data { data, .. } if data.is_empty()) {
+                return Ok(());
             }
-            Payload::Control(signal) => {
-                // Pre-check all targets for capacity.
-                for target in self.targets.iter() {
-                    if target.is_closed() {
-                        return Err((Error::ChannelClosed, envelope));
-                    }
-                    if let Some(available) = target.available_capacity() {
-                        if available == 0 {
-                            return Err((Error::Backpressure, envelope));
-                        }
-                    }
-                }
+            self.owed.fill(true);
+        }
 
-                // All targets ready — broadcast control signal.
-                for (target_idx, target) in self.targets.iter_mut().enumerate() {
-                    match target.try_push(Envelope::control(signal.clone())) {
-                        Ok(()) => self.wakes.wake(target_idx),
-                        Err((err, _)) => return Err((err, envelope)),
+        #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
+        let owed_before = crate::progress::trace::active().then(|| self.owed.clone());
+        let delivered = deliver_to_owed(&mut self.targets, &mut self.owed, &self.wakes, || {
+            envelope.clone()
+        });
+        traced! {
+            // Every target that took its copy now, and every target still
+            // owed one (with how the delivery ended).
+            if let (Some(owed_before), Payload::Data { time, data }) =
+                (owed_before, &envelope.payload)
+            {
+                use crate::progress::trace::Outcome;
+                let refused = match &delivered {
+                    Ok(()) => Outcome::Accepted,
+                    Err(error) => Outcome::of_error(error),
+                };
+                for (target, (&before, &after)) in owed_before.iter().zip(&self.owed).enumerate() {
+                    if before {
+                        let outcome = if after { refused } else { Outcome::Accepted };
+                        trace_target(self.trace_tag, 2, target, time, data.len(), outcome);
                     }
                 }
             }
         }
-
-        Ok(())
+        match delivered {
+            Ok(()) => {
+                self.pending = None;
+                Ok(())
+            }
+            Err(err) => {
+                if !resuming {
+                    self.pending = Some(PendingEnvelope::of(&envelope));
+                }
+                Err((err, envelope))
+            }
+        }
     }
 
     fn flush(&mut self) -> Result<()> {
@@ -756,6 +918,8 @@ impl<T: Timestamp, D: Clone + Send + 'static> Push<T, D> for BroadcastPush<T, D>
 
     fn close(&mut self) {
         self.closed = true;
+        // Closing abandons a partially delivered envelope.
+        self.pending = None;
         for target in &mut self.targets {
             target.close();
         }
@@ -770,7 +934,7 @@ impl<T: Timestamp, D: Clone + Send + 'static> Push<T, D> for BroadcastPush<T, D>
 impl<T: Timestamp, D: Clone + Send + 'static> Drop for BroadcastPush<T, D> {
     fn drop(&mut self) {
         for target in &mut self.targets {
-            target.close();
+            target.close_on_drop();
         }
         self.wakes.wake_all();
     }
@@ -928,11 +1092,9 @@ pub struct ExchangePull<T: Timestamp, D> {
     frontier_agg: FrontierAggregator<T>,
     /// Buffered watermark envelopes produced by frontier aggregation.
     pending_watermarks: VecDeque<T>,
-    /// Optional in-flight message reporter. When set, each batch of `n` data
-    /// records delivered to the consumer records `-n` at the batch timestamp,
-    /// retiring the in-flight messages accounted by the sending [`ExchangePush`].
-    /// Bound to the same per-worker reporter registered on the progress tracker.
-    inflight: Option<ProgressReporter<T>>,
+    /// This puller in the flight recorder's events (`progress::trace`).
+    #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
+    trace_tag: u32,
 }
 
 impl<T: Timestamp, D> ExchangePull<T, D> {
@@ -950,20 +1112,15 @@ impl<T: Timestamp, D> ExchangePull<T, D> {
             wakes,
             frontier_agg,
             pending_watermarks: VecDeque::new(),
-            inflight: None,
+            #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
+            trace_tag: crate::progress::trace::next_tag(),
         }
     }
+}
 
-    /// Record consumed (`-count`) for a delivered data envelope, if a reporter
-    /// is attached.
-    #[inline]
-    fn record_consumed(&self, env: &Envelope<T, D, ()>) {
-        if let Some(ref inflight) = self.inflight {
-            if let Payload::Data { time, data } = &env.payload {
-                inflight.update(time.clone(), -(data.len() as i64));
-            }
-        }
-    }
+impl<T: Timestamp, D: Send + 'static> crate::dataflow::channels::pushpull::sealed::Sealed
+    for ExchangePull<T, D>
+{
 }
 
 impl<T: Timestamp, D: Send + 'static> Pull<T, D> for ExchangePull<T, D> {
@@ -995,7 +1152,11 @@ impl<T: Timestamp, D: Send + 'static> Pull<T, D> for ExchangePull<T, D> {
 
                     match env.payload {
                         Payload::Data { .. } => {
-                            self.record_consumed(&env);
+                            traced! {
+                                if let Payload::Data { time, data } = &env.payload {
+                                    trace_source(self.trace_tag, idx, time, data.len());
+                                }
+                            }
                             return Some(env);
                         }
                         Payload::Control(ControlSignal::Watermark(t)) => {
@@ -1045,7 +1206,11 @@ impl<T: Timestamp, D: Send + 'static> Pull<T, D> for ExchangePull<T, D> {
 
                     match env.payload {
                         Payload::Data { .. } => {
-                            self.record_consumed(&env);
+                            traced! {
+                                if let Payload::Data { time, data } = &env.payload {
+                                    trace_source(self.trace_tag, src_idx, time, data.len());
+                                }
+                            }
                             buffer.push(env);
                             count += 1;
                         }
@@ -1074,10 +1239,6 @@ impl<T: Timestamp, D: Send + 'static> Pull<T, D> for ExchangePull<T, D> {
     fn is_exhausted(&self) -> bool {
         self.sources.iter().all(|s| s.is_exhausted())
     }
-
-    fn set_inflight_reporter(&mut self, reporter: ProgressReporter<T>) {
-        self.inflight = Some(reporter);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1102,6 +1263,22 @@ pub(crate) type ExchangeFactoryCreatorFn = Box<
         ) -> Vec<super::super::schedulable::ChannelFactory>
         + Send,
 >;
+
+/// Wrap a loop body's exchange creator so every channel factory it creates
+/// reports to the loop scope's oracle, for the progress checker.
+#[cfg(any(debug_assertions, feature = "progress-check"))]
+pub(crate) fn with_check_scope(
+    mut creator: ExchangeFactoryCreatorFn,
+    scope: usize,
+) -> ExchangeFactoryCreatorFn {
+    Box::new(move |sources, targets, capacity, metrics| {
+        let mut factories = creator(sources, targets, capacity, metrics);
+        for factory in &mut factories {
+            factory.set_check_scope(scope);
+        }
+        factories
+    })
+}
 
 /// Create a type-erased exchange factory creator using the default local
 /// transport ([`LocalEdgeMaterializer`]).
@@ -1165,6 +1342,15 @@ pub(crate) struct NetworkMaterializerParams {
     pub runtime_handle: tokio::runtime::Handle,
     /// Optional channel metrics collector for this exchange edge.
     pub channel_metrics: Option<Arc<crate::metrics::ChannelMetricsCollector>>,
+    /// Per-peer ordered lanes for close sentinels.
+    pub peer_outboxes:
+        std::collections::HashMap<String, crate::communication::peer_link::PeerOutbox>,
+    /// Inbound bridge tracking for data-loss detection and teardown.
+    pub inbound_bridges: crate::communication::peer_link::InboundBridges,
+    /// Per-worker flags (indexed by global worker ID) set when a local worker
+    /// completes successfully; only then does a dropped network push close
+    /// its channel cleanly.
+    pub worker_completed: Vec<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 /// Trait for creating network-backed exchange channel factories.
@@ -1179,7 +1365,104 @@ pub(crate) trait NetworkExchangeCreator: Send {
     fn create(
         self: Box<Self>,
         params: NetworkMaterializerParams,
+    ) -> Result<Vec<super::super::schedulable::ChannelFactory>>;
+
+    /// Routing kind of the edge (`"exchange"` or `"broadcast"`).
+    fn kind(&self) -> &'static str;
+
+    /// User-supplied name of the exchange.
+    fn name(&self) -> &str;
+
+    /// `std::any::type_name` of the records carried by the edge.
+    fn data_type_name(&self) -> &'static str;
+
+    /// `std::any::type_name` of the timestamps carried by the edge (for an
+    /// exchange inside `iterate`, the loop's `Product` timestamp).
+    fn timestamp_type_name(&self) -> &'static str;
+
+    /// Create exchange channel factories for `num_workers` workers in this
+    /// process that encode and decode every batch through the in-memory mock
+    /// network (a test knob of the progress checker's conformance matrix).
+    #[cfg(any(debug_assertions, feature = "progress-check"))]
+    fn create_mock(
+        self: Box<Self>,
+        num_workers: usize,
+        capacity: usize,
     ) -> Vec<super::super::schedulable::ChannelFactory>;
+}
+
+/// A loop body's network exchange creator whose channel factories report to
+/// the loop scope's oracle, for the progress checker.
+#[cfg(all(
+    feature = "transport",
+    any(debug_assertions, feature = "progress-check")
+))]
+struct CheckScopedCreator {
+    inner: Box<dyn NetworkExchangeCreator>,
+    scope: usize,
+}
+
+#[cfg(all(
+    feature = "transport",
+    any(debug_assertions, feature = "progress-check")
+))]
+impl NetworkExchangeCreator for CheckScopedCreator {
+    fn create(
+        self: Box<Self>,
+        params: NetworkMaterializerParams,
+    ) -> Result<Vec<super::super::schedulable::ChannelFactory>> {
+        let this = *self;
+        let mut factories = this.inner.create(params)?;
+        for factory in &mut factories {
+            factory.set_check_scope(this.scope);
+        }
+        Ok(factories)
+    }
+
+    fn kind(&self) -> &'static str {
+        self.inner.kind()
+    }
+
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn data_type_name(&self) -> &'static str {
+        self.inner.data_type_name()
+    }
+
+    fn timestamp_type_name(&self) -> &'static str {
+        self.inner.timestamp_type_name()
+    }
+
+    fn create_mock(
+        self: Box<Self>,
+        num_workers: usize,
+        capacity: usize,
+    ) -> Vec<super::super::schedulable::ChannelFactory> {
+        let this = *self;
+        let mut factories = this.inner.create_mock(num_workers, capacity);
+        for factory in &mut factories {
+            factory.set_check_scope(this.scope);
+        }
+        factories
+    }
+}
+
+/// Wrap a loop body's network exchange creator so every channel factory it
+/// creates reports to the loop scope's oracle, for the progress checker.
+#[cfg(all(
+    feature = "transport",
+    any(debug_assertions, feature = "progress-check")
+))]
+pub(crate) fn network_with_check_scope(
+    creator: Box<dyn NetworkExchangeCreator>,
+    scope: usize,
+) -> Box<dyn NetworkExchangeCreator> {
+    Box::new(CheckScopedCreator {
+        inner: creator,
+        scope,
+    })
 }
 
 /// Concrete implementation of [`NetworkExchangeCreator`] for specific T, D types.
@@ -1202,7 +1485,7 @@ where
     fn create(
         self: Box<Self>,
         params: NetworkMaterializerParams,
-    ) -> Vec<super::super::schedulable::ChannelFactory> {
+    ) -> Result<Vec<super::super::schedulable::ChannelFactory>> {
         let materializer = Arc::new(Mutex::new(
             super::network::NetworkEdgeMaterializer::<T, D>::new(
                 params.dataflow_id,
@@ -1214,14 +1497,54 @@ where
                 params.edge_index,
                 params.wake_handles,
                 params.runtime_handle,
-            ),
+            )?
+            .with_peer_outboxes(params.peer_outboxes)
+            .with_inbound_bridges(params.inbound_bridges)
+            .with_worker_completion(params.worker_completed),
         ));
-        build_exchange_factories(
+        Ok(build_exchange_factories(
             params.num_workers,
             params.num_workers,
             self.exchange_fn,
             materializer,
             params.channel_metrics,
+        ))
+    }
+
+    fn kind(&self) -> &'static str {
+        "exchange"
+    }
+
+    fn name(&self) -> &str {
+        self.exchange_fn.description()
+    }
+
+    fn data_type_name(&self) -> &'static str {
+        std::any::type_name::<D>()
+    }
+
+    fn timestamp_type_name(&self) -> &'static str {
+        std::any::type_name::<T>()
+    }
+
+    #[cfg(any(debug_assertions, feature = "progress-check"))]
+    fn create_mock(
+        self: Box<Self>,
+        num_workers: usize,
+        capacity: usize,
+    ) -> Vec<super::super::schedulable::ChannelFactory> {
+        let materializer = Arc::new(Mutex::new(
+            super::mock_network::MockNetworkEdgeMaterializer::<T, D>::new(
+                crate::execute::ClusterTopology::single_node(num_workers),
+                capacity,
+            ),
+        ));
+        build_exchange_factories(
+            num_workers,
+            num_workers,
+            self.exchange_fn,
+            materializer,
+            None,
         )
     }
 }
@@ -1236,6 +1559,7 @@ where
     T: Timestamp + crate::communication::codec::ExchangeData,
     D: Clone + crate::communication::codec::ExchangeData,
 {
+    pub name: String,
     pub _phantom: std::marker::PhantomData<(T, D)>,
 }
 
@@ -1248,7 +1572,7 @@ where
     fn create(
         self: Box<Self>,
         params: NetworkMaterializerParams,
-    ) -> Vec<super::super::schedulable::ChannelFactory> {
+    ) -> Result<Vec<super::super::schedulable::ChannelFactory>> {
         let materializer = Arc::new(Mutex::new(
             super::network::NetworkEdgeMaterializer::<T, D>::new(
                 params.dataflow_id,
@@ -1260,9 +1584,47 @@ where
                 params.edge_index,
                 params.wake_handles,
                 params.runtime_handle,
+            )?
+            .with_peer_outboxes(params.peer_outboxes)
+            .with_inbound_bridges(params.inbound_bridges)
+            .with_worker_completion(params.worker_completed),
+        ));
+        Ok(build_broadcast_factories(
+            params.num_workers,
+            params.num_workers,
+            materializer,
+        ))
+    }
+
+    fn kind(&self) -> &'static str {
+        "broadcast"
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn data_type_name(&self) -> &'static str {
+        std::any::type_name::<D>()
+    }
+
+    fn timestamp_type_name(&self) -> &'static str {
+        std::any::type_name::<T>()
+    }
+
+    #[cfg(any(debug_assertions, feature = "progress-check"))]
+    fn create_mock(
+        self: Box<Self>,
+        num_workers: usize,
+        capacity: usize,
+    ) -> Vec<super::super::schedulable::ChannelFactory> {
+        let materializer = Arc::new(Mutex::new(
+            super::mock_network::MockNetworkEdgeMaterializer::<T, D>::new(
+                crate::execute::ClusterTopology::single_node(num_workers),
+                capacity,
             ),
         ));
-        build_broadcast_factories(params.num_workers, params.num_workers, materializer)
+        build_broadcast_factories(num_workers, num_workers, materializer)
     }
 }
 
@@ -1274,14 +1636,11 @@ where
 /// logic (`ExchangePush`/`ExchangePull`) is identical regardless of
 /// Internal helper: build channel factories from a shared materializer.
 ///
-/// Creates `num_source_workers` factories. In symmetric mode (M==N), each
-/// factory materializes both push and pull endpoints. In asymmetric mode,
-/// source factories get push endpoints, and the first N factories also get
-/// pull endpoints for the target side.
-///
-/// Currently, all callers use symmetric mode (same workers serve as both
-/// source and target). Asymmetric materialization will be activated when
-/// per-stage executors are implemented.
+/// Creates `max(num_source_workers, num_target_workers)` factories, one per
+/// worker slot. Slot `w` materializes the push endpoints of source worker `w`
+/// (if `w < num_source_workers`) and the pull endpoints of target worker `w`
+/// (if `w < num_target_workers`). The two counts differ when the exchange
+/// joins stages with different parallelism.
 fn build_exchange_factories<T, D>(
     num_source_workers: usize,
     num_target_workers: usize,
@@ -1365,13 +1724,13 @@ where
                     let pull = ExchangePull::new(pullers, wakes.clone());
 
                     Ok((
-                        Box::new(Box::new(push) as Box<dyn Push<T, D>>)
-                            as Box<dyn std::any::Any + Send>,
-                        Box::new(Box::new(pull) as Box<dyn Pull<T, D>>)
-                            as Box<dyn std::any::Any + Send>,
+                        Box::new(push) as Box<dyn Push<T, D>>,
+                        Box::new(pull) as Box<dyn Pull<T, D>>,
                     ))
                 },
             )
+            // Each record is routed to exactly one target worker.
+            .with_check_cross_worker(1)
         })
         .collect()
 }
@@ -1433,7 +1792,7 @@ where
             let materializer = materializer.clone();
             let m = num_source_workers;
             let n = num_target_workers;
-            super::super::schedulable::ChannelFactory::new(
+            let factory = super::super::schedulable::ChannelFactory::new(
                 move |ctx: &crate::worker::WorkerContext, wake: Option<WakeHandle>| {
                     let slot = worker_slot;
                     wakes.register(slot, wake);
@@ -1461,13 +1820,13 @@ where
                     let pull = ExchangePull::new(pullers, wakes.clone());
 
                     Ok((
-                        Box::new(Box::new(push) as Box<dyn Push<T, D>>)
-                            as Box<dyn std::any::Any + Send>,
-                        Box::new(Box::new(pull) as Box<dyn Pull<T, D>>)
-                            as Box<dyn std::any::Any + Send>,
+                        Box::new(push) as Box<dyn Push<T, D>>,
+                        Box::new(pull) as Box<dyn Pull<T, D>>,
                     ))
                 },
-            )
+            );
+            // Each record pushed is delivered once to every target worker.
+            factory.with_check_cross_worker(num_target_workers)
         })
         .collect()
 }
@@ -1547,34 +1906,19 @@ mod tests {
     }
 
     #[test]
-    fn exchange_push_records_produced_and_pull_records_consumed() {
-        use crate::progress::operate::ProgressReporter;
-        // One worker pushing to itself: the same in-flight reporter is shared by
-        // the push (records +count produced) and pull (records -count consumed).
+    fn exchange_push_delivers_every_record_to_its_pull() {
         let mut set = ExchangeChannelSet::<u64, i32>::new(1, 16);
         let wakes = Arc::new(SharedWakeRegistry::new(1));
         let (pushers, pullers) = set.take_pair(0).unwrap();
-
-        let inflight = ProgressReporter::<u64>::new();
         let exchange_fn = ExchangeFn::new("self", |_x: &i32| 0u64);
         let mut push = ExchangePush::new(pushers, exchange_fn, wakes.clone());
-        push.set_inflight_reporter(inflight.clone());
-
         push.push(Envelope::data(5u64, vec![1, 2, 3])).unwrap();
-        assert!(
-            !inflight.is_empty(),
-            "push must record produced messages in flight"
-        );
-
         let mut pull = ExchangePull::new(pullers, wakes);
-        pull.set_inflight_reporter(inflight.clone());
-        while pull.pull().is_some() {}
-
-        let net: i64 = inflight.drain().into_iter().map(|(_, d)| d).sum();
-        assert_eq!(
-            net, 0,
-            "produced (+3) and consumed (-3) must net to zero once drained"
-        );
+        let mut seen = Vec::new();
+        while let Some(env) = pull.pull() {
+            seen.extend(env.as_data().unwrap().1.clone());
+        }
+        assert_eq!(seen, vec![1, 2, 3]);
     }
 
     #[test]
@@ -1647,6 +1991,322 @@ mod tests {
         assert!(matches!(err, Error::Backpressure));
         let (_, data) = env.as_data().unwrap();
         assert_eq!(data, &vec![2]);
+    }
+
+    // -------------------------------------------------------------------
+    // Partial delivery: some targets accept, a later one pushes back
+    // -------------------------------------------------------------------
+
+    /// One bounded frame queue shared by every target on the same peer, like
+    /// the per-peer queue behind `NetworkPush`.
+    struct PeerQueue {
+        capacity: usize,
+        frames: VecDeque<(usize, Envelope<u64, i32>)>,
+    }
+
+    /// A network-like target: capacity unknown up front (like `NetworkPush`),
+    /// `Backpressure` once the shared peer queue is full.
+    struct PeerQueuePush {
+        target: usize,
+        queue: Arc<Mutex<PeerQueue>>,
+        closed: bool,
+    }
+
+    impl crate::dataflow::channels::pushpull::sealed::Sealed for PeerQueuePush {}
+
+    impl Push<u64, i32> for PeerQueuePush {
+        fn push(&mut self, envelope: Envelope<u64, i32>) -> Result<()> {
+            self.try_push(envelope).map_err(|(err, _)| err)
+        }
+
+        fn try_push(
+            &mut self,
+            envelope: Envelope<u64, i32>,
+        ) -> std::result::Result<(), (Error, Envelope<u64, i32>)> {
+            if self.closed {
+                return Err((Error::ChannelClosed, envelope));
+            }
+            let mut queue = self.queue.lock().unwrap();
+            if queue.frames.len() >= queue.capacity {
+                return Err((Error::Backpressure, envelope));
+            }
+            queue.frames.push_back((self.target, envelope));
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<()> {
+            Ok(())
+        }
+
+        fn close(&mut self) {
+            self.closed = true;
+        }
+
+        fn is_closed(&self) -> bool {
+            self.closed
+        }
+    }
+
+    fn peer_queue(capacity: usize) -> Arc<Mutex<PeerQueue>> {
+        Arc::new(Mutex::new(PeerQueue {
+            capacity,
+            frames: VecDeque::new(),
+        }))
+    }
+
+    fn peer_target(target: usize, queue: &Arc<Mutex<PeerQueue>>) -> Box<dyn Push<u64, i32>> {
+        Box::new(PeerQueuePush {
+            target,
+            queue: Arc::clone(queue),
+            closed: false,
+        })
+    }
+
+    fn pop_frame(queue: &Arc<Mutex<PeerQueue>>) -> Option<(usize, Envelope<u64, i32>)> {
+        queue.lock().unwrap().frames.pop_front()
+    }
+
+    fn local_target() -> (Box<dyn Push<u64, i32>>, SpscPull<u64, i32, ()>) {
+        let (push, pull) = spsc_channel::<u64, i32, ()>(16);
+        (Box::new(push), pull)
+    }
+
+    fn drain_local(pull: &mut SpscPull<u64, i32, ()>) -> Vec<Envelope<u64, i32>> {
+        let mut out = Vec::new();
+        while let Some(env) = pull.pull() {
+            out.push(env);
+        }
+        out
+    }
+
+    fn mod_exchange(targets: Vec<Box<dyn Push<u64, i32>>>) -> ExchangePush<u64, i32> {
+        let n = targets.len();
+        ExchangePush::new(
+            targets,
+            ExchangeFn::new("mod", |x: &i32| *x as u64),
+            Arc::new(SharedWakeRegistry::new(n)),
+        )
+    }
+
+    #[test]
+    fn exchange_try_push_retry_delivers_each_sub_batch_once() {
+        let queue = peer_queue(1);
+        let (local, mut local_rx) = local_target();
+        let mut push = mod_exchange(vec![local, peer_target(1, &queue), peer_target(2, &queue)]);
+        let original = Envelope::data(7u64, vec![0, 1, 2, 3, 4, 5]);
+
+        // Local target and target 1 accept; target 2 finds the peer queue full.
+        let (err, returned) = push.try_push(original.clone()).unwrap_err();
+        assert!(matches!(err, Error::Backpressure));
+        assert_eq!(returned, original, "the caller must get its envelope back");
+
+        // The peer drains one frame; the retry must only deliver target 2.
+        assert_eq!(pop_frame(&queue), Some((1, Envelope::data(7, vec![1, 4]))));
+        push.try_push(returned).unwrap();
+        assert_eq!(pop_frame(&queue), Some((2, Envelope::data(7, vec![2, 5]))));
+        assert_eq!(pop_frame(&queue), None);
+        assert_eq!(
+            drain_local(&mut local_rx),
+            vec![Envelope::data(7, vec![0, 3])],
+            "the local sub-batch must not be re-delivered by the retry"
+        );
+    }
+
+    #[test]
+    fn exchange_try_push_progresses_when_sub_batches_share_one_slot() {
+        // Every sub-batch needs a slot in the same single-slot peer queue: each
+        // retry gets exactly one freed slot, so it must make progress with it.
+        let queue = peer_queue(1);
+        let targets = (0..3).map(|t| peer_target(t, &queue)).collect();
+        let mut push = mod_exchange(targets);
+        let mut envelope = Envelope::data(1u64, vec![0, 1, 2]);
+        let mut delivered = Vec::new();
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            assert!(attempts <= 3, "retries are not making progress (livelock)");
+            match push.try_push(envelope) {
+                Ok(()) => break,
+                Err((Error::Backpressure, returned)) => {
+                    envelope = returned;
+                    delivered.push(pop_frame(&queue).expect("a frame was queued"));
+                }
+                Err((err, _)) => panic!("unexpected error: {err}"),
+            }
+        }
+        delivered.extend(pop_frame(&queue));
+        assert_eq!(
+            delivered,
+            vec![
+                (0, Envelope::data(1, vec![0])),
+                (1, Envelope::data(1, vec![1])),
+                (2, Envelope::data(1, vec![2])),
+            ]
+        );
+    }
+
+    #[test]
+    fn exchange_try_push_retry_keeps_routing_of_stateful_partitioner() {
+        // Round-robin routing (as used by `rebalance`) gives a different
+        // partition on every call, so a retry must not re-partition.
+        let counter = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let route = move |_: &i32| counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let queue = peer_queue(0);
+        let (local, mut local_rx) = local_target();
+        let mut push = ExchangePush::new(
+            vec![local, peer_target(1, &queue)],
+            ExchangeFn::new("round-robin", route),
+            Arc::new(SharedWakeRegistry::new(2)),
+        );
+
+        let (_, returned) = push
+            .try_push(Envelope::data(0u64, vec![10, 20, 30]))
+            .unwrap_err();
+        queue.lock().unwrap().capacity = 1;
+        push.try_push(returned).unwrap();
+
+        let mut seen: Vec<i32> = drain_local(&mut local_rx)
+            .into_iter()
+            .chain(pop_frame(&queue).map(|(_, env)| env))
+            .flat_map(|env| env.as_data().unwrap().1.clone())
+            .collect();
+        seen.sort();
+        assert_eq!(seen, vec![10, 20, 30], "every record exactly once");
+    }
+
+    #[test]
+    fn exchange_try_push_control_retry_does_not_duplicate_signal() {
+        let queue = peer_queue(0);
+        let (local, mut local_rx) = local_target();
+        let mut push = mod_exchange(vec![local, peer_target(1, &queue)]);
+        let watermark = Envelope::watermark(5u64);
+
+        let (err, returned) = push.try_push(watermark.clone()).unwrap_err();
+        assert!(matches!(err, Error::Backpressure));
+        assert_eq!(returned, watermark);
+        let (_, returned) = push.try_push(returned).unwrap_err();
+        queue.lock().unwrap().capacity = 1;
+        push.try_push(returned).unwrap();
+
+        assert_eq!(drain_local(&mut local_rx), vec![watermark.clone()]);
+        assert_eq!(pop_frame(&queue), Some((1, watermark)));
+        assert_eq!(pop_frame(&queue), None);
+    }
+
+    #[test]
+    fn exchange_rejects_a_different_envelope_while_a_retry_is_pending() {
+        let queue = peer_queue(0);
+        let (local, mut local_rx) = local_target();
+        let mut push = mod_exchange(vec![local, peer_target(1, &queue)]);
+        let (_, pending) = push.try_push(Envelope::data(1u64, vec![0, 1])).unwrap_err();
+
+        let other = Envelope::data(2u64, vec![2, 3]);
+        let (err, returned) = push.try_push(other.clone()).unwrap_err();
+        assert!(!matches!(err, Error::Backpressure), "got {err}");
+        assert_eq!(returned, other);
+        assert!(push.push(other).is_err());
+
+        queue.lock().unwrap().capacity = 1;
+        push.try_push(pending).unwrap();
+        assert_eq!(drain_local(&mut local_rx), vec![Envelope::data(1, vec![0])]);
+        assert_eq!(pop_frame(&queue), Some((1, Envelope::data(1, vec![1]))));
+        assert_eq!(pop_frame(&queue), None);
+    }
+
+    #[test]
+    fn exchange_close_abandons_a_pending_retry() {
+        let queue = peer_queue(0);
+        let (local, _local_rx) = local_target();
+        let mut push = mod_exchange(vec![local, peer_target(1, &queue)]);
+        let (_, pending) = push.try_push(Envelope::data(1u64, vec![0, 1])).unwrap_err();
+        push.close();
+        let (err, _) = push.try_push(pending).unwrap_err();
+        assert!(matches!(err, Error::ChannelClosed));
+    }
+
+    #[test]
+    fn broadcast_try_push_retry_delivers_each_target_once() {
+        let queue = peer_queue(1);
+        let (local, mut local_rx) = local_target();
+        let mut push = BroadcastPush::new(
+            vec![local, peer_target(1, &queue), peer_target(2, &queue)],
+            Arc::new(SharedWakeRegistry::new(3)),
+        );
+        let original = Envelope::data(4u64, vec![7, 8]);
+
+        let (err, returned) = push.try_push(original.clone()).unwrap_err();
+        assert!(matches!(err, Error::Backpressure));
+        assert_eq!(returned, original);
+        assert_eq!(pop_frame(&queue), Some((1, original.clone())));
+        push.try_push(returned).unwrap();
+
+        assert_eq!(pop_frame(&queue), Some((2, original.clone())));
+        assert_eq!(pop_frame(&queue), None);
+        assert_eq!(drain_local(&mut local_rx), vec![original]);
+    }
+
+    #[test]
+    fn broadcast_try_push_progresses_when_copies_share_one_slot() {
+        let queue = peer_queue(1);
+        let targets = (0..4).map(|t| peer_target(t, &queue)).collect();
+        let mut push = BroadcastPush::new(targets, Arc::new(SharedWakeRegistry::new(4)));
+        let mut envelope = Envelope::data(2u64, vec![1]);
+        let mut delivered = Vec::new();
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            assert!(attempts <= 4, "retries are not making progress (livelock)");
+            match push.try_push(envelope) {
+                Ok(()) => break,
+                Err((Error::Backpressure, returned)) => {
+                    envelope = returned;
+                    delivered.extend(pop_frame(&queue).map(|(t, _)| t));
+                }
+                Err((err, _)) => panic!("unexpected error: {err}"),
+            }
+        }
+        delivered.extend(pop_frame(&queue).map(|(t, _)| t));
+        assert_eq!(delivered, vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn broadcast_try_push_control_retry_does_not_duplicate_signal() {
+        let queue = peer_queue(0);
+        let (local, mut local_rx) = local_target();
+        let mut push = BroadcastPush::new(
+            vec![local, peer_target(1, &queue)],
+            Arc::new(SharedWakeRegistry::new(2)),
+        );
+        let watermark = Envelope::watermark(9u64);
+        let (_, returned) = push.try_push(watermark.clone()).unwrap_err();
+        let (_, returned) = push.try_push(returned).unwrap_err();
+        queue.lock().unwrap().capacity = 1;
+        push.try_push(returned).unwrap();
+
+        assert_eq!(drain_local(&mut local_rx), vec![watermark.clone()]);
+        assert_eq!(pop_frame(&queue), Some((1, watermark)));
+        assert_eq!(pop_frame(&queue), None);
+    }
+
+    #[test]
+    fn broadcast_rejects_a_different_envelope_while_a_retry_is_pending() {
+        let queue = peer_queue(0);
+        let (local, mut local_rx) = local_target();
+        let mut push = BroadcastPush::new(
+            vec![local, peer_target(1, &queue)],
+            Arc::new(SharedWakeRegistry::new(2)),
+        );
+        let (_, pending) = push.try_push(Envelope::data(1u64, vec![5])).unwrap_err();
+        let other = Envelope::data(1u64, vec![6, 7]);
+        let (err, returned) = push.try_push(other.clone()).unwrap_err();
+        assert!(!matches!(err, Error::Backpressure), "got {err}");
+        assert_eq!(returned, other);
+        assert!(push.push(other).is_err());
+
+        queue.lock().unwrap().capacity = 1;
+        push.try_push(pending.clone()).unwrap();
+        assert_eq!(drain_local(&mut local_rx), vec![pending.clone()]);
+        assert_eq!(pop_frame(&queue), Some((1, pending)));
     }
 
     #[test]

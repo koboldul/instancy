@@ -9,18 +9,25 @@
 //! Each frame on the wire has the following layout:
 //!
 //! ```text
-//! ┌─────────────────┬────────────────┬────────────────┬─────────────────────┬──────────────┐
-//! │ dataflow_id:UUID│ channel_id: u64│ length: u32    │ payload: [u8; ...]  │ crc32?: u32  │
-//! └─────────────────┴────────────────┴────────────────┴─────────────────────┴──────────────┘
+//! ┌─────────────────┬────────────────┬────────────┬────────────────┬────────────────────┬────────────────┐
+//! │ dataflow_id:UUID│ channel_id: u64│ length: u32│ header_crc: u32│ payload: [u8; ...] │ frame_crc: u32 │
+//! └─────────────────┴────────────────┴────────────┴────────────────┴────────────────────┴────────────────┘
 //! ```
 //!
 //! - `dataflow_id` (16 bytes, UUID): identifies the dataflow
 //! - `channel_id` (8 bytes, little-endian): identifies the logical channel
-//! - `length` (4 bytes, little-endian): byte length of payload + optional CRC trailer
+//! - `length` (4 bytes, little-endian): byte length of payload + `frame_crc`
+//! - `header_crc` (4 bytes, little-endian): CRC32 of the 28 header
+//!   bytes, verified before the payload is read so a corrupted `length`,
+//!   `channel_id` or `dataflow_id` is rejected instead of misrouting the frame
+//!   or desynchronising the stream.
 //! - `payload` (variable): serialized message data
-//! - `crc32` (4 bytes, little-endian, **optional**): CRC32 checksum of the payload.
-//!   Present only when CRC is enabled via [`FramedWriter::with_crc`] /
-//!   [`FramedReader::with_crc`]. Both sides must agree on the CRC setting.
+//! - `frame_crc` (4 bytes, little-endian): CRC32 of the header followed by
+//!   the payload.
+//!
+//! Every frame carries both checksums (cluster protocol version 6 onwards):
+//! a corrupted frame is rejected with [`TransportError::ChecksumMismatch`]
+//! instead of being delivered.
 //!
 //! # Components
 //!
@@ -32,8 +39,10 @@
 
 use std::io;
 
+#[cfg(any(test, feature = "transport"))]
 use crate::communication::codec::MAX_MESSAGE_SIZE;
 use crate::dataflow::id::DataflowId;
+#[cfg(feature = "transport")]
 use crate::wire;
 
 /// A single frame in the wire protocol.
@@ -51,7 +60,30 @@ pub struct Frame {
 }
 
 /// Header size: 16 (dataflow_id UUID) + 8 (channel_id) + 4 (length) = 28 bytes.
+#[cfg(feature = "transport")]
 const HEADER_SIZE: usize = 28;
+
+/// Size of each optional CRC32 field (header checksum and frame checksum).
+#[cfg(feature = "transport")]
+const CRC_SIZE: usize = 4;
+
+#[cfg(feature = "transport")]
+fn encode_header(frame: &Frame, wire_len: u32) -> [u8; HEADER_SIZE] {
+    let mut header = [0u8; HEADER_SIZE];
+    header[..16].copy_from_slice(frame.dataflow_id.as_bytes());
+    header[16..24].copy_from_slice(&frame.channel_id.to_le_bytes());
+    header[24..28].copy_from_slice(&wire_len.to_le_bytes());
+    header
+}
+
+/// CRC32 of the header followed by the payload (the trailing frame checksum).
+#[cfg(feature = "transport")]
+fn frame_crc(header: &[u8; HEADER_SIZE], payload: &[u8]) -> u32 {
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(header);
+    hasher.update(payload);
+    hasher.finalize()
+}
 
 /// Errors that can occur during framed transport operations.
 #[derive(Debug, thiserror::Error)]
@@ -76,13 +108,24 @@ pub enum TransportError {
     #[error("muxer shut down")]
     MuxerShutdown,
 
-    /// A reorder buffer gap exceeded the configured timeout.
-    ///
-    /// This indicates that one or more sequenced frames were lost in transit
-    /// (e.g., due to a connection failure mid-write). The affected dataflow
-    /// cannot continue receiving ordered data from this peer.
-    #[error("reorder buffer gap timeout")]
-    ReorderTimeout,
+    /// A frame of a sequenced lane (Shared mode) did not carry the next
+    /// sequence number: frames were lost or duplicated in transit. The
+    /// dataflow cannot trust what it receives from this peer.
+    #[error(
+        "frame {received} of a sequenced lane arrived where {expected} was expected: frames were lost or duplicated"
+    )]
+    OutOfSequence {
+        /// The sequence number the receiver expected.
+        expected: u64,
+        /// The sequence number the frame carried.
+        received: u64,
+    },
+
+    /// A sequenced lane (Shared mode) broke its contract: its frames arrived
+    /// on two connections (their order is lost), or a frame was addressed to
+    /// a channel the dataflow never registered.
+    #[error("sequenced lane violated: {detail}")]
+    LaneViolation { detail: String },
 
     /// CRC32 checksum mismatch — the frame payload was corrupted in transit.
     ///
@@ -101,6 +144,57 @@ pub enum TransportError {
     /// should be notified via [`RuntimeEvent::TransportDegraded`](crate::RuntimeEvent::TransportDegraded).
     #[error("transport lock poisoned: {detail}")]
     LockPoisoned { detail: String },
+
+    /// A channel or dataflow registration was rejected: a duplicate or
+    /// reserved channel id, a duplicate dataflow registration, a zero buffer
+    /// capacity, or a registration for an unknown peer.
+    #[error("invalid channel registration: {reason}")]
+    InvalidRegistration { reason: String },
+
+    /// A frame was sent on a channel id reserved for transport-internal use
+    /// (the control or probe channel) through the payload path.
+    #[error("channel {channel_id} is reserved and cannot carry payload frames")]
+    ReservedChannel { channel_id: u64 },
+}
+
+#[cfg(feature = "transport")]
+impl TransportError {
+    /// A copy of this error, for reporting one failure to several dataflows
+    /// (an I/O error keeps its kind and message).
+    pub(crate) fn duplicate(&self) -> Self {
+        match self {
+            Self::Io(e) => Self::Io(io::Error::new(e.kind(), e.to_string())),
+            Self::PayloadTooLarge { size, max } => Self::PayloadTooLarge {
+                size: *size,
+                max: *max,
+            },
+            Self::ConnectionClosed => Self::ConnectionClosed,
+            Self::ChannelDropped { channel_id } => Self::ChannelDropped {
+                channel_id: *channel_id,
+            },
+            Self::MuxerShutdown => Self::MuxerShutdown,
+            Self::OutOfSequence { expected, received } => Self::OutOfSequence {
+                expected: *expected,
+                received: *received,
+            },
+            Self::LaneViolation { detail } => Self::LaneViolation {
+                detail: detail.clone(),
+            },
+            Self::ChecksumMismatch { expected, actual } => Self::ChecksumMismatch {
+                expected: *expected,
+                actual: *actual,
+            },
+            Self::LockPoisoned { detail } => Self::LockPoisoned {
+                detail: detail.clone(),
+            },
+            Self::InvalidRegistration { reason } => Self::InvalidRegistration {
+                reason: reason.clone(),
+            },
+            Self::ReservedChannel { channel_id } => Self::ReservedChannel {
+                channel_id: *channel_id,
+            },
+        }
+    }
 }
 
 // ─── Feature-gated implementations using tokio ───────────────────────────────
@@ -114,37 +208,19 @@ mod tokio_impl {
 
     /// Writes [`Frame`]s to an `AsyncWrite` stream.
     ///
-    /// Frames are written with the wire header (channel_id + length) followed
-    /// by the payload. When CRC is enabled, a 4-byte CRC32 checksum is
-    /// appended after the payload (the `length` field in the header includes
-    /// the CRC bytes so that non-CRC readers still read the correct number of
-    /// bytes — they will simply see the checksum as trailing payload data).
+    /// Frames are written with the wire header (dataflow_id + channel_id +
+    /// length), a CRC32 of the header, the payload, and a CRC32 of header +
+    /// payload (see the [module documentation](super) for the layout).
     ///
     /// Writes are flushed after each frame for low latency.
     pub struct FramedWriter<W> {
         writer: W,
-        crc_enabled: bool,
     }
 
     impl<W: AsyncWrite + Unpin> FramedWriter<W> {
         /// Create a new framed writer wrapping the given stream.
         pub fn new(writer: W) -> Self {
-            Self {
-                writer,
-                crc_enabled: false,
-            }
-        }
-
-        /// Create a new framed writer with CRC32 checksums enabled.
-        ///
-        /// When enabled, each frame's payload is followed by a 4-byte CRC32
-        /// checksum. The reader must also have CRC enabled to verify and strip
-        /// the checksum.
-        pub fn with_crc(writer: W) -> Self {
-            Self {
-                writer,
-                crc_enabled: true,
-            }
+            Self { writer }
         }
 
         /// Write a single frame to the stream.
@@ -161,25 +237,25 @@ mod tokio_impl {
                     max: MAX_MESSAGE_SIZE,
                 });
             }
+            self.write_unflushed(frame).await?;
+            self.writer.flush().await?;
+            Ok(())
+        }
 
-            // Wire length includes the CRC trailer when enabled.
-            let wire_len = if self.crc_enabled { len + 4 } else { len };
-
-            // Write header: dataflow_id (16 UUID) + channel_id (8 LE) + length (4 LE)
-            let mut header = [0u8; HEADER_SIZE];
-            header[..16].copy_from_slice(frame.dataflow_id.as_bytes());
-            header[16..24].copy_from_slice(&frame.channel_id.to_le_bytes());
-            header[24..28].copy_from_slice(&(wire_len as u32).to_le_bytes());
+        /// Write one frame (already size-checked) without flushing.
+        async fn write_unflushed(&mut self, frame: &Frame) -> Result<(), TransportError> {
+            // The wire length includes the frame CRC trailer.
+            let wire_len = frame.payload.len() + CRC_SIZE;
+            let header = encode_header(frame, wire_len as u32);
 
             self.writer.write_all(&header).await?;
+            self.writer
+                .write_all(&crc32fast::hash(&header).to_le_bytes())
+                .await?;
             self.writer.write_all(&frame.payload).await?;
-
-            if self.crc_enabled {
-                let crc = crc32fast::hash(&frame.payload);
-                self.writer.write_all(&crc.to_le_bytes()).await?;
-            }
-
-            self.writer.flush().await?;
+            self.writer
+                .write_all(&frame_crc(&header, &frame.payload).to_le_bytes())
+                .await?;
             Ok(())
         }
 
@@ -201,21 +277,7 @@ mod tokio_impl {
             }
 
             for frame in frames {
-                let len = frame.payload.len();
-                let wire_len = if self.crc_enabled { len + 4 } else { len };
-
-                let mut header = [0u8; HEADER_SIZE];
-                header[..16].copy_from_slice(frame.dataflow_id.as_bytes());
-                header[16..24].copy_from_slice(&frame.channel_id.to_le_bytes());
-                header[24..28].copy_from_slice(&(wire_len as u32).to_le_bytes());
-
-                self.writer.write_all(&header).await?;
-                self.writer.write_all(&frame.payload).await?;
-
-                if self.crc_enabled {
-                    let crc = crc32fast::hash(&frame.payload);
-                    self.writer.write_all(&crc.to_le_bytes()).await?;
-                }
+                self.write_unflushed(frame).await?;
             }
             self.writer.flush().await?;
             Ok(())
@@ -229,12 +291,15 @@ mod tokio_impl {
 
     /// Reads [`Frame`]s from an `AsyncRead` stream.
     ///
-    /// Reads the wire header to determine payload size, then reads the full payload.
-    /// When CRC is enabled, the last 4 bytes of each frame's wire payload are
-    /// treated as a CRC32 checksum and verified against the preceding data.
+    /// Reads the wire header to determine payload size, then reads the full
+    /// payload. The header checksum is verified before the payload is read,
+    /// and the trailing frame checksum is verified against header and payload;
+    /// both are stripped from the returned frame.
     pub struct FramedReader<R> {
         reader: R,
-        crc_enabled: bool,
+        /// The dataflow of the frame being read, once its header checksum
+        /// was verified (see [`Self::verified_dataflow`]).
+        verified_dataflow: Option<DataflowId>,
     }
 
     impl<R: AsyncRead + Unpin> FramedReader<R> {
@@ -242,20 +307,17 @@ mod tokio_impl {
         pub fn new(reader: R) -> Self {
             Self {
                 reader,
-                crc_enabled: false,
+                verified_dataflow: None,
             }
         }
 
-        /// Create a new framed reader with CRC32 verification enabled.
-        ///
-        /// When enabled, each frame is expected to carry a 4-byte CRC32 trailer
-        /// appended by the writer. The reader verifies the checksum and strips
-        /// it from the payload before returning the frame.
-        pub fn with_crc(reader: R) -> Self {
-            Self {
-                reader,
-                crc_enabled: true,
-            }
+        /// The dataflow of the last frame [`Self::read_frame`] read or failed
+        /// to read, if its header checksum was verified: a frame whose
+        /// payload fails its checksum, or that announces a payload over the
+        /// limit, belongs to that dataflow. `None` if the header itself
+        /// could not be read or verified.
+        pub fn verified_dataflow(&self) -> Option<DataflowId> {
+            self.verified_dataflow
         }
 
         /// Read a single frame from the stream.
@@ -264,9 +326,10 @@ mod tokio_impl {
         ///
         /// - [`TransportError::ConnectionClosed`] if EOF is reached cleanly at a frame boundary
         /// - [`TransportError::PayloadTooLarge`] if the declared length exceeds max
-        /// - [`TransportError::ChecksumMismatch`] if CRC is enabled and verification fails
+        /// - [`TransportError::ChecksumMismatch`] if a checksum does not match
         /// - [`TransportError::Io`] on read failure (including unexpected EOF mid-frame)
         pub async fn read_frame(&mut self) -> Result<Frame, TransportError> {
+            self.verified_dataflow = None;
             // Read header byte-by-byte to distinguish clean EOF from mid-header disconnect.
             // A clean close is when we get 0 bytes before reading any header data.
             // A partial header read indicates a protocol error or peer crash.
@@ -300,14 +363,35 @@ mod tokio_impl {
                 TransportError::Io(io::Error::new(io::ErrorKind::UnexpectedEof, e.to_string()))
             })? as usize;
 
-            if wire_length > MAX_MESSAGE_SIZE + 4 {
+            // Verify the header before trusting `length`: a corrupted length
+            // would otherwise make the reader consume the wrong number of bytes
+            // (or wait for bytes that never arrive).
+            let mut crc_bytes = [0u8; CRC_SIZE];
+            self.reader.read_exact(&mut crc_bytes).await.map_err(|e| {
+                if e.kind() == io::ErrorKind::UnexpectedEof {
+                    TransportError::Io(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "connection closed mid-header",
+                    ))
+                } else {
+                    TransportError::Io(e)
+                }
+            })?;
+            let expected = u32::from_le_bytes(crc_bytes);
+            let actual = crc32fast::hash(&header);
+            if actual != expected {
+                return Err(TransportError::ChecksumMismatch { expected, actual });
+            }
+            self.verified_dataflow = Some(dataflow_id);
+
+            if wire_length > MAX_MESSAGE_SIZE + CRC_SIZE {
                 return Err(TransportError::PayloadTooLarge {
                     size: wire_length,
                     max: MAX_MESSAGE_SIZE,
                 });
             }
 
-            // Read the full wire payload (includes CRC trailer when enabled)
+            // Read the full wire payload (includes the CRC trailer)
             let mut wire_data = vec![0u8; wire_length];
             self.reader.read_exact(&mut wire_data).await.map_err(|e| {
                 if e.kind() == io::ErrorKind::UnexpectedEof {
@@ -320,29 +404,25 @@ mod tokio_impl {
                 }
             })?;
 
-            let payload = if self.crc_enabled {
-                if wire_length < 4 {
-                    return Err(TransportError::Io(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "frame too short for CRC32 trailer",
-                    )));
-                }
-                let payload_len = wire_length - 4;
-                let expected = u32::from_le_bytes([
-                    wire_data[payload_len],
-                    wire_data[payload_len + 1],
-                    wire_data[payload_len + 2],
-                    wire_data[payload_len + 3],
-                ]);
-                let actual = crc32fast::hash(&wire_data[..payload_len]);
-                if actual != expected {
-                    return Err(TransportError::ChecksumMismatch { expected, actual });
-                }
-                wire_data.truncate(payload_len);
-                wire_data
-            } else {
-                wire_data
-            };
+            if wire_length < CRC_SIZE {
+                return Err(TransportError::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "frame too short for CRC32 trailer",
+                )));
+            }
+            let payload_len = wire_length - CRC_SIZE;
+            let expected = u32::from_le_bytes([
+                wire_data[payload_len],
+                wire_data[payload_len + 1],
+                wire_data[payload_len + 2],
+                wire_data[payload_len + 3],
+            ]);
+            let actual = frame_crc(&header, &wire_data[..payload_len]);
+            if actual != expected {
+                return Err(TransportError::ChecksumMismatch { expected, actual });
+            }
+            wire_data.truncate(payload_len);
+            let payload = wire_data;
 
             Ok(Frame {
                 dataflow_id,
@@ -412,14 +492,36 @@ mod tokio_impl {
         ///
         /// Returns a receiver that will get the payload bytes for frames
         /// matching the given `(dataflow_id, channel_id)` pair.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`TransportError::InvalidRegistration`] if the pair is
+        /// already registered (a second registration used to silently replace
+        /// the first receiver) or if [`DemuxConfig::channel_buffer`] is 0.
         pub fn register_channel(
             &mut self,
             dataflow_id: DataflowId,
             channel_id: u64,
-        ) -> ChannelReceiver {
-            let (tx, rx) = mpsc::channel(self.config.channel_buffer);
-            self.channels.insert((dataflow_id, channel_id), tx);
-            rx
+        ) -> Result<ChannelReceiver, TransportError> {
+            if self.config.channel_buffer == 0 {
+                return Err(TransportError::InvalidRegistration {
+                    reason: "demuxer channel buffer must be at least 1".into(),
+                });
+            }
+            match self.channels.entry((dataflow_id, channel_id)) {
+                std::collections::hash_map::Entry::Occupied(_) => {
+                    Err(TransportError::InvalidRegistration {
+                        reason: format!(
+                            "channel {channel_id} of dataflow {dataflow_id} is already registered"
+                        ),
+                    })
+                }
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    let (tx, rx) = mpsc::channel(self.config.channel_buffer);
+                    slot.insert(tx);
+                    Ok(rx)
+                }
+            }
         }
 
         /// Run the demuxer, reading frames until the connection closes or an error occurs.
@@ -429,11 +531,22 @@ mod tokio_impl {
         /// - An I/O error occurs
         /// - All channel senders are dropped (no one to deliver to)
         pub async fn run(mut self) -> Result<(), TransportError> {
+            match self.run_until_end().await {
+                DemuxEnd::Eof | DemuxEnd::ReceiversDropped | DemuxEnd::Released => Ok(()),
+                DemuxEnd::Failed(e) => Err(e),
+            }
+        }
+
+        /// Like [`run`](Self::run), but tells a peer's EOF apart from every
+        /// receiver having been dropped. The registered channels stay open
+        /// until the demuxer is dropped, so the caller can report why the
+        /// connection ended before anyone sees them close.
+        pub(crate) async fn run_until_end(&mut self) -> DemuxEnd {
             loop {
                 let frame = match self.reader.read_frame().await {
                     Ok(f) => f,
-                    Err(TransportError::ConnectionClosed) => return Ok(()),
-                    Err(e) => return Err(e),
+                    Err(TransportError::ConnectionClosed) => return DemuxEnd::Eof,
+                    Err(e) => return DemuxEnd::Failed(e),
                 };
 
                 let key = (frame.dataflow_id, frame.channel_id);
@@ -447,10 +560,99 @@ mod tokio_impl {
 
                 // If all channels are gone, stop
                 if self.channels.is_empty() {
-                    return Ok(());
+                    return DemuxEnd::ReceiversDropped;
                 }
             }
         }
+
+        /// Like [`run`](Self::run), but keeps reading (and discarding frames
+        /// nobody receives any more) until the peer closes the connection,
+        /// even after every channel is gone, and stops only `linger` after
+        /// `closed` fires.
+        ///
+        /// The read half of a connection must not be released while the peer
+        /// may still be sending: closing a socket with unread data makes the
+        /// OS reset the connection, which can destroy frames this node wrote
+        /// last (an acknowledgement, an end-of-stream marker, a `Cancel`)
+        /// before the peer has read them.
+        pub async fn run_lingering(
+            mut self,
+            closed: tokio_util::sync::CancellationToken,
+            linger: std::time::Duration,
+        ) -> Result<(), TransportError> {
+            match self.run_lingering_until_end(closed, linger).await {
+                DemuxEnd::Failed(e) => Err(e),
+                DemuxEnd::Eof | DemuxEnd::ReceiversDropped | DemuxEnd::Released => Ok(()),
+            }
+        }
+
+        /// Like [`run_lingering`](Self::run_lingering), but tells why it
+        /// stopped, and leaves the registered channels open until the demuxer
+        /// is dropped, so the caller can report why the connection ended
+        /// before anyone sees those channels close.
+        pub(crate) async fn run_lingering_until_end(
+            &mut self,
+            closed: tokio_util::sync::CancellationToken,
+            linger: std::time::Duration,
+        ) -> DemuxEnd {
+            /// How often (in frames) a peer that never lets this task block
+            /// is checked against the linger deadline.
+            const CHECK_EVERY: u32 = 64;
+            // The read and the send usually complete at once; `expired` is
+            // only polled (it takes locks) when this task would block anyway.
+            let expired = async {
+                closed.cancelled().await;
+                tokio::time::sleep(linger).await;
+            };
+            tokio::pin!(expired);
+            let mut frames: u32 = 0;
+            let mut deadline = None;
+            loop {
+                let frame = tokio::select! {
+                    biased;
+                    frame = self.reader.read_frame() => match frame {
+                        Ok(f) => f,
+                        Err(TransportError::ConnectionClosed) => return DemuxEnd::Eof,
+                        Err(e) => return DemuxEnd::Failed(e),
+                    },
+                    _ = &mut expired => return DemuxEnd::Released,
+                };
+                frames = frames.wrapping_add(1);
+                if frames % CHECK_EVERY == 0 {
+                    if deadline.is_none() && closed.is_cancelled() {
+                        deadline = Some(tokio::time::Instant::now() + linger);
+                    }
+                    if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                        return DemuxEnd::Released;
+                    }
+                }
+                let key = (frame.dataflow_id, frame.channel_id);
+                if let Some(tx) = self.channels.get(&key) {
+                    let sent = tokio::select! {
+                        biased;
+                        sent = tx.send(frame.payload) => sent,
+                        _ = &mut expired => return DemuxEnd::Released,
+                    };
+                    if sent.is_err() {
+                        self.channels.remove(&key);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Why a [`Demuxer`] stopped.
+    #[derive(Debug)]
+    pub(crate) enum DemuxEnd {
+        /// The peer closed the connection.
+        Eof,
+        /// Every registered receiver was dropped.
+        ReceiversDropped,
+        /// Reading failed (I/O error, corrupt or oversize frame).
+        Failed(TransportError),
+        /// The owner released the connection and the linger period expired
+        /// (see [`Demuxer::run_lingering`]).
+        Released,
     }
 
     /// A multiplexer that collects frames from multiple channel senders and
@@ -514,14 +716,24 @@ mod tokio_impl {
         ///
         /// The sender can be cloned and shared across tasks. Each clone can
         /// submit frames for any channel_id.
-        pub fn new(writer: W, config: MuxConfig) -> (Self, MuxerSender) {
+        ///
+        /// # Errors
+        ///
+        /// [`TransportError::InvalidRegistration`] if
+        /// [`MuxConfig::buffer_size`] is 0.
+        pub fn new(writer: W, config: MuxConfig) -> Result<(Self, MuxerSender), TransportError> {
+            if config.buffer_size == 0 {
+                return Err(TransportError::InvalidRegistration {
+                    reason: "MuxConfig::buffer_size must be at least 1".into(),
+                });
+            }
             let (tx, rx) = mpsc::channel(config.buffer_size);
             let muxer = Self {
                 writer: FramedWriter::new(writer),
                 receiver: rx,
             };
             let sender = MuxerSender { sender: tx };
-            (muxer, sender)
+            Ok((muxer, sender))
         }
 
         /// Run the muxer, writing frames until all senders are dropped or an error occurs.
@@ -792,9 +1004,15 @@ mod transport_tests {
         let config = DemuxConfig { channel_buffer: 16 };
         let mut demuxer = Demuxer::new(server, config);
 
-        let mut rx1 = demuxer.register_channel(DataflowId::from_bytes([1u8; 16]), 1);
-        let mut rx2 = demuxer.register_channel(DataflowId::from_bytes([1u8; 16]), 2);
-        let mut rx3 = demuxer.register_channel(DataflowId::from_bytes([1u8; 16]), 3);
+        let mut rx1 = demuxer
+            .register_channel(DataflowId::from_bytes([1u8; 16]), 1)
+            .unwrap();
+        let mut rx2 = demuxer
+            .register_channel(DataflowId::from_bytes([1u8; 16]), 2)
+            .unwrap();
+        let mut rx3 = demuxer
+            .register_channel(DataflowId::from_bytes([1u8; 16]), 3)
+            .unwrap();
 
         // Write interleaved frames
         writer
@@ -847,13 +1065,40 @@ mod transport_tests {
     }
 
     #[tokio::test]
+    async fn demuxer_rejects_duplicate_and_zero_buffer_registrations() {
+        let (_client, server) = duplex(64);
+        let df = DataflowId::from_bytes([1u8; 16]);
+        let mut demuxer = Demuxer::new(server, DemuxConfig::default());
+        let _rx = demuxer.register_channel(df, 1).unwrap();
+        assert!(matches!(
+            demuxer.register_channel(df, 1),
+            Err(TransportError::InvalidRegistration { .. })
+        ));
+        // Same channel id of another dataflow is a different key.
+        assert!(
+            demuxer
+                .register_channel(DataflowId::from_bytes([2u8; 16]), 1)
+                .is_ok()
+        );
+
+        let (_client, server) = duplex(64);
+        let mut zero = Demuxer::new(server, DemuxConfig { channel_buffer: 0 });
+        assert!(matches!(
+            zero.register_channel(df, 1),
+            Err(TransportError::InvalidRegistration { .. })
+        ));
+    }
+
+    #[tokio::test]
     async fn demuxer_unregistered_channel_silently_dropped() {
         let (client, server) = duplex(8192);
         let mut writer = FramedWriter::new(client);
 
         let config = DemuxConfig::default();
         let mut demuxer = Demuxer::new(server, config);
-        let mut rx1 = demuxer.register_channel(DataflowId::from_bytes([1u8; 16]), 1);
+        let mut rx1 = demuxer
+            .register_channel(DataflowId::from_bytes([1u8; 16]), 1)
+            .unwrap();
 
         // Write to registered and unregistered channels
         writer
@@ -887,7 +1132,9 @@ mod transport_tests {
 
         let config = DemuxConfig::default();
         let mut demuxer = Demuxer::new(server, config);
-        let rx1 = demuxer.register_channel(DataflowId::from_bytes([1u8; 16]), 1);
+        let rx1 = demuxer
+            .register_channel(DataflowId::from_bytes([1u8; 16]), 1)
+            .unwrap();
 
         // Drop the receiver before sending
         drop(rx1);
@@ -915,7 +1162,7 @@ mod transport_tests {
         let mut reader = FramedReader::new(server);
 
         let config = MuxConfig { buffer_size: 16 };
-        let (muxer, sender) = Muxer::new(client, config);
+        let (muxer, sender) = Muxer::new(client, config).unwrap();
 
         let muxer_handle = tokio::spawn(async move { muxer.run().await });
 
@@ -946,7 +1193,7 @@ mod transport_tests {
         let mut reader = FramedReader::new(server);
 
         let config = MuxConfig { buffer_size: 64 };
-        let (muxer, sender) = Muxer::new(client, config);
+        let (muxer, sender) = Muxer::new(client, config).unwrap();
 
         let muxer_handle = tokio::spawn(async move { muxer.run_batched().await });
 
@@ -977,7 +1224,7 @@ mod transport_tests {
         let mut reader = FramedReader::new(server);
 
         let config = MuxConfig::default();
-        let (muxer, sender) = Muxer::new(client, config);
+        let (muxer, sender) = Muxer::new(client, config).unwrap();
         let sender2 = sender.clone();
 
         let muxer_handle = tokio::spawn(async move { muxer.run().await });
@@ -1003,12 +1250,22 @@ mod transport_tests {
         assert_eq!(ids, vec![1, 2]);
     }
 
+    /// A zero-capacity queue used to panic inside `mpsc::channel(0)`.
+    #[tokio::test]
+    async fn muxer_rejects_zero_buffer() {
+        let (client, _server) = duplex(64);
+        assert!(matches!(
+            Muxer::new(client, MuxConfig { buffer_size: 0 }),
+            Err(TransportError::InvalidRegistration { .. })
+        ));
+    }
+
     #[tokio::test]
     async fn muxer_send_after_shutdown() {
         let (client, _server) = duplex(8192);
 
         let config = MuxConfig { buffer_size: 4 };
-        let (muxer, sender) = Muxer::new(client, config);
+        let (muxer, sender) = Muxer::new(client, config).unwrap();
 
         // Drop muxer immediately (simulates shutdown)
         drop(muxer);
@@ -1028,15 +1285,19 @@ mod transport_tests {
 
         // Peer A: muxer on a_write, demuxer on a_read
         let mux_config = MuxConfig { buffer_size: 32 };
-        let (muxer_a, sender_a) = Muxer::new(a_write, mux_config.clone());
+        let (muxer_a, sender_a) = Muxer::new(a_write, mux_config.clone()).unwrap();
         let demux_config = DemuxConfig { channel_buffer: 32 };
         let mut demuxer_a = Demuxer::new(a_read, demux_config.clone());
-        let mut rx_a = demuxer_a.register_channel(DataflowId::from_bytes([1u8; 16]), 100);
+        let mut rx_a = demuxer_a
+            .register_channel(DataflowId::from_bytes([1u8; 16]), 100)
+            .unwrap();
 
         // Peer B: muxer on b_write, demuxer on b_read
-        let (muxer_b, sender_b) = Muxer::new(b_write, mux_config);
+        let (muxer_b, sender_b) = Muxer::new(b_write, mux_config).unwrap();
         let mut demuxer_b = Demuxer::new(b_read, demux_config);
-        let mut rx_b = demuxer_b.register_channel(DataflowId::from_bytes([1u8; 16]), 200);
+        let mut rx_b = demuxer_b
+            .register_channel(DataflowId::from_bytes([1u8; 16]), 200)
+            .unwrap();
 
         // Start background tasks
         let ha = tokio::spawn(async move { muxer_a.run().await });
@@ -1078,6 +1339,73 @@ mod transport_tests {
         db.await.unwrap().unwrap();
     }
 
+    /// A released demuxer must stop `linger` after `closed` even when the
+    /// peer keeps sending so fast that reading never blocks.
+    #[test]
+    fn lingering_demuxer_stops_even_if_reading_never_blocks() {
+        use std::task::Poll;
+        use tokio::io::{AsyncRead, ReadBuf};
+
+        /// Serves the same encoded frame forever, always ready.
+        struct Endless {
+            frame: Vec<u8>,
+            at: usize,
+        }
+
+        impl AsyncRead for Endless {
+            fn poll_read(
+                mut self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                while buf.remaining() > 0 {
+                    let at = self.at;
+                    let n = buf.remaining().min(self.frame.len() - at);
+                    buf.put_slice(&self.frame[at..at + n]);
+                    self.at = (at + n) % self.frame.len();
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            let result = rt.block_on(async {
+                let mut writer = FramedWriter::new(Vec::new());
+                let frame = Frame {
+                    dataflow_id: DataflowId::from_bytes([1u8; 16]),
+                    channel_id: 1,
+                    payload: vec![0; 16],
+                };
+                writer.write_frame(&frame).await.unwrap();
+                let demuxer = Demuxer::new(
+                    Endless {
+                        frame: writer.into_inner(),
+                        at: 0,
+                    },
+                    DemuxConfig { channel_buffer: 4 },
+                );
+                let closed = tokio_util::sync::CancellationToken::new();
+                closed.cancel();
+                tokio::spawn(demuxer.run_lingering(closed, std::time::Duration::from_millis(100)))
+                    .await
+                    .unwrap()
+            });
+            let _ = done_tx.send(result.is_ok());
+        });
+        let stopped = done_rx.recv_timeout(std::time::Duration::from_secs(10));
+        assert_eq!(
+            stopped,
+            Ok(true),
+            "the demuxer kept reading past its linger"
+        );
+    }
+
     #[cfg(feature = "transport")]
     mod crc_tests {
         use super::*;
@@ -1095,11 +1423,11 @@ mod transport_tests {
 
             let frame_clone = frame.clone();
             let write_handle = tokio::spawn(async move {
-                let mut writer = FramedWriter::with_crc(client);
+                let mut writer = FramedWriter::new(client);
                 writer.write_frame(&frame_clone).await.unwrap();
             });
 
-            let mut reader = FramedReader::with_crc(server);
+            let mut reader = FramedReader::new(server);
             let received = reader.read_frame().await.unwrap();
 
             assert_eq!(received.channel_id, frame.channel_id);
@@ -1118,22 +1446,18 @@ mod transport_tests {
             };
 
             let mut wire = Vec::new();
-            // Header
-            wire.extend_from_slice(frame.dataflow_id.as_bytes());
-            wire.extend_from_slice(&frame.channel_id.to_le_bytes());
-            let wire_len = (frame.payload.len() + 4) as u32; // payload + CRC
-            wire.extend_from_slice(&wire_len.to_le_bytes());
-            // Payload
+            let header = encode_header(&frame, (frame.payload.len() + CRC_SIZE) as u32);
+            wire.extend_from_slice(&header);
+            wire.extend_from_slice(&crc32fast::hash(&header).to_le_bytes());
             wire.extend_from_slice(&frame.payload);
-            // CRC of original payload
-            let crc = crc32fast::hash(&frame.payload);
+            let crc = frame_crc(&header, &frame.payload);
             wire.extend_from_slice(&crc.to_le_bytes());
 
-            // Corrupt one byte in the payload area (after the 28-byte header)
-            wire[28] ^= 0xFF;
+            // Corrupt one byte in the payload area (after header + header CRC)
+            wire[HEADER_SIZE + CRC_SIZE] ^= 0xFF;
 
             let cursor = std::io::Cursor::new(wire);
-            let mut reader = FramedReader::with_crc(cursor);
+            let mut reader = FramedReader::new(cursor);
             let result = reader.read_frame().await;
 
             match result {
@@ -1142,6 +1466,31 @@ mod transport_tests {
                     assert_ne!(actual, crc);
                 }
                 other => panic!("expected ChecksumMismatch, got: {other:?}"),
+            }
+        }
+
+        #[tokio::test]
+        async fn crc_rejects_every_single_bit_header_flip() {
+            let frame = Frame {
+                dataflow_id: DataflowId::from_bytes([0x5A; 16]),
+                channel_id: 0x0102_0304_0506_0708,
+                payload: b"payload".to_vec(),
+            };
+            let mut wire = Vec::new();
+            FramedWriter::new(&mut wire)
+                .write_frame(&frame)
+                .await
+                .unwrap();
+            for byte in 0..HEADER_SIZE + CRC_SIZE {
+                for bit in 0..8 {
+                    let mut corrupted = wire.clone();
+                    corrupted[byte] ^= 1 << bit;
+                    let result = FramedReader::new(&corrupted[..]).read_frame().await;
+                    assert!(
+                        matches!(result, Err(TransportError::ChecksumMismatch { .. })),
+                        "bit {bit} of byte {byte}: {result:?}"
+                    );
+                }
             }
         }
 
@@ -1160,11 +1509,11 @@ mod transport_tests {
 
             let frames_clone = frames.clone();
             let write_handle = tokio::spawn(async move {
-                let mut writer = FramedWriter::with_crc(client);
+                let mut writer = FramedWriter::new(client);
                 writer.write_frames(&frames_clone).await.unwrap();
             });
 
-            let mut reader = FramedReader::with_crc(server);
+            let mut reader = FramedReader::new(server);
             for expected in &frames {
                 let received = reader.read_frame().await.unwrap();
                 assert_eq!(received, *expected);
@@ -1173,27 +1522,65 @@ mod transport_tests {
             write_handle.await.unwrap();
         }
 
+        /// After a payload checksum failure the reader still knows (from the
+        /// verified header) whose frame it was; after a header failure it
+        /// does not.
         #[tokio::test]
-        async fn no_crc_is_default() {
-            let (client, server) = tokio::io::duplex(65536);
+        async fn reader_reports_the_dataflow_of_a_frame_that_failed_after_its_header() {
+            let df = DataflowId::new();
+            let frame = Frame {
+                dataflow_id: df,
+                channel_id: 3,
+                payload: b"payload".to_vec(),
+            };
+            let mut wire = Vec::new();
+            FramedWriter::new(&mut wire)
+                .write_frame(&frame)
+                .await
+                .unwrap();
 
+            let mut payload_flip = wire.clone();
+            payload_flip[HEADER_SIZE + CRC_SIZE] ^= 0x01;
+            let mut reader = FramedReader::new(&payload_flip[..]);
+            assert!(reader.read_frame().await.is_err());
+            assert_eq!(reader.verified_dataflow(), Some(df));
+
+            let mut header_flip = wire.clone();
+            header_flip[20] ^= 0x01;
+            let mut reader = FramedReader::new(&header_flip[..]);
+            assert!(reader.read_frame().await.is_err());
+            assert_eq!(reader.verified_dataflow(), None);
+        }
+        /// Checksums are not optional: every frame carries both of them.
+        #[tokio::test]
+        async fn every_frame_carries_both_checksums() {
             let frame = Frame {
                 dataflow_id: DataflowId::new(),
                 channel_id: 1,
-                payload: b"no crc".to_vec(),
+                payload: b"checked".to_vec(),
             };
-
-            let frame_clone = frame.clone();
-            let write_handle = tokio::spawn(async move {
-                let mut writer = FramedWriter::new(client);
-                writer.write_frame(&frame_clone).await.unwrap();
-            });
-
-            let mut reader = FramedReader::new(server);
-            let received = reader.read_frame().await.unwrap();
-            assert_eq!(received, frame);
-
-            write_handle.await.unwrap();
+            let mut wire = Vec::new();
+            FramedWriter::new(&mut wire)
+                .write_frame(&frame)
+                .await
+                .unwrap();
+            assert_eq!(
+                wire.len(),
+                HEADER_SIZE + CRC_SIZE + frame.payload.len() + CRC_SIZE
+            );
+            let header: [u8; HEADER_SIZE] = wire[..HEADER_SIZE].try_into().unwrap();
+            assert_eq!(
+                wire[HEADER_SIZE..HEADER_SIZE + CRC_SIZE],
+                crc32fast::hash(&header).to_le_bytes()
+            );
+            assert_eq!(
+                wire[wire.len() - CRC_SIZE..],
+                frame_crc(&header, &frame.payload).to_le_bytes()
+            );
+            assert_eq!(
+                FramedReader::new(&wire[..]).read_frame().await.unwrap(),
+                frame
+            );
         }
     }
 }

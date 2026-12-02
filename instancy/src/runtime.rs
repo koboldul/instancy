@@ -32,16 +32,20 @@ use crate::dataflow::channels::wake::WakeHandle;
 use crate::dataflow::control::{ControlBroadcast, ControlReceiver, ControlSender};
 use crate::dataflow::dataflow_builder::{DataflowBuilder, LogicalDataflow};
 use crate::dataflow::executor::{DataflowExecutor, ExecutorConfig};
+#[cfg(any(feature = "transport", feature = "test-utils"))]
 use crate::dataflow::graph::OperatorInfo;
-use crate::dataflow::stage_executor::{
-    CombinedStageExecutor, ExchangeInput, ExchangeOutput, materialize_stage_executor,
-};
-use crate::error::{Error, Result, RuntimeError, TopologyError};
+use crate::dataflow::plan::{Parallelism, PhysicalPlan};
+#[cfg(feature = "transport")]
+use crate::error::TopologyError;
+use crate::error::{Error, Result, RuntimeError};
 use crate::progress::progress_channel::{WorkerProgressChannels, create_progress_channels};
 use crate::progress::timestamp::Timestamp;
 use crate::scheduler::policy::SchedulePolicy;
 use crate::worker::WorkerContext;
 use crate::worker_pool::{WorkerPool, WorkerPoolConfig};
+
+#[cfg(feature = "transport")]
+mod cluster_lifecycle;
 
 /// Configuration for creating a [`RuntimeHandle`].
 ///
@@ -214,12 +218,15 @@ pub struct SpawnOptions {
     /// ```
     pub(crate) cancellation_token: Option<tokio_util::sync::CancellationToken>,
     /// When set, cancellation triggers a graceful drain phase instead of
-    /// immediate termination. The executor closes external inputs and
-    /// continues processing in-flight data until all operators complete
-    /// or the timeout expires.
+    /// immediate termination. The executor closes external inputs (later
+    /// sends fail with [`Error::ChannelClosed`]; everything already accepted
+    /// is still delivered) and continues processing in-flight data until all
+    /// operators complete or the timeout expires.
     ///
     /// If the drain completes before the timeout, the dataflow returns
     /// successfully. If the timeout expires, it returns `Err(Cancelled)`.
+    /// Cancellation caused by a failure (operator error, failed sibling
+    /// worker, lost peer) stops immediately without draining.
     ///
     /// # Example
     ///
@@ -409,6 +416,13 @@ impl SpawnOptions {
     /// data. If all operators complete within `timeout`, the dataflow
     /// returns successfully. Otherwise it returns `Err(Cancelled)`.
     ///
+    /// Once the drain begins, `send()` / `advance_to()` on the dataflow's
+    /// input senders fail with [`Error::ChannelClosed`]; every call that
+    /// already returned `Ok` is delivered. `source_async` producers are
+    /// stopped. The drain therefore does not wait for callers to drop their
+    /// senders. Failure-driven cancellation (an operator error, a failed
+    /// sibling worker, a lost peer) never drains.
+    ///
     /// # Example
     ///
     /// ```ignore
@@ -495,6 +509,175 @@ impl From<IoMode> for ChannelMode {
 }
 
 // ---------------------------------------------------------------------------
+// SourcePumps — deferred async-source pump threads
+// ---------------------------------------------------------------------------
+
+/// The async-source pump threads of a prepared worker, not started yet.
+///
+/// A pump runs user code (the `source_async` producer), so it must not start
+/// before the worker is allowed to run: a cluster dataflow starts its pumps
+/// only after the ready barrier, so a failed spawn never runs them.
+struct SourcePumps {
+    name: String,
+    pumps: Vec<Box<dyn FnOnce() + Send>>,
+}
+
+impl SourcePumps {
+    fn start(self) -> Result<()> {
+        for (pump_idx, pump) in self.pumps.into_iter().enumerate() {
+            std::thread::Builder::new()
+                .name(format!("source-pump-{}-{}", self.name, pump_idx))
+                .spawn(pump)
+                .map_err(|e| {
+                    Error::Runtime(RuntimeError::SpawnFailed {
+                        context: "failed to spawn pump thread".into(),
+                        source: Some(e),
+                    })
+                })?;
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MarkCompleted — record a cluster worker's success before its executor drops
+// ---------------------------------------------------------------------------
+
+/// Wraps a cluster worker's executor future and sets `flag` when the worker
+/// completes successfully, before the task drops the executor.
+#[cfg(feature = "transport")]
+struct MarkCompleted<F: std::future::Future<Output = Result<bool>>> {
+    inner: Pin<Box<F>>,
+    flag: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(feature = "transport")]
+impl<F: std::future::Future<Output = Result<bool>>> std::future::Future for MarkCompleted<F> {
+    type Output = Result<bool>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let poll = self.inner.as_mut().poll(cx);
+        if let Poll::Ready(Ok(true)) = &poll {
+            self.flag.store(true, std::sync::atomic::Ordering::Release);
+        }
+        poll
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SpawnAbortGuard — tell peers when spawn_cluster fails
+// ---------------------------------------------------------------------------
+
+/// Where a failed `spawn_cluster` sends its `Cancel`.
+#[cfg(feature = "transport")]
+enum SpawnAbortTarget {
+    /// Nobody to tell (dedicated connections before the transport exists:
+    /// dropping them is the signal).
+    Nobody,
+    /// Shared managers, before this dataflow registered with them.
+    Managers(
+        Arc<
+            std::collections::HashMap<
+                String,
+                crate::communication::shared_transport::SharedPeerManager,
+            >,
+        >,
+    ),
+    /// The dataflow's transport.
+    Transport(Arc<crate::communication::cluster_transport::ClusterTransport>),
+}
+
+/// Broadcasts `Cancel` to every peer if `spawn_cluster` returns an error or
+/// its future is dropped before the lifecycle coordinator takes over.
+///
+/// Without it, peers still in the handshake or ready barrier wait for their
+/// timeout, and a peer that already passed the ready barrier would run (and
+/// possibly report success) without this node.
+#[cfg(feature = "transport")]
+struct SpawnAbortGuard {
+    target: SpawnAbortTarget,
+    dataflow_id: crate::dataflow::id::DataflowId,
+    local_node_id: String,
+    timeout: std::time::Duration,
+    runtime_handle: tokio::runtime::Handle,
+    reason: Option<String>,
+}
+
+#[cfg(feature = "transport")]
+impl SpawnAbortGuard {
+    /// Record why the spawn failed (forwarded to peers) and pass the error on.
+    fn fail(&mut self, error: Error) -> Error {
+        if self.reason.is_none() {
+            self.reason = Some(error.to_string());
+        }
+        error
+    }
+
+    /// The lifecycle coordinator now owns cancellation.
+    fn disarm(&mut self) {
+        self.target = SpawnAbortTarget::Nobody;
+    }
+}
+
+#[cfg(feature = "transport")]
+impl Drop for SpawnAbortGuard {
+    fn drop(&mut self) {
+        let target = std::mem::replace(&mut self.target, SpawnAbortTarget::Nobody);
+        if matches!(target, SpawnAbortTarget::Nobody) {
+            return;
+        }
+        // Forwarded as a failure, so peers do not treat it as a graceful stop.
+        let reason = CancellationReason::WorkerFailed {
+            detail: format!(
+                "spawn_cluster failed on node {}: {}",
+                self.local_node_id,
+                self.reason
+                    .as_deref()
+                    .unwrap_or("aborted before the dataflow started")
+            ),
+        }
+        .to_string();
+        let dataflow_id = self.dataflow_id;
+        let timeout = self.timeout;
+        self.runtime_handle.spawn(async move {
+            use crate::communication::control_protocol::{
+                ControlMessage, broadcast_cancel_with_transport, encode_control_message, join_all,
+            };
+            let notify = async {
+                match &target {
+                    SpawnAbortTarget::Transport(transport) => {
+                        broadcast_cancel_with_transport(transport, dataflow_id, &reason).await;
+                    }
+                    SpawnAbortTarget::Managers(managers) => {
+                        let payload = encode_control_message(&ControlMessage::Cancel {
+                            reason: reason.clone(),
+                        });
+                        let sends: Vec<_> = managers
+                            .values()
+                            .map(|manager| {
+                                let frame = crate::communication::transport::Frame {
+                                    dataflow_id,
+                                    channel_id:
+                                        crate::communication::transport_session::CONTROL_CHANNEL_ID,
+                                    payload: payload.clone(),
+                                };
+                                manager.send_control_connected(frame)
+                            })
+                            .collect();
+                        join_all(sends).await;
+                    }
+                    SpawnAbortTarget::Nobody => {}
+                }
+            };
+            let _ = tokio::time::timeout(timeout, notify).await;
+            // Releasing the transport now lets a dedicated session flush the
+            // Cancel (its writers drain their queues) and close.
+            drop(target);
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
 // PeerRegistry — tracks cluster dataflows for peer-down notification
 // ---------------------------------------------------------------------------
 
@@ -538,6 +721,8 @@ impl ClusterCancelHandle {
 #[cfg(feature = "transport")]
 struct SharedRegistrationCleanup {
     dataflow_id: crate::dataflow::id::DataflowId,
+    /// The token of the registrations to remove (not a later dataflow's).
+    token: u64,
     peer_managers: Option<
         Arc<
             std::collections::HashMap<
@@ -553,6 +738,7 @@ struct SharedRegistrationCleanup {
 impl SharedRegistrationCleanup {
     fn new(
         dataflow_id: crate::dataflow::id::DataflowId,
+        token: u64,
         peer_managers: Arc<
             std::collections::HashMap<
                 String,
@@ -563,6 +749,7 @@ impl SharedRegistrationCleanup {
     ) -> Self {
         Self {
             dataflow_id,
+            token,
             peer_managers: Some(peer_managers),
             runtime_handle: runtime_handle.clone(),
         }
@@ -578,9 +765,10 @@ impl Drop for SharedRegistrationCleanup {
     fn drop(&mut self) {
         if let Some(peer_managers) = self.peer_managers.take() {
             let dataflow_id = self.dataflow_id;
+            let token = self.token;
             self.runtime_handle.spawn(async move {
                 for manager in peer_managers.values() {
-                    manager.unregister_dataflow(&dataflow_id).await;
+                    manager.unregister_registration(&dataflow_id, token).await;
                 }
             });
         }
@@ -617,9 +805,18 @@ struct PeerRegistryState {
     /// Maps peer_node_id → list of registrations referencing that peer.
     entries: std::collections::HashMap<String, Vec<PeerRegistration>>,
     /// Peers that have been reported as down. Registrations against these
-    /// peers are immediately cancelled.
+    /// peers are immediately cancelled. Bounded: the oldest reports are
+    /// forgotten first (see [`MAX_DOWN_PEERS`]).
     down_peers: std::collections::HashSet<String>,
+    /// `down_peers` in the order they were reported.
+    down_order: std::collections::VecDeque<String>,
 }
+
+/// How many departed nodes a [`PeerRegistry`] remembers. A dataflow spawned
+/// against a node forgotten here is no longer cancelled at once; it fails
+/// when it cannot connect or handshake with it.
+#[cfg(feature = "transport")]
+const MAX_DOWN_PEERS: usize = 1024;
 
 #[cfg(feature = "transport")]
 impl PeerRegistry {
@@ -629,6 +826,7 @@ impl PeerRegistry {
             state: Mutex::new(PeerRegistryState {
                 entries: std::collections::HashMap::new(),
                 down_peers: std::collections::HashSet::new(),
+                down_order: std::collections::VecDeque::new(),
             }),
         }
     }
@@ -709,8 +907,15 @@ impl PeerRegistry {
         {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
 
-            // Mark peer as permanently down so future registrations are rejected.
-            state.down_peers.insert(peer_node_id.to_string());
+            // Mark peer as down so future registrations are rejected.
+            if state.down_peers.insert(peer_node_id.to_string()) {
+                state.down_order.push_back(peer_node_id.to_string());
+                while state.down_order.len() > MAX_DOWN_PEERS {
+                    if let Some(oldest) = state.down_order.pop_front() {
+                        state.down_peers.remove(&oldest);
+                    }
+                }
+            }
 
             // Remove the downed peer's bucket and collect non-cancelled handles.
             if let Some(bucket) = state.entries.remove(peer_node_id) {
@@ -757,7 +962,11 @@ impl PeerRegistry {
     /// Returns true if the peer was in the down set.
     fn report_peer_recovered(&self, peer_node_id: &str) -> bool {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.down_peers.remove(peer_node_id)
+        let was_down = state.down_peers.remove(peer_node_id);
+        if was_down {
+            state.down_order.retain(|peer| peer != peer_node_id);
+        }
+        was_down
     }
 }
 
@@ -1025,6 +1234,59 @@ impl RuntimeHandle {
         self.active_count.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Count every notifier as active before any of them is registered, so
+    /// [`wait_idle`](Self::wait_idle) never observes a partially registered
+    /// multi-worker dataflow as idle.
+    ///
+    /// Returns a token that is cancelled once all of these notifiers have
+    /// completed (or been dropped); per-dataflow helper tasks select on it so
+    /// they exit when the dataflow does.
+    fn track_completion<'a>(
+        &self,
+        notifiers: impl ExactSizeIterator<Item = &'a mut CompletionNotifier>,
+    ) -> tokio_util::sync::CancellationToken {
+        let finished = tokio_util::sync::CancellationToken::new();
+        let all_finished = Arc::new(finished.clone().drop_guard());
+        self.active_count
+            .fetch_add(notifiers.len(), std::sync::atomic::Ordering::AcqRel);
+        for notifier in notifiers {
+            let active_count = Arc::clone(&self.active_count);
+            let idle_notify = Arc::clone(&self.idle_notify);
+            let all_finished = Arc::clone(&all_finished);
+            notifier.set_on_complete(Box::new(move || {
+                let prev = active_count.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                if prev == 1 {
+                    idle_notify.notify_waiters();
+                }
+                drop(all_finished);
+            }));
+        }
+        finished
+    }
+
+    /// Forward cancellation of the caller's token to `cancel` while the
+    /// dataflow runs. The bridge task exits when the user token fires, the
+    /// dataflow is cancelled, or the dataflow finishes (`finished`).
+    fn bridge_external_cancel(
+        &self,
+        user_token: Option<tokio_util::sync::CancellationToken>,
+        cancel: CancellationToken,
+        finished: tokio_util::sync::CancellationToken,
+    ) {
+        let Some(user_token) = user_token else {
+            return;
+        };
+        self.tokio_handle.spawn(async move {
+            tokio::select! {
+                _ = user_token.cancelled() => {
+                    cancel.cancel_with_reason(CancellationReason::UserRequested);
+                }
+                _ = cancel.cancelled_async() => {}
+                _ = finished.cancelled() => {}
+            }
+        });
+    }
+
     /// Returns the runtime name.
     pub fn name(&self) -> &str {
         &self.name
@@ -1229,10 +1491,37 @@ impl RuntimeHandle {
                                     .write()
                                     .unwrap_or_else(|e| e.into_inner());
                                 if let Some(ref mut topo) = *guard {
-                                    // Ignore error if node already exists (idempotent).
-                                    let _ = topo.add_node(
+                                    if let Some(existing) =
+                                        topo.nodes.iter_mut().find(|n| n.node_id == node_id)
+                                    {
+                                        // A rejoin with the same worker count is
+                                        // idempotent. A changed count means the node
+                                        // restarted with a new configuration: the live
+                                        // topology must reflect it, or later
+                                        // spawn_cluster calls would use stale worker
+                                        // ranges.
+                                        if existing.logical_workers != logical_workers {
+                                            #[cfg(feature = "tracing")]
+                                            tracing::warn!(
+                                                runtime = %runtime_name,
+                                                node_id = %node_id,
+                                                old_workers = existing.logical_workers,
+                                                new_workers = logical_workers,
+                                                "membership: node rejoined with a different worker count"
+                                            );
+                                            existing.logical_workers = logical_workers;
+                                        }
+                                    } else if let Err(_e) = topo.add_node(
                                         crate::execute::NodeConfig::new(&node_id, logical_workers),
-                                    );
+                                    ) {
+                                        #[cfg(feature = "tracing")]
+                                        tracing::warn!(
+                                            runtime = %runtime_name,
+                                            node_id = %node_id,
+                                            error = %_e,
+                                            "membership: failed to add joined node"
+                                        );
+                                    }
                                 } else {
                                     // No topology set yet — create one with just this node.
                                     let topo = crate::execute::ClusterTopology::multi_node(vec![
@@ -1337,8 +1626,10 @@ impl RuntimeHandle {
         dataflow.min_activation_duration = options.metrics_config.min_activation_duration;
         dataflow.max_timeline_events = options.metrics_config.max_timeline_events;
         dataflow.drain_timeout = options.drain_timeout;
+        let plan = PhysicalPlan::single(&dataflow.graph, &dataflow.stages)?;
         self.spawn_internal(
             dataflow,
+            &plan,
             options.io_mode.into(),
             options.priority,
             options.cancellation_token,
@@ -1350,13 +1641,11 @@ impl RuntimeHandle {
 
     /// Spawn N replicated workers from the same dataflow builder closure.
     ///
-    /// The `build` closure is called once to construct a single
+    /// The `build` closure is called once per spawn to construct a single
     /// [`LogicalDataflow`], which the runtime then materializes independently on
-    /// each worker.
-    ///
-    /// **Note:** With auto-parallelism or per-stage parallelism, the closure may
-    /// be called an additional time internally to probe the stage structure. The
-    /// closure should be free of one-time side effects.
+    /// each worker. The closure should be free of one-time side effects:
+    /// `SimpleRuntime::spawn_multi` and [`spawn_cluster`](Self::spawn_cluster)
+    /// still call it once per worker.
     ///
     /// Returns a [`MultiSpawnedDataflow`] with per-worker input senders and
     /// output receivers, shared cancellation, and aggregated completion.
@@ -1366,8 +1655,20 @@ impl RuntimeHandle {
     /// By default ([`SpawnOptions::per_stage_parallelism`] is `true`),
     /// stages with explicit parallelism (via `exchange_to`, `gather`,
     /// `rebalance_to`) get their specified worker count, while stages without
-    /// explicit parallelism use `num_workers`. Workers only materialize
-    /// operators for stages they participate in — there are no idle operators.
+    /// explicit parallelism use `num_workers`. A stage with parallelism `p`
+    /// runs on workers `0..p`, and workers only materialize operators for
+    /// stages they participate in — there are no idle operators. The dataflow
+    /// has as many workers as its largest stage
+    /// ([`MultiSpawnedDataflow::num_workers`]); every worker has an input
+    /// sender and an output receiver for every port, and those of a worker
+    /// that does not run the port are a sender that can only be dropped and a
+    /// receiver that stays empty.
+    ///
+    /// A pipeline edge between stages needs every worker that runs its source
+    /// to run its target too (the source's stage has at most the target's
+    /// parallelism); otherwise the spawn fails. A worker that runs only the
+    /// target sees that input as already ended. A loop's feedback edge needs
+    /// equal parallelism at both ends.
     ///
     /// With [`SpawnOptions::per_stage_parallelism(false)`](SpawnOptions::per_stage_parallelism),
     /// the legacy uniform behavior is used: all stages must have the same
@@ -1387,17 +1688,20 @@ impl RuntimeHandle {
     ///
     /// # Execution model
     ///
-    /// Each worker runs as an independent [`DataflowExecutor`] on the shared
-    /// pool. With per-stage parallelism enabled, cross-worker data routing
-    /// is handled by exchange channels at stage boundaries.
+    /// Each worker runs as an independent executor on the shared
+    /// pool, hosting the operators of the stages it participates in. Every
+    /// worker tracks progress over the whole graph and exchanges its progress
+    /// with every other worker. Cross-worker data routing is handled by
+    /// exchange channels at stage boundaries.
     ///
     /// # Errors
     ///
     /// - `num_workers` is 0 (when `auto_parallelism` is disabled)
     /// - `build` closure returns an error
-    /// - Replicas have mismatched graph topologies
     /// - With `per_stage_parallelism(false)`: dataflow contains exchange
     ///   operators with parallelism != `num_workers`
+    /// - A pipeline edge from a stage with more workers to one with fewer, or
+    ///   a feedback edge between stages with different parallelism
     ///
     /// # Example: partitioned input with multiple workers
     ///
@@ -1480,91 +1784,35 @@ impl RuntimeHandle {
         T: Timestamp,
         F: Fn(&mut DataflowBuilder<T>) -> Result<()>,
     {
-        if options.auto_parallelism {
-            // Auto-parallelism: probe the graph to determine stage 0
-            // parallelism from physical input/source_async count.
-            // When num_workers > 0, it acts as a minimum — the auto-detected
-            // count is used only if it's higher. Pass num_workers=0 to let
-            // auto-detection fully control parallelism.
-            let mut probe_builder = DataflowBuilder::new(format!("{name}/probe"));
-            build(&mut probe_builder)?;
-            let probe_df = probe_builder.build()?;
-            let stages = probe_df.stages().to_vec();
-
-            // Stage 0 parallelism = number of input + source_async operators.
-            let stage0_input_count =
-                probe_df.input_ports.len() + probe_df.async_source_wiring.len();
-            let auto_detected = stage0_input_count.max(1);
-            let default_parallelism = auto_detected.max(num_workers);
-            drop(probe_df);
-
-            if stages.is_empty() {
-                // No stages (trivial graph) — use default spawn path.
-                return self.spawn_multi_internal(
-                    name,
-                    default_parallelism,
-                    build,
-                    options.io_mode.into(),
-                    options.metrics_config.clone(),
-                    options.priority,
-                    options.cancellation_token,
-                    options.drain_timeout,
-                );
+        let mut builder = DataflowBuilder::new(name);
+        build(&mut builder)?;
+        let dataflow = builder.build()?;
+        let physical_inputs = dataflow.input_ports.len() + dataflow.async_source_wiring.len();
+        let parallelism = Parallelism::for_spawn_multi(
+            num_workers,
+            options.auto_parallelism,
+            options.per_stage_parallelism,
+            physical_inputs,
+        );
+        if let Parallelism::Uniform(n) = parallelism {
+            if n == 0 {
+                return Err(Error::Runtime(RuntimeError::InvalidConfig(
+                    "num_workers must be >= 1".into(),
+                )));
             }
-
-            // Check if per-stage parallelism is actually needed.
-            let stage_pars: Vec<usize> = stages
-                .iter()
-                .map(|s| s.parallelism.unwrap_or(default_parallelism))
-                .collect();
-            let all_same = stage_pars.iter().all(|&p| p == stage_pars[0]);
-
-            if all_same {
-                self.spawn_multi_internal(
-                    name,
-                    stage_pars[0],
-                    build,
-                    options.io_mode.into(),
-                    options.metrics_config.clone(),
-                    options.priority,
-                    options.cancellation_token,
-                    options.drain_timeout,
-                )
-            } else {
-                self.spawn_staged_se_internal(
-                    name,
-                    default_parallelism,
-                    build,
-                    options.io_mode.into(),
-                    options.metrics_config.clone(),
-                    options.priority,
-                    options.cancellation_token,
-                    options.drain_timeout,
-                )
-            }
-        } else if options.per_stage_parallelism {
-            self.spawn_staged_se_internal(
-                name,
-                num_workers,
-                build,
-                options.io_mode.into(),
-                options.metrics_config.clone(),
-                options.priority,
-                options.cancellation_token,
-                options.drain_timeout,
-            )
-        } else {
-            self.spawn_multi_internal(
-                name,
-                num_workers,
-                build,
-                options.io_mode.into(),
-                options.metrics_config.clone(),
-                options.priority,
-                options.cancellation_token,
-                options.drain_timeout,
-            )
+            validate_stage_parallelism(&dataflow, n)?;
         }
+        let plan = PhysicalPlan::new(&dataflow.graph, &dataflow.stages, parallelism)?;
+        self.spawn_planned(
+            name,
+            dataflow,
+            plan,
+            options.io_mode.into(),
+            options.metrics_config.clone(),
+            options.priority,
+            options.cancellation_token,
+            options.drain_timeout,
+        )
     }
 
     // -- Private sync implementations --
@@ -1573,6 +1821,7 @@ impl RuntimeHandle {
     fn spawn_internal<T: Timestamp>(
         &self,
         mut dataflow: LogicalDataflow<T>,
+        plan: &PhysicalPlan,
         mode: ChannelMode,
         priority: u32,
         external_cancel: Option<tokio_util::sync::CancellationToken>,
@@ -1581,8 +1830,17 @@ impl RuntimeHandle {
         pre_created_wake_handle: Option<WakeHandle>,
     ) -> Result<SpawnedDataflow<T>> {
         let dataflow_id = DataflowId::new();
+        #[cfg(any(debug_assertions, feature = "progress-check"))]
+        {
+            dataflow.check =
+                crate::progress::check::oracle::<T>(dataflow_id, worker_context.num_workers());
+        }
+        traced! {
+            dataflow.trace_site = Some((dataflow_id, LOCAL_NODE.into()));
+        }
         let (spawned, executor, mut notifier) = self.prepare_worker(
             &mut dataflow,
+            plan,
             mode,
             worker_context,
             progress_channels,
@@ -1593,37 +1851,14 @@ impl RuntimeHandle {
         )?;
 
         // Track active dataflow count for wait_idle()/shutdown_async().
-        self.active_count
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        let active_count = Arc::clone(&self.active_count);
-        let idle_notify = Arc::clone(&self.idle_notify);
-        notifier.set_on_complete(Box::new(move || {
-            let prev = active_count.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-            if prev == 1 {
-                idle_notify.notify_waiters();
-            }
-        }));
+        let finished = self.track_completion(std::iter::once(&mut notifier));
 
         self.registry
             .register(executor, notifier, dataflow_id, priority);
 
-        // If an external cancellation token was provided, spawn a bridge task
-        // that propagates cancellation from the user's token to our internal one.
-        // The task exits when either the user token fires OR the dataflow
-        // completes/cancels by other means.
-        if let Some(user_token) = external_cancel {
-            let cancel = spawned.cancel.clone();
-            self.tokio_handle.spawn(async move {
-                tokio::select! {
-                    _ = user_token.cancelled() => {
-                        cancel.cancel_with_reason(CancellationReason::UserRequested);
-                    }
-                    _ = cancel.cancelled_async() => {
-                        // Dataflow already cancelled/completed — exit cleanly.
-                    }
-                }
-            });
-        }
+        // If an external cancellation token was provided, bridge it to our
+        // internal token until the dataflow finishes.
+        self.bridge_external_cancel(external_cancel, spawned.cancel.clone(), finished);
 
         Ok(spawned)
     }
@@ -1642,6 +1877,7 @@ impl RuntimeHandle {
     fn prepare_worker<T: Timestamp>(
         &self,
         dataflow: &mut LogicalDataflow<T>,
+        plan: &PhysicalPlan,
         mode: ChannelMode,
         worker_context: WorkerContext,
         progress_channels: Option<WorkerProgressChannels<T>>,
@@ -1654,6 +1890,42 @@ impl RuntimeHandle {
         Pin<Box<DataflowExecutor<T>>>,
         CompletionNotifier,
     )> {
+        let (spawned, executor, notifier, pumps) = self.prepare_worker_deferred(
+            dataflow,
+            plan,
+            mode,
+            worker_context,
+            progress_channels,
+            pre_created_wake_handle,
+            parent_cancel,
+            control_broadcast,
+            timeline_start_time,
+        )?;
+        pumps.start()?;
+        Ok((spawned, executor, notifier))
+    }
+
+    /// [`prepare_worker`](Self::prepare_worker) without starting the
+    /// async-source pumps: the caller starts them once the worker may run
+    /// (for a cluster dataflow, after the ready barrier).
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn prepare_worker_deferred<T: Timestamp>(
+        &self,
+        dataflow: &mut LogicalDataflow<T>,
+        plan: &PhysicalPlan,
+        mode: ChannelMode,
+        worker_context: WorkerContext,
+        progress_channels: Option<WorkerProgressChannels<T>>,
+        pre_created_wake_handle: Option<WakeHandle>,
+        parent_cancel: Option<CancellationToken>,
+        control_broadcast: Option<(ControlSender, ControlReceiver)>,
+        timeline_start_time: Option<std::time::Instant>,
+    ) -> Result<(
+        SpawnedDataflow<T>,
+        Pin<Box<DataflowExecutor<T>>>,
+        CompletionNotifier,
+        SourcePumps,
+    )> {
         let has_async_sources = !dataflow.async_source_wiring.is_empty();
 
         if dataflow.operator_factories.is_empty()
@@ -1663,7 +1935,7 @@ impl RuntimeHandle {
             return Err(Error::Runtime(RuntimeError::EmptyDataflow));
         }
 
-        let parent = parent_cancel.unwrap_or_else(|| self.cancel.clone());
+        let parent = parent_cancel.as_ref().unwrap_or(&self.cancel);
         let cancel = parent.child_token();
         let cancel_handle = cancel.clone();
         let external_inputs_open = Arc::new(AtomicUsize::new(0));
@@ -1676,12 +1948,16 @@ impl RuntimeHandle {
 
         // Register wake handle on the cancellation token (and all ancestors)
         // so that cancel() wakes the sleeping executor promptly.
-        cancel.register_wake_handle(wake_handle.clone());
+        cancel.register_wake_handle_weak(&wake_handle);
 
         // --- Wire input ports ---
+        // Every worker gets a sender, so `take_input` succeeds everywhere; a
+        // worker that does not run the input drops its source (the sender
+        // can only be dropped) and does not wait for it.
+        let worker = worker_context.worker_index();
         let mut input_senders: Vec<(String, &'static str, Box<dyn std::any::Any + Send>)> =
             Vec::new();
-        let mut input_count = dataflow.input_port_wiring.len();
+        let mut input_count = 0;
         let input_ports = &dataflow.input_ports;
         let operator_factories = &mut dataflow.operator_factories;
         for (info, wiring) in input_ports
@@ -1690,28 +1966,37 @@ impl RuntimeHandle {
         {
             let (factory, sender_any) =
                 wiring(Arc::clone(&external_inputs_open), wake_handle.clone(), mode);
-            operator_factories.push((info.operator_index, factory));
+            if plan.runs(worker, info.operator_index) {
+                operator_factories.push((info.operator_index, factory));
+                input_count += 1;
+            }
             input_senders.push((info.name.clone(), info.type_name, sender_any));
         }
 
-        // --- Wire async source ports ---
+        // --- Wire async source ports (on the workers that run them) ---
         let mut pump_tasks: Vec<Box<dyn FnOnce() + Send>> = Vec::new();
         {
-            let async_count = dataflow.async_source_wiring.len();
-            input_count += async_count;
+            let drains_on_cancel = dataflow.drain_timeout.is_some();
             let operator_factories = &mut dataflow.operator_factories;
             for (op_idx, wiring) in dataflow.async_source_wiring.iter_mut() {
+                if !plan.runs(worker, *op_idx) {
+                    continue;
+                }
                 let (factory, pump) = wiring(
                     Arc::clone(&external_inputs_open),
                     wake_handle.clone(),
                     cancel.clone(),
+                    drains_on_cancel,
                 );
                 operator_factories.push((*op_idx, factory));
                 pump_tasks.push(pump);
+                input_count += 1;
             }
         }
 
         // --- Wire output ports ---
+        // Every worker gets a receiver; one that does not run the output
+        // operator gets an empty one.
         let mut output_receivers: Vec<(String, &'static str, Box<dyn std::any::Any + Send>)> =
             Vec::new();
         let output_ports = &dataflow.output_ports;
@@ -1721,11 +2006,13 @@ impl RuntimeHandle {
             .zip(dataflow.output_port_wiring.iter_mut())
         {
             let (replacement_factory, receiver_any) = wiring(mode, Some(wake_handle.clone()));
-            if let Some(pos) = operator_factories
-                .iter()
-                .position(|(idx, _)| *idx == info.operator_index)
-            {
-                operator_factories[pos] = (info.operator_index, replacement_factory);
+            if plan.runs(worker, info.operator_index) {
+                if let Some(pos) = operator_factories
+                    .iter()
+                    .position(|(idx, _)| *idx == info.operator_index)
+                {
+                    operator_factories[pos] = (info.operator_index, replacement_factory);
+                }
             }
             output_receivers.push((info.name.clone(), info.type_name, receiver_any));
         }
@@ -1733,6 +2020,7 @@ impl RuntimeHandle {
         // --- Materialize executor (but do NOT register yet) ---
         let executor_result = materialize_executor(
             dataflow,
+            plan,
             cancel,
             Some(wake_handle),
             worker_context,
@@ -1751,23 +2039,16 @@ impl RuntimeHandle {
             executor.set_control_broadcast(sender, receiver);
         }
 
-        let (completion, notifier) = DataflowCompletion::new();
+        let (completion, mut notifier) = DataflowCompletion::new();
+        notifier.cancel_on_failure(parent_cancel.unwrap_or_else(|| cancel_handle.clone()));
 
         // Capture metrics handle before executor is moved into the registry.
         let metrics = executor.metrics().cloned();
 
-        // --- Spawn async source pump tasks ---
-        for (pump_idx, pump) in pump_tasks.into_iter().enumerate() {
-            std::thread::Builder::new()
-                .name(format!("source-pump-{}-{}", name, pump_idx))
-                .spawn(pump)
-                .map_err(|e| {
-                    Error::Runtime(RuntimeError::SpawnFailed {
-                        context: "failed to spawn pump thread".into(),
-                        source: Some(e),
-                    })
-                })?;
-        }
+        let pumps = SourcePumps {
+            name: name.clone(),
+            pumps: pump_tasks,
+        };
 
         let spawned = SpawnedDataflow {
             name,
@@ -1779,35 +2060,29 @@ impl RuntimeHandle {
             _phantom: PhantomData,
         };
 
-        Ok((spawned, Box::pin(executor), notifier))
+        Ok((spawned, Box::pin(executor), notifier, pumps))
     }
 
+    /// Spawns `dataflow` on the workers of `plan`: the one routine behind
+    /// every [`spawn_multi`](Self::spawn_multi), whether every stage runs on
+    /// every worker or stages have different parallelism.
+    ///
+    /// The dataflow is built once and materialized per worker; each worker
+    /// runs the operators the plan assigns to it, with one progress tracker
+    /// over the whole graph connected to every other worker.
     #[allow(clippy::too_many_arguments)]
-    fn spawn_multi_internal<T, F>(
+    fn spawn_planned<T: Timestamp>(
         &self,
         name: &str,
-        num_workers: usize,
-        build: F,
+        mut dataflow: LogicalDataflow<T>,
+        plan: PhysicalPlan,
         mode: ChannelMode,
         metrics_config: crate::metrics::MetricsConfig,
         priority: u32,
         external_cancel: Option<tokio_util::sync::CancellationToken>,
         drain_timeout: Option<std::time::Duration>,
-    ) -> Result<MultiSpawnedDataflow<T>>
-    where
-        T: Timestamp,
-        F: Fn(&mut DataflowBuilder<T>) -> Result<()>,
-    {
-        if num_workers == 0 {
-            return Err(Error::Runtime(RuntimeError::InvalidConfig(
-                "num_workers must be >= 1".into(),
-            )));
-        }
-
-        // Phase 1: Build the logical dataflow once.
-        let mut builder = DataflowBuilder::new(name);
-        build(&mut builder)?;
-        let mut dataflow = builder.build()?;
+    ) -> Result<MultiSpawnedDataflow<T>> {
+        let num_workers = plan.total_workers();
         dataflow.collect_metrics = metrics_config.operator_summary;
         dataflow.channel_counters = metrics_config.channel_counters;
         dataflow.activation_timeline = metrics_config.activation_timeline;
@@ -1817,19 +2092,44 @@ impl RuntimeHandle {
         dataflow.max_timeline_events = metrics_config.max_timeline_events;
         dataflow.drain_timeout = drain_timeout;
 
-        // Phase 2: Validate per-stage parallelism compatibility.
-        // All explicit stage parallelism values must equal num_workers because
-        // per-stage executors are not yet implemented.
-        validate_stage_parallelism(&dataflow, num_workers)?;
-
-        // Phase 3: Create per-worker exchange channel factories.
+        // Phase 1: Create per-worker exchange channel factories: an exchange
+        // edge has one factory per worker that runs either end, from the
+        // source's workers to the target's.
         let mut worker_exchange_factories: Vec<
             Vec<(usize, crate::dataflow::schedulable::ChannelFactory)>,
         > = (0..num_workers).map(|_| Vec::new()).collect();
+        // The progress checker's matrix can route exchanges through the mock
+        // network (every batch encoded and decoded).
+        #[cfg(all(
+            feature = "transport",
+            any(debug_assertions, feature = "progress-check")
+        ))]
+        if dataflow.check_mock_network {
+            if !plan.is_uniform() {
+                return Err(Error::Runtime(RuntimeError::InvalidConfig(
+                    "the mock network needs every stage to run on every worker".into(),
+                )));
+            }
+            dataflow.exchange_creators.clear();
+            for (edge_idx, edge_capacity, creator) in
+                std::mem::take(&mut dataflow.exchange_network_creators)
+            {
+                let factories = creator.create_mock(num_workers, edge_capacity);
+                for (worker_idx, factory) in factories.into_iter().enumerate() {
+                    worker_exchange_factories[worker_idx].push((edge_idx, factory));
+                }
+            }
+        }
         if num_workers > 1 {
             let creators = std::mem::take(&mut dataflow.exchange_creators);
             let mut all_channel_collectors = Vec::new();
             for (edge_idx, edge_capacity, mut creator) in creators {
+                let edge = plan.edge(edge_idx).ok_or_else(|| {
+                    Error::Runtime(RuntimeError::InvalidConfig(format!(
+                        "exchange edge {edge_idx} is not in the physical plan"
+                    )))
+                })?;
+                let (sources, targets) = (edge.source_hosts, edge.target_hosts);
                 let ch_metrics = if metrics_config.channel_counters {
                     let c = std::sync::Arc::new(crate::metrics::ChannelMetricsCollector::new(
                         edge_idx,
@@ -1840,10 +2140,12 @@ impl RuntimeHandle {
                 } else {
                     None
                 };
-                let shared_factories = creator(num_workers, num_workers, edge_capacity, ch_metrics);
-                if shared_factories.len() != num_workers {
+                let shared_factories = creator(sources, targets, edge_capacity, ch_metrics);
+                let expected = sources.max(targets);
+                if shared_factories.len() != expected {
                     return Err(Error::Runtime(RuntimeError::InvalidConfig(format!(
-                        "exchange factory creator for edge {edge_idx} produced {} factories, expected {num_workers}",
+                        "exchange factory creator for edge {edge_idx} produced {} factories, \
+                         expected {expected} ({sources} senders, {targets} receivers)",
                         shared_factories.len()
                     ))));
                 }
@@ -1895,16 +2197,18 @@ impl RuntimeHandle {
 
         // Phase 5: Materialize all workers WITHOUT registering them yet.
         //
-        // This is critical for correctness: materialize_executor() calls
-        // tracker.initialize(), which broadcasts initial capabilities to peer
-        // workers' progress channels. If we registered (and thus polled)
-        // workers immediately, a fast worker could see incomplete global
-        // state before slower workers have initialized and broadcast their
-        // initial capabilities. By deferring registration until ALL workers
-        // are materialized, we guarantee every worker's progress channels
-        // contain the full set of initial capability broadcasts from all
-        // peers before any worker starts executing.
+        // Every tracker seeds every worker's initial capabilities from the
+        // plan (A4), so a worker that ran early would not see incomplete
+        // state; registering only once every worker is materialized still
+        // keeps a failed materialization from leaving running siblings.
         let dataflow_id = DataflowId::new();
+        #[cfg(any(debug_assertions, feature = "progress-check"))]
+        {
+            dataflow.check = crate::progress::check::oracle::<T>(dataflow_id, num_workers);
+        }
+        traced! {
+            dataflow.trace_site = Some((dataflow_id, LOCAL_NODE.into()));
+        }
         let mut prepared = Vec::with_capacity(num_workers);
         let mut spawned_count = 0usize;
 
@@ -1947,6 +2251,7 @@ impl RuntimeHandle {
             let ctrl = control_pairs[worker_idx].take();
             match self.prepare_worker(
                 &mut dataflow,
+                &plan,
                 mode,
                 ctx,
                 pc,
@@ -1976,23 +2281,13 @@ impl RuntimeHandle {
             }
         }
 
-        // Phase 6: Register all workers NOW — every worker's tracker has
-        // initialized and broadcast its initial capabilities, so all progress
-        // channels contain the complete initial state from all peers.
+        // Phase 6: Register all workers now that every one is materialized.
         //
         // Track each worker as an active dataflow for wait_idle()/shutdown_async().
+        // All workers are counted before any is registered.
+        let finished = self.track_completion(prepared.iter_mut().map(|(_, _, n)| n));
         let mut workers = Vec::with_capacity(num_workers);
-        for (spawned, executor, mut notifier) in prepared {
-            self.active_count
-                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-            let active_count = Arc::clone(&self.active_count);
-            let idle_notify = Arc::clone(&self.idle_notify);
-            notifier.set_on_complete(Box::new(move || {
-                let prev = active_count.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-                if prev == 1 {
-                    idle_notify.notify_waiters();
-                }
-            }));
+        for (spawned, executor, notifier) in prepared {
             self.registry
                 .register(executor, notifier, dataflow_id, priority);
             workers.push(spawned);
@@ -2006,668 +2301,14 @@ impl RuntimeHandle {
             _phantom: PhantomData,
         };
 
-        // If an external cancellation token was provided, spawn a bridge task
-        // that propagates cancellation to all workers. Exits when either fires.
-        if let Some(user_token) = external_cancel {
-            let cancel = if let Some(ref dc) = multi._dataflow_cancel {
-                dc.clone()
-            } else {
-                multi.workers[0].cancel.clone()
-            };
-            self.tokio_handle.spawn(async move {
-                tokio::select! {
-                    _ = user_token.cancelled() => {
-                        cancel.cancel_with_reason(CancellationReason::UserRequested);
-                    }
-                    _ = cancel.cancelled_async() => {
-                        // Dataflow already cancelled/completed — exit cleanly.
-                    }
-                }
-            });
-        }
-
-        Ok(multi)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn spawn_staged_se_internal<T, F>(
-        &self,
-        name: &str,
-        default_parallelism: usize,
-        build: F,
-        mode: ChannelMode,
-        metrics_config: crate::metrics::MetricsConfig,
-        priority: u32,
-        external_cancel: Option<tokio_util::sync::CancellationToken>,
-        drain_timeout: Option<std::time::Duration>,
-    ) -> Result<MultiSpawnedDataflow<T>>
-    where
-        T: Timestamp,
-        F: Fn(&mut DataflowBuilder<T>) -> Result<()>,
-    {
-        use std::collections::{HashMap, HashSet};
-        use std::sync::atomic::Ordering;
-
-        use crate::dataflow::stage::StageId;
-
-        if default_parallelism == 0 {
-            return Err(Error::Runtime(RuntimeError::InvalidConfig(
-                "default_parallelism must be >= 1".into(),
-            )));
-        }
-
-        let mut probe_builder = DataflowBuilder::new(format!("{name}/probe"));
-        build(&mut probe_builder)?;
-        let probe_df = probe_builder.build()?;
-        let stages = probe_df.stages().to_vec();
-
-        if stages.is_empty() {
-            return self.spawn_multi_internal(
-                name,
-                default_parallelism,
-                build,
-                mode,
-                metrics_config,
-                priority,
-                external_cancel,
-                drain_timeout,
-            );
-        }
-
-        let stage_parallelism: Vec<usize> = stages
-            .iter()
-            .map(|s| s.parallelism.unwrap_or(default_parallelism))
-            .collect();
-
-        let num_workers = *stage_parallelism
-            .iter()
-            .max()
-            .unwrap_or(&default_parallelism);
-
-        if num_workers == 0 {
-            return Err(Error::Runtime(RuntimeError::InvalidConfig(
-                "computed num_workers must be >= 1".into(),
-            )));
-        }
-
-        if stage_parallelism.iter().all(|&p| p == num_workers) {
-            return self.spawn_multi_internal(
-                name,
-                num_workers,
-                build,
-                mode,
-                metrics_config,
-                priority,
-                external_cancel,
-                drain_timeout,
-            );
-        }
-
-        drop(probe_df);
-        let mut dataflows = Vec::with_capacity(num_workers);
-        for worker_idx in 0..num_workers {
-            let mut builder = DataflowBuilder::new(format!("{name}/worker-{worker_idx}"));
-            build(&mut builder)?;
-            let mut df = builder.build()?;
-            df.collect_metrics = metrics_config.operator_summary;
-            df.channel_counters = metrics_config.channel_counters;
-            df.activation_timeline = metrics_config.activation_timeline;
-            df.frontier_timeline = metrics_config.frontier_timeline;
-            df.transfer_timeline = metrics_config.transfer_timeline;
-            df.min_activation_duration = metrics_config.min_activation_duration;
-            df.max_timeline_events = metrics_config.max_timeline_events;
-            df.drain_timeout = drain_timeout;
-            dataflows.push(df);
-        }
-
-        if num_workers > 1 {
-            validate_multi_worker_topologies(&dataflows)?;
-        }
-
-        if num_workers > 1 {
-            let edges = dataflows[0].graph.edges().to_vec();
-            let creators = std::mem::take(&mut dataflows[0].exchange_creators);
-            let mut all_channel_collectors = Vec::new();
-
-            for (edge_idx, edge_capacity, mut creator) in creators {
-                let (source_par, target_par) = if edge_idx < edges.len() {
-                    let einfo = &edges[edge_idx];
-                    let src_stage = einfo.source_stage.index();
-                    let tgt_stage = einfo.target_stage.index();
-                    let src_p = stage_parallelism
-                        .get(src_stage)
-                        .copied()
-                        .unwrap_or(default_parallelism);
-                    let tgt_p = stage_parallelism
-                        .get(tgt_stage)
-                        .copied()
-                        .unwrap_or(default_parallelism);
-                    (src_p, tgt_p)
-                } else {
-                    (num_workers, num_workers)
-                };
-
-                let ch_metrics = if metrics_config.channel_counters {
-                    let c = std::sync::Arc::new(crate::metrics::ChannelMetricsCollector::new(
-                        edge_idx,
-                        format!("exchange[{edge_idx}]"),
-                    ));
-                    all_channel_collectors.push(std::sync::Arc::clone(&c));
-                    Some(c)
-                } else {
-                    None
-                };
-                let shared_factories = creator(source_par, target_par, edge_capacity, ch_metrics);
-                let expected_count = std::cmp::max(source_par, target_par);
-                if shared_factories.len() != expected_count {
-                    return Err(Error::Runtime(RuntimeError::InvalidConfig(format!(
-                        "exchange factory creator for edge {edge_idx} produced {} factories, \
-                         expected {} (max of source_par={}, target_par={})",
-                        shared_factories.len(),
-                        expected_count,
-                        source_par,
-                        target_par
-                    ))));
-                }
-
-                for (slot_idx, factory) in shared_factories.into_iter().enumerate() {
-                    if slot_idx < num_workers {
-                        let pos = dataflows[slot_idx]
-                            .channel_factories
-                            .iter()
-                            .position(|(idx, _)| *idx == edge_idx)
-                            .ok_or_else(|| {
-                                Error::Runtime(RuntimeError::InvalidConfig(format!(
-                                    "exchange edge {edge_idx} not found in worker {slot_idx}'s \
-                                     channel factories"
-                                )))
-                            })?;
-                        dataflows[slot_idx].channel_factories[pos].1 = factory;
-                    }
-                }
-            }
-
-            if !all_channel_collectors.is_empty() {
-                for df in &mut dataflows {
-                    df.channel_metrics_collectors = all_channel_collectors.clone();
-                }
-            }
-
-            for df in dataflows.iter_mut().skip(1) {
-                df.exchange_creators.clear();
-            }
-        }
-
-        let dataflow_cancel = self.cancel.child_token();
-        let dataflow_id = DataflowId::new();
-        let timeline_start = if metrics_config.activation_timeline {
-            Some(std::time::Instant::now())
+        // If an external cancellation token was provided, bridge it to all
+        // workers until the dataflow finishes.
+        let cancel = if let Some(ref dc) = multi._dataflow_cancel {
+            dc.clone()
         } else {
-            None
+            multi.workers[0].cancel.clone()
         };
-        let stage_parallelism_by_id: HashMap<StageId, usize> = stages
-            .iter()
-            .enumerate()
-            .map(|(stage_idx, stage)| (stage.id, stage_parallelism[stage_idx]))
-            .collect();
-        let mut prepared: Vec<(
-            SpawnedDataflow<T>,
-            Pin<Box<dyn Future<Output = Result<bool>> + Send>>,
-            CompletionNotifier,
-        )> = Vec::with_capacity(num_workers);
-        let mut spawned_count = 0usize;
-
-        for (worker_idx, dataflow) in dataflows.iter_mut().enumerate() {
-            let has_async_sources = !dataflow.async_source_wiring.is_empty();
-            if dataflow.operator_factories.is_empty()
-                && dataflow.input_port_wiring.is_empty()
-                && !has_async_sources
-            {
-                return Err(Error::Runtime(RuntimeError::EmptyDataflow));
-            }
-
-            let worker_cancel = dataflow_cancel.child_token();
-            let cancel_handle = worker_cancel.clone();
-            let wake_handle = WakeHandle::new();
-            worker_cancel.register_wake_handle(wake_handle.clone());
-            let global_worker_context = WorkerContext::new(worker_idx, num_workers)?;
-            let external_inputs_open = Arc::new(AtomicUsize::new(0));
-            let worker_name = dataflow.name().to_string();
-            let base_factory_count = dataflow.operator_factories.len();
-
-            // Build operator → stage_id lookup for filtering I/O ports by participation.
-            let op_to_stage: HashMap<usize, StageId> = stages
-                .iter()
-                .flat_map(|s| s.operator_indices.iter().map(move |&idx| (idx, s.id)))
-                .collect();
-
-            // Wire input ports. All workers get an InputSender handle (so
-            // take_input succeeds), but only participating workers get the
-            // operator factory and count toward external_inputs_open.
-            let mut input_senders: Vec<(String, &'static str, Box<dyn std::any::Any + Send>)> =
-                Vec::new();
-            let mut input_count = 0usize;
-            let input_ports = &dataflow.input_ports;
-            let operator_factories = &mut dataflow.operator_factories;
-            for (info, wiring) in input_ports
-                .iter()
-                .zip(dataflow.input_port_wiring.iter_mut())
-            {
-                let stage_id = op_to_stage.get(&info.operator_index).copied();
-                let stage_par = stage_id
-                    .and_then(|sid| stage_parallelism_by_id.get(&sid))
-                    .copied()
-                    .unwrap_or(num_workers);
-                let (factory, sender_any) =
-                    wiring(Arc::clone(&external_inputs_open), wake_handle.clone(), mode);
-                if worker_idx < stage_par {
-                    operator_factories.push((info.operator_index, factory));
-                    input_count += 1;
-                }
-                // Always expose the sender handle so take_input works.
-                // Non-participating senders are immediately droppable.
-                input_senders.push((info.name.clone(), info.type_name, sender_any));
-            }
-
-            let mut pump_tasks: Vec<Box<dyn FnOnce() + Send>> = Vec::new();
-            {
-                let operator_factories = &mut dataflow.operator_factories;
-                for (op_idx, wiring) in dataflow.async_source_wiring.iter_mut() {
-                    let stage_id = op_to_stage.get(op_idx).copied();
-                    let stage_par = stage_id
-                        .and_then(|sid| stage_parallelism_by_id.get(&sid))
-                        .copied()
-                        .unwrap_or(num_workers);
-                    if worker_idx >= stage_par {
-                        continue;
-                    }
-                    let (factory, pump) = wiring(
-                        Arc::clone(&external_inputs_open),
-                        wake_handle.clone(),
-                        worker_cancel.clone(),
-                    );
-                    operator_factories.push((*op_idx, factory));
-                    pump_tasks.push(pump);
-                    input_count += 1;
-                }
-            }
-
-            let mut output_receivers: Vec<(String, &'static str, Box<dyn std::any::Any + Send>)> =
-                Vec::new();
-            let output_ports = &dataflow.output_ports;
-            let operator_factories = &mut dataflow.operator_factories;
-            for (info, wiring) in output_ports
-                .iter()
-                .zip(dataflow.output_port_wiring.iter_mut())
-            {
-                let stage_id = op_to_stage.get(&info.operator_index).copied();
-                let stage_par = stage_id
-                    .and_then(|sid| stage_parallelism_by_id.get(&sid))
-                    .copied()
-                    .unwrap_or(num_workers);
-                let (replacement_factory, receiver_any) = wiring(mode, Some(wake_handle.clone()));
-                // Only install the factory if this worker participates in
-                // the output operator's stage. Non-participating workers
-                // still get the receiver handle (it will simply be empty).
-                if worker_idx < stage_par {
-                    if let Some(pos) = operator_factories
-                        .iter()
-                        .position(|(idx, _)| *idx == info.operator_index)
-                    {
-                        operator_factories[pos] = (info.operator_index, replacement_factory);
-                    }
-                }
-                output_receivers.push((info.name.clone(), info.type_name, receiver_any));
-            }
-
-            external_inputs_open.store(input_count, Ordering::SeqCst);
-
-            let channel_factory_positions: HashMap<usize, usize> = dataflow
-                .channel_factories
-                .iter()
-                .enumerate()
-                .map(|(pos, (edge_idx, _))| (*edge_idx, pos))
-                .collect();
-            let mut boundary_input_pullers: HashMap<
-                usize,
-                Vec<(usize, Box<dyn std::any::Any + Send>)>,
-            > = HashMap::new();
-            let mut boundary_output_pushers: HashMap<
-                usize,
-                Vec<(usize, Box<dyn std::any::Any + Send>)>,
-            > = HashMap::new();
-
-            for (edge_idx, edge) in dataflow.graph.edges().iter().enumerate() {
-                if edge.source_stage == edge.target_stage || !edge.is_exchange() {
-                    continue;
-                }
-
-                let source_par =
-                    *stage_parallelism_by_id
-                        .get(&edge.source_stage)
-                        .ok_or_else(|| {
-                            Error::Runtime(RuntimeError::InvalidConfig(format!(
-                                "missing source stage parallelism for {}",
-                                edge.source_stage
-                            )))
-                        })?;
-                let target_par =
-                    *stage_parallelism_by_id
-                        .get(&edge.target_stage)
-                        .ok_or_else(|| {
-                            Error::Runtime(RuntimeError::InvalidConfig(format!(
-                                "missing target stage parallelism for {}",
-                                edge.target_stage
-                            )))
-                        })?;
-
-                if worker_idx >= source_par && worker_idx >= target_par {
-                    continue;
-                }
-
-                let Some(&factory_pos) = channel_factory_positions.get(&edge_idx) else {
-                    continue;
-                };
-                let (_, factory) = &mut dataflow.channel_factories[factory_pos];
-                let (push, pull) =
-                    factory.build(&global_worker_context, Some(wake_handle.clone()))?;
-
-                if worker_idx < source_par {
-                    boundary_output_pushers
-                        .entry(edge.source.operator_index)
-                        .or_default()
-                        .push((edge.source.slot_index, push));
-                }
-                if worker_idx < target_par {
-                    boundary_input_pullers
-                        .entry(edge.target.operator_index)
-                        .or_default()
-                        .push((edge.target.slot_index, pull));
-                }
-            }
-
-            // Wire cross-stage feedback edges as boundary channels.
-            // Feedback edges are pipeline (1:1) channels that may cross stage
-            // boundaries when the loop body contains an exchange. Each worker
-            // participating in both the source and target stages gets its own
-            // feedback channel connecting the two StageExecutors.
-            //
-            // Cross-stage feedback requires equal parallelism between the
-            // source and target stages — otherwise data on workers beyond
-            // min(source_par, target_par) would be silently lost.
-            {
-                let regular_edge_count = dataflow.graph.edges().len();
-                let feedback_edges: Vec<_> = dataflow.graph.feedback_edges().to_vec();
-                for (fb_idx, edge) in feedback_edges.iter().enumerate() {
-                    if edge.source_stage == edge.target_stage {
-                        continue; // intra-stage feedback handled by materialize_stage_executor
-                    }
-
-                    let edge_idx = regular_edge_count + fb_idx;
-                    let source_par =
-                        *stage_parallelism_by_id
-                            .get(&edge.source_stage)
-                            .ok_or_else(|| {
-                                Error::Runtime(RuntimeError::InvalidConfig(format!(
-                                    "missing source stage parallelism for feedback edge {}",
-                                    edge.source_stage
-                                )))
-                            })?;
-                    let target_par =
-                        *stage_parallelism_by_id
-                            .get(&edge.target_stage)
-                            .ok_or_else(|| {
-                                Error::Runtime(RuntimeError::InvalidConfig(format!(
-                                    "missing target stage parallelism for feedback edge {}",
-                                    edge.target_stage
-                                )))
-                            })?;
-
-                    if source_par != target_par {
-                        return Err(Error::Runtime(RuntimeError::InvalidConfig(format!(
-                            "cross-stage feedback edge from {} (par={}) to {} (par={}) \
-                             requires equal parallelism; feedback is 1:1 per worker",
-                            edge.source_stage, source_par, edge.target_stage, target_par
-                        ))));
-                    }
-
-                    if worker_idx >= source_par {
-                        continue;
-                    }
-
-                    let Some(&factory_pos) = channel_factory_positions.get(&edge_idx) else {
-                        continue;
-                    };
-                    let (_, factory) = &mut dataflow.channel_factories[factory_pos];
-                    let (push, pull) =
-                        factory.build(&global_worker_context, Some(wake_handle.clone()))?;
-
-                    boundary_output_pushers
-                        .entry(edge.source.operator_index)
-                        .or_default()
-                        .push((edge.source.slot_index, push));
-                    boundary_input_pullers
-                        .entry(edge.target.operator_index)
-                        .or_default()
-                        .push((edge.target.slot_index, pull));
-                }
-            }
-
-            let executor_config = ExecutorConfig {
-                max_activations_per_step: 1024,
-                max_idle_sweeps: dataflow.max_idle_sweeps.unwrap_or(64),
-                max_sweeps_per_poll: 64,
-                catch_panics: dataflow.catch_panics,
-                collect_metrics: dataflow.collect_metrics,
-                channel_counters: dataflow.channel_counters,
-                drain_timeout: dataflow.drain_timeout,
-                channel_metrics_collectors: dataflow.channel_metrics_collectors.clone(),
-                activation_timeline: dataflow.activation_timeline,
-                frontier_timeline: dataflow.frontier_timeline,
-                transfer_timeline: dataflow.transfer_timeline,
-                min_activation_duration: dataflow.min_activation_duration,
-                max_timeline_events: dataflow.max_timeline_events,
-                timeline_start_time: timeline_start,
-            };
-
-            // Compute cross-stage feedback dependency counters.
-            // For each feedback edge that crosses stages, the target stage gets
-            // a dependency on the source stage. The target won't quiesce until
-            // all its feedback source stages have completed.
-            let mut feedback_target_deps: HashMap<StageId, usize> = HashMap::new();
-            let mut feedback_source_targets: HashMap<StageId, Vec<StageId>> = HashMap::new();
-            for edge in dataflow.graph.feedback_edges() {
-                if edge.source_stage != edge.target_stage {
-                    *feedback_target_deps.entry(edge.target_stage).or_insert(0) += 1;
-                    feedback_source_targets
-                        .entry(edge.source_stage)
-                        .or_default()
-                        .push(edge.target_stage);
-                }
-            }
-            // Create shared counters for each stage that receives feedback.
-            let feedback_deps_by_stage: HashMap<StageId, Arc<AtomicUsize>> = feedback_target_deps
-                .into_iter()
-                .map(|(stage_id, count)| (stage_id, Arc::new(AtomicUsize::new(count))))
-                .collect();
-
-            let mut stage_executors = Vec::new();
-            for (stage_idx, stage) in stages.iter().enumerate() {
-                let stage_par = stage_parallelism[stage_idx];
-                if worker_idx >= stage_par {
-                    continue;
-                }
-
-                let exchange_inputs = dataflow
-                    .graph
-                    .edges()
-                    .iter()
-                    .filter(|edge| edge.is_exchange() && edge.target_stage == stage.id)
-                    .map(|edge| {
-                        let source_parallelism = *stage_parallelism_by_id
-                            .get(&edge.source_stage)
-                            .unwrap_or(&default_parallelism);
-                        ExchangeInput::new(edge.source_stage, source_parallelism)
-                    })
-                    .collect();
-                let exchange_outputs = dataflow
-                    .graph
-                    .edges()
-                    .iter()
-                    .filter(|edge| edge.is_exchange() && edge.source_stage == stage.id)
-                    .map(|edge| ExchangeOutput::new(edge.target_stage))
-                    .collect();
-
-                let stage_operator_set: HashSet<usize> =
-                    stage.operator_indices.iter().copied().collect();
-                let (stage_probes, stage_probe_notifiers): (Vec<_>, Vec<_>) = dataflow
-                    .probes
-                    .iter()
-                    .cloned()
-                    .zip(dataflow.probe_notifiers.iter().cloned())
-                    .filter(|((op_idx, _), _)| stage_operator_set.contains(op_idx))
-                    .unzip();
-
-                let mut stage_boundary_input_pullers = HashMap::new();
-                let mut stage_boundary_output_pushers = HashMap::new();
-                for op_idx in &stage.operator_indices {
-                    if let Some(pullers) = boundary_input_pullers.remove(op_idx) {
-                        stage_boundary_input_pullers.insert(*op_idx, pullers);
-                    }
-                    if let Some(pushers) = boundary_output_pushers.remove(op_idx) {
-                        stage_boundary_output_pushers.insert(*op_idx, pushers);
-                    }
-                }
-
-                let feedback_deps = feedback_deps_by_stage
-                    .get(&stage.id)
-                    .cloned()
-                    .unwrap_or_else(|| Arc::new(AtomicUsize::new(0)));
-
-                let stage_worker_context = WorkerContext::new(worker_idx, stage_par)?;
-                let stage_executor = materialize_stage_executor(
-                    stage.id,
-                    worker_idx,
-                    &dataflow.graph,
-                    &stage.operator_indices,
-                    &mut dataflow.operator_factories,
-                    &mut dataflow.channel_factories,
-                    dataflow.subgraph_builder.clone(),
-                    worker_cancel.clone(),
-                    wake_handle.clone(),
-                    &stage_worker_context,
-                    executor_config.clone(),
-                    exchange_inputs,
-                    exchange_outputs,
-                    stage_probes,
-                    stage_probe_notifiers,
-                    stage_boundary_input_pullers,
-                    stage_boundary_output_pushers,
-                    Arc::clone(&external_inputs_open),
-                    feedback_deps,
-                )?;
-                stage_executors.push(stage_executor);
-            }
-
-            dataflow.operator_factories.truncate(base_factory_count);
-
-            if stage_executors.is_empty() {
-                return Err(Error::Runtime(RuntimeError::EmptyDataflow));
-            }
-
-            // Build the feedback release map: when a source stage completes,
-            // decrement the feedback_deps of its target stages.
-            let mut feedback_release: HashMap<usize, Vec<Arc<AtomicUsize>>> = HashMap::new();
-            for (exec_idx, executor) in stage_executors.iter().enumerate() {
-                let sid = executor.stage_id();
-                if let Some(targets) = feedback_source_targets.get(&sid) {
-                    for target_sid in targets {
-                        if let Some(deps) = feedback_deps_by_stage.get(target_sid) {
-                            feedback_release
-                                .entry(exec_idx)
-                                .or_default()
-                                .push(Arc::clone(deps));
-                        }
-                    }
-                }
-            }
-
-            let executor: Pin<Box<dyn Future<Output = Result<bool>> + Send>> =
-                Box::pin(CombinedStageExecutor::new(
-                    stage_executors,
-                    wake_handle.clone(),
-                    feedback_release,
-                    dataflow.loop_inflight_counters.clone(),
-                ));
-            let (completion, notifier) = DataflowCompletion::new();
-
-            for (pump_idx, pump) in pump_tasks.into_iter().enumerate() {
-                std::thread::Builder::new()
-                    .name(format!("source-pump-{}-{}", worker_name, pump_idx))
-                    .spawn(pump)
-                    .map_err(|e| {
-                        Error::Runtime(RuntimeError::SpawnFailed {
-                            context: "failed to spawn pump thread".into(),
-                            source: Some(e),
-                        })
-                    })?;
-            }
-
-            let spawned = SpawnedDataflow {
-                name: worker_name,
-                cancel: cancel_handle,
-                completion: Some(completion),
-                input_senders,
-                output_receivers,
-                metrics: None,
-                _phantom: PhantomData,
-            };
-            prepared.push((spawned, executor, notifier));
-            spawned_count += 1;
-        }
-
-        debug_assert_eq!(spawned_count, prepared.len());
-
-        let mut workers = Vec::with_capacity(num_workers);
-        for (spawned, executor, mut notifier) in prepared {
-            self.active_count
-                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-            let active_count = Arc::clone(&self.active_count);
-            let idle_notify = Arc::clone(&self.idle_notify);
-            notifier.set_on_complete(Box::new(move || {
-                let prev = active_count.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-                if prev == 1 {
-                    idle_notify.notify_waiters();
-                }
-            }));
-            self.registry
-                .register(executor, notifier, dataflow_id, priority);
-            workers.push(spawned);
-        }
-
-        let multi = MultiSpawnedDataflow {
-            name: name.to_string(),
-            num_workers,
-            workers,
-            _dataflow_cancel: Some(dataflow_cancel.clone()),
-            _phantom: PhantomData,
-        };
-
-        if let Some(user_token) = external_cancel {
-            let cancel = multi
-                ._dataflow_cancel
-                .as_ref()
-                .expect("dataflow_cancel is always set for staged stage executors")
-                .clone();
-            self.tokio_handle.spawn(async move {
-                tokio::select! {
-                    _ = user_token.cancelled() => {
-                        cancel.cancel_with_reason(CancellationReason::UserRequested);
-                    }
-                    _ = cancel.cancelled_async() => {}
-                }
-            });
-        }
+        self.bridge_external_cancel(external_cancel, cancel, finished);
 
         Ok(multi)
     }
@@ -2774,9 +2415,11 @@ impl RuntimeHandle {
     {
         use crate::communication::cluster_transport::{ClusterSpawnTransport, ClusterTransport};
         use crate::communication::control_protocol::{
-            broadcast_cancel, broadcast_cancel_with_transport, compute_fingerprint,
-            perform_handshake, perform_handshake_with_transport, perform_ready_barrier,
-            perform_ready_barrier_with_transport, spawn_cancel_listener,
+            graph_fingerprint, perform_handshake, perform_handshake_with_transport,
+            perform_ready_barrier, perform_ready_barrier_with_transport, spawn_control_dispatcher,
+        };
+        use crate::communication::peer_link::{
+            InboundBridges, LifecycleEvent, LinkEvent, report_link_event, spawn_peer_outbox,
         };
         use crate::communication::transport_session::{
             CONTROL_CHANNEL_ID, ChannelRegistration, TransportSession,
@@ -2786,6 +2429,37 @@ impl RuntimeHandle {
         use crate::progress::network_progress::{
             DEFAULT_MAX_BATCH_SIZE, create_network_progress_channels, progress_channel_id,
         };
+        use cluster_lifecycle::{ClusterLifecycle, LifecycleMachine, teardown_signal};
+
+        // Tells the peers if this spawn fails (or this future is dropped)
+        // before the lifecycle coordinator takes over.
+        let mut abort_guard = SpawnAbortGuard {
+            target: match &transport_config {
+                ClusterSpawnTransport::Shared { peer_managers, .. } => {
+                    SpawnAbortTarget::Managers(Arc::clone(peer_managers))
+                }
+                // Dropping the connections closes them, which peers notice.
+                ClusterSpawnTransport::Dedicated { .. } => SpawnAbortTarget::Nobody,
+            },
+            dataflow_id,
+            local_node_id: local_node_id.to_string(),
+            timeout: handshake_timeout,
+            runtime_handle: runtime_handle.clone(),
+            reason: None,
+        };
+        // `nodes` is public, so the topology may not have gone through
+        // `multi_node`: reject duplicate node ids (which would create phantom
+        // workers) and zero-worker nodes before anything indexes into them.
+        topology.validate().map_err(|e| abort_guard.fail(e))?;
+        let transport_capacity = match &transport_config {
+            ClusterSpawnTransport::Dedicated { capacity, .. }
+            | ClusterSpawnTransport::Shared { capacity, .. } => *capacity,
+        };
+        if transport_capacity == 0 {
+            return Err(abort_guard.fail(Error::Runtime(RuntimeError::InvalidConfig(
+                "cluster transport capacity must be at least 1".into(),
+            ))));
+        }
 
         let total_workers = topology.total_workers();
         let (local_start, local_end) = topology.worker_range(local_node_id).ok_or_else(|| {
@@ -2795,13 +2469,31 @@ impl RuntimeHandle {
         })?;
         let num_local = local_end - local_start;
 
+        // A blocking wait from a multi-thread runtime's worker must hand that
+        // worker's work to another thread, and tokio cannot tell such a
+        // worker apart from other threads; learn how the threads of the
+        // transport runtime and of the runtime calling this are named (see
+        // `ClusterCompletion::wait`). Done first, so that dropping this future
+        // here leaves nothing behind.
+        let mut runtime_thread_names = Vec::new();
+        let calling_runtime = tokio::runtime::Handle::try_current().ok();
+        for runtime in std::iter::once(runtime_handle.clone()).chain(calling_runtime) {
+            if runtime.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
+                continue;
+            }
+            let name = runtime.spawn(async { std::thread::current().name().map(str::to_owned) });
+            if let Ok(Ok(Some(name))) = tokio::time::timeout(handshake_timeout, name).await {
+                runtime_thread_names.push(name);
+            }
+        }
+
         // Phase 1: Build local workers from the closure.
         let metrics_config = options.metrics_config.clone();
         let mut dataflows = Vec::with_capacity(num_local);
         for worker_idx in local_start..local_end {
             let mut builder = DataflowBuilder::new(format!("{name}/worker-{worker_idx}"));
-            build(&mut builder)?;
-            let mut df = builder.build()?;
+            build(&mut builder).map_err(|e| abort_guard.fail(e))?;
+            let mut df = builder.build().map_err(|e| abort_guard.fail(e))?;
             df.collect_metrics = metrics_config.operator_summary;
             df.channel_counters = metrics_config.channel_counters;
             df.activation_timeline = metrics_config.activation_timeline;
@@ -2815,19 +2507,44 @@ impl RuntimeHandle {
 
         // Phase 2: Validate topologies match across local workers.
         if num_local > 1 {
-            validate_multi_worker_topologies(&dataflows)?;
+            validate_multi_worker_topologies(&dataflows).map_err(|e| abort_guard.fail(e))?;
         }
-        validate_stage_parallelism(&dataflows[0], total_workers)?;
+        validate_stage_parallelism(&dataflows[0], total_workers)
+            .map_err(|e| abort_guard.fail(e))?;
+        // Clusters run every stage on every worker. The plan's digest joins
+        // the fingerprint, so nodes that would seed different multiplicities
+        // fail the handshake.
+        let plan = PhysicalPlan::new(
+            &dataflows[0].graph,
+            &dataflows[0].stages,
+            Parallelism::Uniform(total_workers),
+        )
+        .map_err(|e| abort_guard.fail(e))?;
 
         // Phase 3: Compute fingerprint and create transport.
         let exchange_indices = dataflows[0].exchange_edge_indices();
-        let fingerprint = compute_fingerprint(
-            dataflows[0].operator_count(),
-            dataflows[0].edge_count(),
-            &exchange_indices,
-            dataflows[0].feedback_edge_count(),
-            total_workers,
-        );
+        if exchange_indices.len() != dataflows[0].exchange_network_creators.len() {
+            return Err(Error::Runtime(RuntimeError::InvalidConfig(format!(
+                "dataflow has {} exchange edges but {} network exchange creators",
+                exchange_indices.len(),
+                dataflows[0].exchange_network_creators.len()
+            ))));
+        }
+        let fingerprint = graph_fingerprint(&dataflows[0], &topology, plan.digest());
+
+        // Fail fast, before allocating per-worker-pair state, if this cluster's
+        // channel ids do not fit their namespaces (the largest ids are those of
+        // the last worker pair on the last exchange edge).
+        let last_worker = total_workers - 1;
+        progress_channel_id(last_worker, last_worker, total_workers)?;
+        if let Some(last_edge) = exchange_indices.len().checked_sub(1) {
+            NetworkEdgeMaterializer::<T, u8>::channel_id(
+                last_edge,
+                last_worker,
+                last_worker,
+                total_workers,
+            )?;
+        }
 
         // Create transport and extract receivers based on transport mode.
         // After this block: `transport`, `receivers`, `control_receivers` are set.
@@ -2842,13 +2559,8 @@ impl RuntimeHandle {
             tokio::sync::mpsc::Receiver<Vec<u8>>,
         > = std::collections::HashMap::new();
         let dedicated_session: Option<Arc<TransportSession>>;
-        // Error receivers from shared mode (for monitoring tasks).
-        let shared_error_receivers: Option<
-            std::collections::HashMap<
-                String,
-                tokio::sync::mpsc::Receiver<crate::communication::transport::TransportError>,
-            >,
-        >;
+        // Shared mode: the token of this spawn's registrations.
+        let mut shared_registration = None;
         // Shared peer managers Arc (keeps managers alive for the dataflow lifetime).
         let shared_managers_arc: Option<
             Arc<
@@ -2859,6 +2571,8 @@ impl RuntimeHandle {
             >,
         >;
         let mut shared_registration_cleanup = None;
+        // Per-peer connection events (EOF, read/write failures, rejected frames).
+        let peer_io_events;
 
         match transport_config {
             ClusterSpawnTransport::Dedicated {
@@ -2916,7 +2630,7 @@ impl RuntimeHandle {
                                     src,
                                     dst,
                                     total_workers,
-                                );
+                                )?;
                                 data_regs.push(ChannelRegistration {
                                     peer_node_id: peer_id.clone(),
                                     channel_id,
@@ -2956,7 +2670,9 @@ impl RuntimeHandle {
                     &progress_regs,
                     capacity,
                     runtime_handle,
-                );
+                )
+                .map_err(crate::error::CommunicationError::from)?;
+                peer_io_events = session.take_io_events();
                 let session = Arc::new(session);
                 transport = Arc::new(ClusterTransport::Dedicated(Arc::clone(&session)));
 
@@ -2968,7 +2684,6 @@ impl RuntimeHandle {
                 }
                 receivers = raw_receivers;
                 dedicated_session = Some(session);
-                shared_error_receivers = None;
                 shared_managers_arc = None;
             }
 
@@ -3019,7 +2734,7 @@ impl RuntimeHandle {
                                     src,
                                     dst,
                                     total_workers,
-                                );
+                                )?;
                                 all_channel_ids.push(ch_id);
                             }
                         }
@@ -3043,33 +2758,59 @@ impl RuntimeHandle {
                     }
                 }
 
-                // Register with SharedPeerManagers.
+                // Register with SharedPeerManagers, establishing missing pooled
+                // connections first, within the handshake timeout. The cleanup
+                // guard unregisters this spawn's registrations (and only
+                // those: a later dataflow may reuse the id) if this future is
+                // dropped mid-registration or spawn fails later.
+                let registration_token =
+                    crate::communication::shared_transport::new_registration_token();
                 shared_registration_cleanup = Some(SharedRegistrationCleanup::new(
                     dataflow_id,
+                    registration_token,
                     Arc::clone(&peer_managers),
                     runtime_handle,
                 ));
-                let mut session =
-                    crate::communication::shared_transport::SharedTransportSession::new(
+                let registered = tokio::time::timeout(
+                    handshake_timeout,
+                    crate::communication::shared_transport::SharedTransportSession::with_token(
                         dataflow_id,
+                        registration_token,
                         &peer_managers,
                         &all_channel_ids,
                         capacity,
-                    )
-                    .await;
+                    ),
+                )
+                .await;
+                let mut session = match registered {
+                    Ok(Ok(session)) => session,
+                    Ok(Err(e)) => return Err(Error::Communication(e.into())),
+                    Err(_) => {
+                        return Err(Error::Communication(
+                            crate::communication::transport::TransportError::Io(
+                                std::io::Error::new(
+                                    std::io::ErrorKind::TimedOut,
+                                    format!(
+                                        "connecting to the peers took longer than the \
+                                         handshake timeout ({handshake_timeout:?})"
+                                    ),
+                                ),
+                            )
+                            .into(),
+                        ));
+                    }
+                };
 
                 let mut raw_receivers = session.take_receivers().ok_or_else(|| {
                     Error::Runtime(RuntimeError::AlreadyConsumed {
                         resource: "receivers".into(),
                     })
                 })?;
-                let error_rxs = session.take_error_receivers();
+                peer_io_events = session.take_io_events();
 
                 transport = Arc::new(ClusterTransport::Shared {
                     session: Arc::new(session),
-                    error_receivers: None,
                 });
-
                 // Extract control receivers.
                 for (peer_id, peer_map) in raw_receivers.iter_mut() {
                     if let Some(rx) = peer_map.remove(&CONTROL_CHANNEL_ID) {
@@ -3078,38 +2819,74 @@ impl RuntimeHandle {
                 }
                 receivers = raw_receivers;
                 dedicated_session = None;
-                shared_error_receivers = error_rxs;
+                shared_registration = Some(registration_token);
                 shared_managers_arc = Some(peer_managers);
             }
         }
 
         // Phase 4: Handshake — exchange fingerprints with all peers.
+        abort_guard.target = SpawnAbortTarget::Transport(Arc::clone(&transport));
         if let Some(ref session) = dedicated_session {
             perform_handshake(
                 session,
                 &mut control_receivers,
+                local_node_id,
                 fingerprint,
                 dataflow_id,
                 handshake_timeout,
             )
             .await
-            .map_err(|e| Error::Runtime(RuntimeError::Handshake(e)))?;
+            .map_err(|e| abort_guard.fail(Error::Runtime(RuntimeError::Handshake(e))))?;
         } else {
             perform_handshake_with_transport(
                 &transport,
                 &mut control_receivers,
+                local_node_id,
                 fingerprint,
                 dataflow_id,
                 handshake_timeout,
             )
             .await
-            .map_err(|e| Error::Runtime(RuntimeError::Handshake(e)))?;
+            .map_err(|e| abort_guard.fail(Error::Runtime(RuntimeError::Handshake(e))))?;
+        }
+
+        // Phase 4.5: Per-peer ordered outbound lanes and the lifecycle event
+        // channel. Progress deltas, close sentinels and the end-of-stream
+        // markers all travel through these lanes (see cluster_lifecycle).
+        let (events_tx, events_rx) = tokio::sync::mpsc::unbounded_channel::<LifecycleEvent>();
+        let inbound_bridges = InboundBridges::default();
+        let mut outboxes = std::collections::HashMap::new();
+        let mut forwarders = std::collections::HashMap::new();
+        for peer_id in transport.peer_node_ids() {
+            let payload_sender = transport.progress_sender(&peer_id).ok_or_else(|| {
+                Error::Runtime(RuntimeError::InvalidConfig(format!(
+                    "missing payload sender for peer {peer_id}"
+                )))
+            })?;
+            let (outbox, forwarder) =
+                spawn_peer_outbox(&peer_id, payload_sender, events_tx.clone(), runtime_handle);
+            traced! {
+                outbox.link().attach_trace(crate::progress::trace::bridge(
+                    dataflow_id,
+                    local_node_id,
+                    &peer_id,
+                    total_workers,
+                ));
+            }
+            outboxes.insert(peer_id.clone(), outbox);
+            forwarders.insert(peer_id, forwarder);
         }
 
         // Phase 5: Wire exchange channels using network-backed factories.
         // Create wake handles BEFORE exchange wiring so bridge tasks can use them.
         // Wake handles for ALL workers (remote ones are placeholders for API compat).
         let wake_handles: Vec<WakeHandle> = (0..total_workers).map(|_| WakeHandle::new()).collect();
+        // Set when a local worker completes successfully, before its executor
+        // (and its network pushes) are dropped: only then do dropped pushes
+        // close their channels cleanly (see `NetworkPush`).
+        let worker_completed: Vec<Arc<std::sync::atomic::AtomicBool>> = (0..total_workers)
+            .map(|_| Arc::new(std::sync::atomic::AtomicBool::new(false)))
+            .collect();
 
         // Take network creators from worker 0 (all workers have identical topology).
         let network_creators = std::mem::take(&mut dataflows[0].exchange_network_creators);
@@ -3120,6 +2897,9 @@ impl RuntimeHandle {
         for (edge_order, (edge_idx, edge_capacity, creator)) in
             network_creators.into_iter().enumerate()
         {
+            traced! {
+                crate::progress::trace::describe_exchanges(dataflow_id, [(edge_order, edge_idx)]);
+            }
             // Extract receivers for this specific exchange edge from the shared map.
             let mut edge_receivers: std::collections::HashMap<
                 String,
@@ -3144,7 +2924,7 @@ impl RuntimeHandle {
                                 src,
                                 dst,
                                 total_workers,
-                            );
+                            )?;
                             if let Some(rx) = peer_map.remove(&channel_id) {
                                 extracted.insert(channel_id, rx);
                             }
@@ -3179,8 +2959,11 @@ impl RuntimeHandle {
                 wake_handles: wake_handles.clone(),
                 runtime_handle: runtime_handle.clone(),
                 channel_metrics: ch_metrics,
+                peer_outboxes: outboxes.clone(),
+                inbound_bridges: inbound_bridges.clone(),
+                worker_completed: worker_completed.clone(),
             };
-            let all_factories = creator.create(params);
+            let all_factories = creator.create(params)?;
 
             if all_factories.len() != total_workers {
                 return Err(Error::Runtime(RuntimeError::InvalidConfig(format!(
@@ -3254,48 +3037,52 @@ impl RuntimeHandle {
         // Create a dataflow-level cancel token for local workers. When any local
         // worker fails, this cascades cancellation to all siblings.
         let dataflow_cancel = Some(self.cancel.child_token());
-        // Convert to tokio_util CancellationToken for bridge tasks.
+        // Stops the network bridges and the control dispatcher at teardown.
         let bridge_cancel = tokio_util::sync::CancellationToken::new();
 
-        // Spawn error monitoring tasks for shared transport mode.
-        if let Some(error_rxs) = shared_error_receivers {
-            // SAFETY: dataflow_cancel is unconditionally set for cluster dataflows
-            let df_cancel = dataflow_cancel
-                .as_ref()
-                .expect("dataflow_cancel always set for cluster dataflows")
-                .clone();
-            let bc = bridge_cancel.clone();
-            for (peer_id, mut error_rx) in error_rxs {
-                let cancel = df_cancel.clone();
-                let bridge = bc.clone();
-                let peer = peer_id.clone();
+        // Forward connection events (both modes) to the lifecycle
+        // coordinator, which ignores them on retired links (see
+        // cluster_lifecycle).
+        if let Some(io_events) = peer_io_events {
+            use crate::communication::peer_link::LinkFailure;
+            use crate::communication::transport::TransportError;
+            use crate::communication::transport_session::PeerIoEvent;
+            for (peer_id, mut io_rx) in io_events {
+                let events = events_tx.clone();
                 runtime_handle.spawn(async move {
-                    if let Some(err) = error_rx.recv().await {
-                        #[cfg(feature = "tracing")]
-                        tracing::error!(
-                            peer = %peer,
-                            error = ?err,
-                            "shared transport error received, cancelling dataflow"
-                        );
-                        let reason = if matches!(
-                            err,
-                            crate::communication::transport::TransportError::LockPoisoned { .. }
-                        ) {
-                            crate::cancellation::CancellationReason::InternalError {
-                                detail: format!("transport lock poisoned for peer {peer}"),
+                    while let Some(notice) = io_rx.recv().await {
+                        let (io_event, delivered) = notice.into_parts();
+                        let event = match io_event {
+                            PeerIoEvent::Closed => {
+                                LinkEvent::ConnectionFailed(TransportError::ConnectionClosed)
                             }
-                        } else {
-                            crate::cancellation::CancellationReason::WorkerFailed {
-                                detail: format!("shared transport failure from peer {peer}"),
+                            PeerIoEvent::ReadFailed(e) => LinkEvent::ConnectionFailed(e),
+                            // The frame being written and everything queued
+                            // behind it are lost: the peer may need them.
+                            PeerIoEvent::WriteFailed(e) => {
+                                #[cfg(feature = "tracing")]
+                                tracing::warn!(peer = %peer_id, error = %e, "writing to the peer failed");
+                                #[cfg(not(feature = "tracing"))]
+                                let _ = e;
+                                LinkEvent::OutboundFailed(LinkFailure::SendFailed)
+                            }
+                            PeerIoEvent::FrameRejected(e) => {
+                                LinkEvent::OutboundFailed(LinkFailure::Transport(e))
                             }
                         };
-                        cancel.cancel_with_reason(reason);
-                        bridge.cancel();
+                        report_link_event(&events, &peer_id, event);
+                        // Only now may the peer's channels close (see
+                        // `PeerIoNotice`): the coordinator learns why the
+                        // connection ended before it sees them close.
+                        drop(delivered);
                     }
                 });
             }
+            match &*transport {
+                ClusterTransport::Dedicated(session) => session.hold_channels_for_io_events(),
+                ClusterTransport::Shared { session } => session.hold_channels_for_io_events(),
+            }
         }
-
         // Create control broadcast for local workers (error propagation + control signals).
         let local_wake_handles: Vec<WakeHandle> = (local_start..local_end)
             .map(|i| wake_handles[i].clone())
@@ -3317,9 +3104,16 @@ impl RuntimeHandle {
             vec![None]
         };
 
+        #[cfg(any(debug_assertions, feature = "progress-check"))]
+        let progress_batch_cap = dataflows
+            .first()
+            .and_then(|df| df.check_progress_batch_cap)
+            .unwrap_or(DEFAULT_MAX_BATCH_SIZE);
+        #[cfg(not(any(debug_assertions, feature = "progress-check")))]
+        let progress_batch_cap = DEFAULT_MAX_BATCH_SIZE;
         let (progress_channels, progress_handles) = create_network_progress_channels::<T>(
             local_progress,
-            &transport,
+            &outboxes,
             receivers,
             dataflow_id,
             (local_start, local_end),
@@ -3327,15 +3121,31 @@ impl RuntimeHandle {
             total_workers,
             &wake_handles,
             bridge_cancel.clone(),
-            DEFAULT_MAX_BATCH_SIZE,
+            events_tx.clone(),
+            progress_batch_cap,
             runtime_handle,
+            crate::progress::network_progress::ProgressCodecs::new(
+                dataflows
+                    .first()
+                    .map(|df| df.progress_codec_makers.as_slice())
+                    .unwrap_or_default(),
+            ),
         )
         .map_err(Error::Communication)?;
 
         // Phase 7: Materialize all local workers (without registering).
+        let mut worker_nodes = vec![String::new(); total_workers];
+        for node in &topology.nodes {
+            if let Some((start, end)) = topology.worker_range(&node.node_id) {
+                for name in worker_nodes.iter_mut().take(end).skip(start) {
+                    *name = node.node_id.clone();
+                }
+            }
+        }
         let mode: ChannelMode = options.io_mode.into();
         let dataflow_priority = options.priority;
         let mut prepared = Vec::with_capacity(num_local);
+        let mut source_pumps = Vec::with_capacity(num_local);
         let mut progress_channels_iter = progress_channels.into_iter();
 
         // Capture a single timeline start time shared by all local workers
@@ -3352,11 +3162,21 @@ impl RuntimeHandle {
         for (local_idx, dataflow) in dataflows.iter_mut().enumerate() {
             let global_idx = local_start + local_idx;
             let ctx = WorkerContext::new(global_idx, total_workers)?;
+            // All nodes of the cluster in this process share one oracle.
+            #[cfg(any(debug_assertions, feature = "progress-check"))]
+            {
+                dataflow.check = crate::progress::check::oracle::<T>(dataflow_id, total_workers);
+            }
+            traced! {
+                dataflow.trace_site = Some((dataflow_id, local_node_id.to_string()));
+            }
             let pc = progress_channels_iter.next().map(Some).unwrap_or(None);
             let wh = wake_handles[global_idx].clone();
             let ctrl = control_pairs[local_idx].take();
-            match self.prepare_worker(
+            // Async sources start only after the ready barrier (Phase 9).
+            match self.prepare_worker_deferred(
                 dataflow,
+                &plan,
                 mode,
                 ctx,
                 pc,
@@ -3365,7 +3185,12 @@ impl RuntimeHandle {
                 ctrl,
                 timeline_start,
             ) {
-                Ok(worker) => prepared.push(worker),
+                Ok((spawned, mut executor, notifier, pumps)) => {
+                    // A stopped peer is reported by its node's id.
+                    executor.as_mut().set_peer_names(worker_nodes.clone());
+                    prepared.push((spawned, executor, notifier));
+                    source_pumps.push(pumps);
+                }
                 Err(e) => {
                     for (w, _, _) in &prepared {
                         w.cancel
@@ -3373,10 +3198,10 @@ impl RuntimeHandle {
                                 detail: format!("cluster worker {global_idx} failed to spawn"),
                             });
                     }
-                    return Err(Error::Runtime(RuntimeError::SpawnFailed {
+                    return Err(abort_guard.fail(Error::Runtime(RuntimeError::SpawnFailed {
                         context: format!("failed to spawn cluster worker {global_idx}"),
                         source: Some(std::io::Error::other(e.to_string())),
-                    }));
+                    })));
                 }
             }
         }
@@ -3391,7 +3216,7 @@ impl RuntimeHandle {
                 handshake_timeout,
             )
             .await
-            .map_err(|e| Error::Runtime(RuntimeError::Handshake(e)))?;
+            .map_err(|e| abort_guard.fail(Error::Runtime(RuntimeError::Handshake(e))))?;
         } else {
             perform_ready_barrier_with_transport(
                 &transport,
@@ -3401,81 +3226,53 @@ impl RuntimeHandle {
                 handshake_timeout,
             )
             .await
-            .map_err(|e| Error::Runtime(RuntimeError::Handshake(e)))?;
+            .map_err(|e| abort_guard.fail(Error::Runtime(RuntimeError::Handshake(e))))?;
         }
 
-        // Phase 8.5: Keep listening for peer cancellation and broadcast local cancellation.
-        let _cancel_listener = spawn_cancel_listener(
+        // Phase 8.5: Keep listening on the control channels for peer
+        // cancellation and end-of-stream acknowledgements. Local cancellation
+        // is broadcast by the lifecycle coordinator (Phase 11).
+        let dispatcher = spawn_control_dispatcher(
             std::mem::take(&mut control_receivers),
             dataflow_cancel
                 .as_ref()
                 .expect("dataflow_cancel always set for cluster dataflows")
                 .clone(),
             bridge_cancel.clone(),
+            events_tx.clone(),
+            runtime_handle,
         );
-        {
-            let broadcast_cancel_token = dataflow_cancel
-                .as_ref()
-                .expect("dataflow_cancel always set for cluster dataflows")
-                .clone();
-            let broadcast_shutdown = bridge_cancel.clone();
-            let broadcast_dataflow_id = dataflow_id;
-
-            if let Some(session) = dedicated_session.clone() {
-                runtime_handle.spawn(async move {
-                    tokio::select! {
-                        biased;
-                        _ = broadcast_cancel_token.cancelled_async() => {
-                            let reason = broadcast_cancel_token
-                                .reason()
-                                .map(|reason| reason.to_string())
-                                .unwrap_or_else(|| "cancelled".to_string());
-                            broadcast_cancel(&session, broadcast_dataflow_id, &reason).await;
-                        }
-                        _ = broadcast_shutdown.cancelled() => {}
-                    }
-                });
-            } else {
-                let broadcast_transport = Arc::clone(&transport);
-                runtime_handle.spawn(async move {
-                    tokio::select! {
-                        biased;
-                        _ = broadcast_cancel_token.cancelled_async() => {
-                            let reason = broadcast_cancel_token
-                                .reason()
-                                .map(|reason| reason.to_string())
-                                .unwrap_or_else(|| "cancelled".to_string());
-                            broadcast_cancel_with_transport(
-                                &broadcast_transport,
-                                broadcast_dataflow_id,
-                                &reason,
-                            )
-                            .await;
-                        }
-                        _ = broadcast_shutdown.cancelled() => {}
-                    }
-                });
-            }
-        }
 
         // Phase 9: Register all workers for execution.
-        // Track each worker as an active dataflow for wait_idle()/shutdown_async().
+        // Track each worker as an active dataflow for wait_idle()/shutdown_async();
+        // all workers are counted before any is registered. Each worker also
+        // reports its outcome to the lifecycle coordinator; its executor (with
+        // every network push and progress sender) is dropped before that report.
+        let finished = self.track_completion(prepared.iter_mut().map(|(_, _, n)| n));
         let mut workers = Vec::with_capacity(num_local);
-        for (spawned, executor, mut notifier) in prepared {
-            self.active_count
-                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-            let active_count = Arc::clone(&self.active_count);
-            let idle_notify = Arc::clone(&self.idle_notify);
-            notifier.set_on_complete(Box::new(move || {
-                let prev = active_count.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-                if prev == 1 {
-                    idle_notify.notify_waiters();
+        for (local_idx, (spawned, executor, mut notifier)) in prepared.into_iter().enumerate() {
+            let worker = local_start + local_idx;
+            let events = events_tx.clone();
+            #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
+            let recorder = executor.trace_recorder();
+            notifier.set_result_observer(Box::new(move |success, failure| {
+                traced! {
+                    use crate::progress::trace::{Ev, Kind};
+                    if let Some(recorder) = &recorder {
+                        recorder.record(Ev::new(Kind::Reported).a(usize::from(success)));
+                    }
                 }
+                let _ = events.send(LifecycleEvent::WorkerFinished { success, failure });
             }));
+            let executor = MarkCompleted {
+                inner: executor,
+                flag: Arc::clone(&worker_completed[worker]),
+            };
             self.registry
-                .register(executor, notifier, dataflow_id, dataflow_priority);
+                .register(Box::pin(executor), notifier, dataflow_id, dataflow_priority);
             workers.push(spawned);
         }
+        drop(events_tx);
 
         // Phase 10: Register in peer registry for peer-down notification.
         let remote_peer_ids: Vec<String> = topology
@@ -3503,56 +3300,90 @@ impl RuntimeHandle {
             None
         };
 
-        // Phase 11: Spawn completion-triggered cleanup task.
-        // When bridge_cancel fires (dataflow completes or is cancelled), this task
-        // promptly frees all per-dataflow resources from shared state:
-        //   - PeerRegistry registration (peer-down notification)
-        //   - SharedPeerManager registrations + reorder buffers
-        //
-        // Timing: bridge_cancel fires when ClusterCompletion resolves (after all
-        // workers complete) or when ClusterSpawnedDataflow is dropped without join().
+        // Phase 11: Spawn the lifecycle coordinator. It owns the transport,
+        // bridges and registrations and releases them only after the clean
+        // shutdown handshake (or a failure), independently of the join handle.
+        let (teardown_notifier, teardown_waiter) = teardown_signal(runtime_handle.clone());
         {
-            let cleanup_cancel = bridge_cancel.clone();
-            let peer_registry = Arc::clone(&self.peer_registry);
-            let shared_managers = shared_managers_arc.clone();
-            let cleanup_dataflow_id = dataflow_id;
-            runtime_handle.spawn(async move {
-                cleanup_cancel.cancelled().await;
-
-                // Unregister from peer registry.
-                if let Some(reg_id) = peer_reg_id {
-                    peer_registry.unregister(reg_id);
-                }
-
-                // Unregister from shared peer managers.
-                if let Some(managers) = shared_managers {
-                    for manager in managers.values() {
-                        manager.unregister_dataflow(&cleanup_dataflow_id).await;
-                    }
-                }
-            });
+            let peer_workers: std::collections::HashMap<String, (usize, usize)> = remote_peers
+                .iter()
+                .map(|(peer, start, end)| (peer.clone(), (*start, *end)))
+                .collect();
+            let machine = LifecycleMachine::new(
+                num_local,
+                remote_peers.iter().filter_map(|(peer, start, end)| {
+                    outboxes.get(peer).map(|outbox| {
+                        (
+                            peer.clone(),
+                            (end - start) * num_local,
+                            Arc::clone(outbox.link()),
+                        )
+                    })
+                }),
+            );
+            let lifecycle = ClusterLifecycle {
+                machine,
+                events: events_rx,
+                dataflow_id,
+                dataflow_cancel: dataflow_cancel
+                    .as_ref()
+                    .expect("dataflow_cancel always set for cluster dataflows")
+                    .clone(),
+                bridge_cancel,
+                local_workers: (local_start, local_end),
+                peer_workers,
+                total_workers,
+                cancel_broadcast_timeout: handshake_timeout,
+                outboxes,
+                forwarders,
+                inbound: inbound_bridges,
+                progress_handles: Some(progress_handles),
+                dispatcher: Some(dispatcher),
+                peer_registry: Arc::clone(&self.peer_registry),
+                peer_registration: peer_reg_id,
+                shared_managers: shared_managers_arc,
+                shared_registration,
+                transport,
+                failure_announced: false,
+                unfinished_announced: false,
+                worker_failure: None,
+                #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
+                trace_pending: None,
+                _teardown: teardown_notifier,
+            };
+            runtime_handle.spawn(lifecycle.run());
             if let Some(cleanup) = shared_registration_cleanup.as_mut() {
                 cleanup.disarm();
             }
         }
+        for name in &runtime_thread_names {
+            teardown_waiter.remember_runtime_thread(name);
+        }
 
-        // If an external cancellation token was provided, spawn a bridge task
-        // that propagates cancellation to all cluster workers.
-        if let Some(user_token) = options.cancellation_token {
+        // The lifecycle coordinator now broadcasts any cancellation.
+        abort_guard.disarm();
+
+        // Async sources run user code; start them only now that every peer
+        // passed the ready barrier.
+        for pumps in source_pumps {
+            if let Err(e) = pumps.start() {
+                if let Some(cancel) = dataflow_cancel.as_ref() {
+                    cancel.cancel_with_reason(CancellationReason::WorkerFailed {
+                        detail: format!("cluster async source could not start: {e}"),
+                    });
+                }
+                return Err(e);
+            }
+        }
+
+        // If an external cancellation token was provided, bridge it to all
+        // cluster workers until the dataflow finishes.
+        if options.cancellation_token.is_some() {
             let cancel = dataflow_cancel
                 .as_ref()
                 .expect("dataflow_cancel always set for cluster dataflows")
                 .clone();
-            self.tokio_handle.spawn(async move {
-                tokio::select! {
-                    _ = user_token.cancelled() => {
-                        cancel.cancel_with_reason(CancellationReason::UserRequested);
-                    }
-                    _ = cancel.cancelled_async() => {
-                        // Dataflow already cancelled/completed — exit cleanly.
-                    }
-                }
-            });
+            self.bridge_external_cancel(options.cancellation_token, cancel, finished);
         }
 
         Ok(ClusterSpawnedDataflow {
@@ -3565,11 +3396,7 @@ impl RuntimeHandle {
             }),
             local_worker_range: (local_start, local_end),
             total_workers,
-            _transport: transport,
-            _shared_managers: shared_managers_arc,
-            _progress_handles: Some(progress_handles),
-            _bridge_cancel: bridge_cancel,
-            _bridge_cancel_moved: false,
+            teardown: Some(teardown_waiter),
         })
     }
 }
@@ -3581,11 +3408,17 @@ impl Drop for RuntimeHandle {
     /// still running executor loops, causing a deadlock. Cancelling the token
     /// first ensures executors observe cancellation and exit promptly.
     ///
+    /// Once the pool's threads have stopped, any dataflow that has not
+    /// finished (including one in a graceful drain) is torn down: its executor
+    /// is dropped, closing its input and output channels, and its completion
+    /// resolves to `Err(Cancelled { reason: Some(RuntimeShutdown) })`. Use
+    /// [`shutdown_async`](Self::shutdown_async) first to let drains finish.
+    ///
     /// **Note:** Cancellation is cooperative — executors check the token at the
     /// top of each sweep iteration. If an operator's `activate()` call blocks
     /// for a long time (e.g., heavy computation), the pool join will wait until
-    /// that activation completes and the executor rechecks the token. Operators
-    /// should avoid unbounded blocking in `activate()`.
+    /// that activation completes. Operators should avoid unbounded blocking in
+    /// `activate()`.
     fn drop(&mut self) {
         self.cancel
             .cancel_with_reason(CancellationReason::RuntimeShutdown);
@@ -3671,10 +3504,21 @@ impl SimpleRuntime {
         }
 
         let wake_handle = WakeHandle::new();
-        self.cancel.register_wake_handle(wake_handle.clone());
+        self.cancel.register_wake_handle_weak(&wake_handle);
         let mut dataflow = dataflow;
+        #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
+        let dataflow_id = DataflowId::new();
+        #[cfg(any(debug_assertions, feature = "progress-check"))]
+        {
+            dataflow.check = crate::progress::check::oracle::<T>(dataflow_id, 1);
+        }
+        traced! {
+            dataflow.trace_site = Some((dataflow_id, LOCAL_NODE.into()));
+        }
+        let plan = PhysicalPlan::single(&dataflow.graph, &dataflow.stages)?;
         let mut executor = materialize_executor(
             &mut dataflow,
+            &plan,
             self.cancel.clone(),
             Some(wake_handle),
             WorkerContext::single(),
@@ -3716,9 +3560,20 @@ impl SimpleRuntime {
         dataflow.collect_metrics = true;
 
         let wake_handle = WakeHandle::new();
-        self.cancel.register_wake_handle(wake_handle.clone());
+        self.cancel.register_wake_handle_weak(&wake_handle);
+        #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
+        let dataflow_id = DataflowId::new();
+        #[cfg(any(debug_assertions, feature = "progress-check"))]
+        {
+            dataflow.check = crate::progress::check::oracle::<T>(dataflow_id, 1);
+        }
+        traced! {
+            dataflow.trace_site = Some((dataflow_id, LOCAL_NODE.into()));
+        }
+        let plan = PhysicalPlan::single(&dataflow.graph, &dataflow.stages)?;
         let mut executor = materialize_executor(
             &mut dataflow,
+            &plan,
             self.cancel.clone(),
             Some(wake_handle),
             WorkerContext::single(),
@@ -3764,13 +3619,21 @@ impl SimpleRuntime {
     /// handle.join()?;
     /// ```
     pub fn spawn<T: Timestamp>(&self, dataflow: LogicalDataflow<T>) -> Result<SpawnedDataflow<T>> {
-        self.spawn_with_context(dataflow, WorkerContext::single())
+        let plan = PhysicalPlan::single(&dataflow.graph, &dataflow.stages)?;
+        self.spawn_with_context(dataflow, &plan, WorkerContext::single(), None, None, None)
     }
 
+    /// Materializes one worker of `plan` and starts it on its own thread.
+    /// `wake_handle` is the one `progress_channels` (a multi-worker
+    /// dataflow's) wake this worker through.
     fn spawn_with_context<T: Timestamp>(
         &self,
         mut dataflow: LogicalDataflow<T>,
+        plan: &PhysicalPlan,
         worker_context: WorkerContext,
+        parent_cancel: Option<CancellationToken>,
+        wake_handle: Option<WakeHandle>,
+        progress_channels: Option<WorkerProgressChannels<T>>,
     ) -> Result<SpawnedDataflow<T>> {
         if dataflow.operator_factories.is_empty()
             && dataflow.input_port_wiring.is_empty()
@@ -3779,23 +3642,24 @@ impl SimpleRuntime {
             return Err(Error::Runtime(RuntimeError::EmptyDataflow));
         }
 
-        let cancel = self.cancel.child_token();
+        let cancel = parent_cancel.as_ref().unwrap_or(&self.cancel).child_token();
         let cancel_handle = cancel.clone();
         let external_inputs_open = Arc::new(AtomicUsize::new(0));
         let name = dataflow.name().to_string();
 
         // Create the WakeHandle early so it can be shared with InputSenders
         // and the executor's internal channels.
-        let wake_handle = WakeHandle::new();
+        let wake_handle = wake_handle.unwrap_or_default();
 
         // Register wake handle on the cancellation token so cancel() wakes
         // a sleeping executor.
-        cancel.register_wake_handle(wake_handle.clone());
+        cancel.register_wake_handle_weak(&wake_handle);
 
-        // --- Wire input ports ---
+        // --- Wire input ports (as prepare_worker_deferred does) ---
+        let worker = worker_context.worker_index();
         let mut input_senders: Vec<(String, &'static str, Box<dyn std::any::Any + Send>)> =
             Vec::new();
-        let mut input_count = dataflow.input_port_wiring.len();
+        let mut input_count = 0;
 
         for (info, mut wiring) in dataflow
             .input_ports
@@ -3807,22 +3671,29 @@ impl SimpleRuntime {
                 wake_handle.clone(),
                 ChannelMode::Sync,
             );
-            dataflow
-                .operator_factories
-                .push((info.operator_index, factory));
+            if plan.runs(worker, info.operator_index) {
+                dataflow
+                    .operator_factories
+                    .push((info.operator_index, factory));
+                input_count += 1;
+            }
             input_senders.push((info.name.clone(), info.type_name, sender_any));
         }
 
         // --- Wire async source ports ---
         let mut pump_tasks: Vec<Box<dyn FnOnce() + Send>> = Vec::new();
         {
-            let async_count = dataflow.async_source_wiring.len();
-            input_count += async_count;
+            let drains_on_cancel = dataflow.drain_timeout.is_some();
             for (op_idx, mut wiring) in dataflow.async_source_wiring.drain(..) {
+                if !plan.runs(worker, op_idx) {
+                    continue;
+                }
+                input_count += 1;
                 let (factory, pump) = wiring(
                     Arc::clone(&external_inputs_open),
                     wake_handle.clone(),
                     cancel.clone(),
+                    drains_on_cancel,
                 );
                 dataflow.operator_factories.push((op_idx, factory));
                 pump_tasks.push(pump);
@@ -3839,23 +3710,38 @@ impl SimpleRuntime {
             .zip(dataflow.output_port_wiring.drain(..))
         {
             let (replacement_factory, receiver_any) = wiring(ChannelMode::Sync, None);
-            if let Some(pos) = dataflow
-                .operator_factories
-                .iter()
-                .position(|(idx, _)| *idx == info.operator_index)
-            {
-                dataflow.operator_factories[pos] = (info.operator_index, replacement_factory);
+            if plan.runs(worker, info.operator_index) {
+                if let Some(pos) = dataflow
+                    .operator_factories
+                    .iter()
+                    .position(|(idx, _)| *idx == info.operator_index)
+                {
+                    dataflow.operator_factories[pos] = (info.operator_index, replacement_factory);
+                }
             }
             output_receivers.push((info.name.clone(), info.type_name, receiver_any));
         }
 
         // --- Materialize and run on background thread ---
+        #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
+        let dataflow_id = DataflowId::new();
+        #[cfg(any(debug_assertions, feature = "progress-check"))]
+        if dataflow.check.is_none() {
+            dataflow.check =
+                crate::progress::check::oracle::<T>(dataflow_id, worker_context.num_workers());
+        }
+        traced! {
+            if dataflow.trace_site.is_none() {
+                dataflow.trace_site = Some((dataflow_id, LOCAL_NODE.into()));
+            }
+        }
         let mut executor = materialize_executor(
             &mut dataflow,
+            plan,
             cancel,
             Some(wake_handle),
             worker_context,
-            None,
+            progress_channels,
             None,
             None,
         )?;
@@ -3863,7 +3749,8 @@ impl SimpleRuntime {
         external_inputs_open.store(input_count, std::sync::atomic::Ordering::SeqCst);
         executor.replace_external_inputs_counter(external_inputs_open);
 
-        let (completion, notifier) = DataflowCompletion::new();
+        let (completion, mut notifier) = DataflowCompletion::new();
+        notifier.cancel_on_failure(parent_cancel.unwrap_or_else(|| cancel_handle.clone()));
         let metrics = executor.metrics().cloned();
 
         // --- Spawn async source pump tasks ---
@@ -3941,6 +3828,11 @@ impl SimpleRuntime {
 
         // Phase 2b: Validate per-stage parallelism compatibility.
         validate_stage_parallelism(&dataflows[0], num_workers)?;
+        let plan = PhysicalPlan::new(
+            &dataflows[0].graph,
+            &dataflows[0].stages,
+            Parallelism::Uniform(num_workers),
+        )?;
 
         // Phase 3: Wire up exchange channels (replace placeholder factories
         // with shared cross-worker exchange channel factories).
@@ -3970,13 +3862,50 @@ impl SimpleRuntime {
             }
         }
 
-        // Phase 4: Spawn all workers on dedicated threads.
+        // Phase 4: Spawn all workers on dedicated threads. Each worker
+        // starts as soon as it is materialized: its tracker is seeded with
+        // every worker's initial capabilities (A4), so it never sees a peer's
+        // missing, and the progress channels (created for all workers up
+        // front) carry every later change to every worker.
+        let dataflow_cancel = self.cancel.child_token();
         let mut workers = Vec::with_capacity(num_workers);
         let mut spawned_count = 0usize;
+        let wake_handles: Vec<WakeHandle> = (0..num_workers).map(|_| WakeHandle::new()).collect();
+        let mut progress_channels = if num_workers > 1 {
+            create_progress_channels::<T>(num_workers, &wake_handles)?
+                .into_iter()
+                .map(Some)
+                .collect()
+        } else {
+            vec![None]
+        };
+        #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
+        let dataflow_id = DataflowId::new();
+        #[cfg(any(debug_assertions, feature = "progress-check"))]
+        let check_oracle = crate::progress::check::oracle::<T>(dataflow_id, num_workers);
 
         for (worker_idx, dataflow) in dataflows.into_iter().enumerate() {
             let ctx = WorkerContext::new(worker_idx, num_workers)?;
-            match self.spawn_with_context(dataflow, ctx) {
+            #[cfg(any(debug_assertions, feature = "progress-check"))]
+            let dataflow = {
+                let mut dataflow = dataflow;
+                dataflow.check = check_oracle.clone();
+                dataflow
+            };
+            #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
+            let dataflow = {
+                let mut dataflow = dataflow;
+                dataflow.trace_site = Some((dataflow_id, LOCAL_NODE.into()));
+                dataflow
+            };
+            match self.spawn_with_context(
+                dataflow,
+                &plan,
+                ctx,
+                Some(dataflow_cancel.clone()),
+                Some(wake_handles[worker_idx].clone()),
+                progress_channels[worker_idx].take(),
+            ) {
                 Ok(spawned) => {
                     workers.push(spawned);
                     spawned_count += 1;
@@ -4003,7 +3932,7 @@ impl SimpleRuntime {
             name: name.to_string(),
             num_workers,
             workers,
-            _dataflow_cancel: None, // SimpleRuntime uses dedicated threads, not shared task pool
+            _dataflow_cancel: Some(dataflow_cancel),
             _phantom: PhantomData,
         })
     }
@@ -4034,9 +3963,17 @@ pub struct CompletionNotifier {
     shared: Arc<Mutex<SharedCompletionState>>,
     condvar: Arc<Condvar>,
     on_complete: Option<Box<dyn FnOnce() + Send>>,
+    on_result: Option<Box<dyn FnOnce(bool, Option<String>) + Send>>,
+    failure_cancel: Option<CancellationToken>,
+    completed: bool,
 }
 
 impl CompletionNotifier {
+    /// Stop this execution's producers and siblings even when nobody polls its join.
+    fn cancel_on_failure(&mut self, cancel: CancellationToken) {
+        self.failure_cancel = Some(cancel);
+    }
+
     /// Attach a callback that fires when the notifier completes or is dropped.
     ///
     /// Used by `RuntimeHandle` to track active dataflow count.
@@ -4044,8 +3981,33 @@ impl CompletionNotifier {
         self.on_complete = Some(f);
     }
 
+    /// Attach a callback that receives whether the executor completed
+    /// successfully (`Ok(true)`), and the error if it failed for another
+    /// reason than a cancellation. Fires once, from `complete()` or from
+    /// `Drop` (with `false`). The executor future has already been dropped
+    /// by then.
+    #[cfg(feature = "transport")]
+    pub(crate) fn set_result_observer(&mut self, f: Box<dyn FnOnce(bool, Option<String>) + Send>) {
+        self.on_result = Some(f);
+    }
+
     /// Publish the executor result and wake any waiting future/condvar.
     pub fn complete(mut self, result: Result<bool>) {
+        if let Err(error) = &result {
+            if let Some(cancel) = &self.failure_cancel {
+                cancel.cancel_with_reason(CancellationReason::WorkerFailed {
+                    detail: error.to_string(),
+                });
+            }
+        }
+        if let Some(observer) = self.on_result.take() {
+            let failure = match &result {
+                Err(error) if !matches!(error, Error::Cancelled { .. }) => Some(error.to_string()),
+                _ => None,
+            };
+            observer(matches!(result, Ok(true)), failure);
+        }
+        self.completed = true;
         {
             let mut state = match self.shared.lock() {
                 Ok(s) => s,
@@ -4057,19 +4019,29 @@ impl CompletionNotifier {
             }
             self.condvar.notify_all();
         }
-        // Fire on_complete callback before forgetting self.
+        // Fire the lifecycle callback once, then release the notifier's resources.
         if let Some(cb) = self.on_complete.take() {
             cb();
         }
-        // Prevent Drop from publishing a second result.
-        // Safety: shared/condvar Arcs are leaked but the DataflowCompletion
-        // side still holds clones that will clean up.
-        std::mem::forget(self);
     }
 }
 
 impl Drop for CompletionNotifier {
     fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        if let Some(cancel) = &self.failure_cancel {
+            cancel.cancel_with_reason(CancellationReason::WorkerFailed {
+                detail: "dataflow executor terminated unexpectedly (possible panic)".into(),
+            });
+        }
+        if let Some(observer) = self.on_result.take() {
+            observer(
+                false,
+                Some("dataflow executor terminated unexpectedly (possible panic)".into()),
+            );
+        }
         // Executor panicked or was killed without publishing a result.
         let mut state = match self.shared.lock() {
             Ok(s) => s,
@@ -4146,6 +4118,9 @@ impl DataflowCompletion {
             shared,
             condvar,
             on_complete: None,
+            on_result: None,
+            failure_cancel: None,
+            completed: false,
         };
         (completion, notifier)
     }
@@ -4282,6 +4257,9 @@ impl<T: Timestamp> SpawnedDataflow<T> {
     /// same port will return an error. Drop the returned sender (or call
     /// `.close()`) to signal that no more data will arrive on this port.
     ///
+    /// A failed take (unknown name, wrong data type, or a port wired for
+    /// async I/O) leaves the port in place, so a corrected call still works.
+    ///
     /// # Type safety
     ///
     /// The type parameter `D` must match the type used in `builder.input::<D>(name)`.
@@ -4297,37 +4275,87 @@ impl<T: Timestamp> SpawnedDataflow<T> {
         &mut self,
         name: &str,
     ) -> Result<crate::dataflow::channel_operators::InputSender<T, D>> {
-        let type_name = std::any::type_name::<D>();
-        let pos = self
-            .input_senders
+        Self::take_port(
+            &mut self.input_senders,
+            name,
+            std::any::type_name::<D>(),
+            "input",
+            "was wired for async I/O (spawned with IoMode::Async) — use take_async_input()",
+        )
+    }
+
+    /// Remove and return the named port's endpoint as `C`.
+    ///
+    /// Every check — name, data type, and channel mode (sync vs async) —
+    /// runs before the port is removed. A failed take therefore leaves the
+    /// port in place for a corrected call; removing first would drop the
+    /// endpoint, silently closing the input or abandoning the output.
+    fn take_port<C: 'static>(
+        ports: &mut Vec<(String, &'static str, Box<dyn std::any::Any + Send>)>,
+        name: &str,
+        type_name: &str,
+        direction: &str,
+        mode_mismatch: &str,
+    ) -> Result<C> {
+        Self::take_port_or::<C, C>(ports, name, type_name, direction, mode_mismatch, |c| c)
+    }
+
+    /// Like [`take_port`](Self::take_port), but also accepts an endpoint stored
+    /// as `Alt` (an output declared inside an `iterate` body), converted with
+    /// `from_alt`.
+    fn take_port_or<C: 'static, Alt: 'static>(
+        ports: &mut Vec<(String, &'static str, Box<dyn std::any::Any + Send>)>,
+        name: &str,
+        type_name: &str,
+        direction: &str,
+        mode_mismatch: &str,
+        from_alt: impl FnOnce(Alt) -> C,
+    ) -> Result<C> {
+        let pos = ports
             .iter()
             .position(|(n, _, _)| n == name)
             .ok_or_else(|| {
                 Error::Runtime(RuntimeError::InvalidConfig(format!(
-                    "no input port named '{name}'"
+                    "no {direction} port named '{name}'"
                 )))
             })?;
-
-        let (_, port_type, _) = &self.input_senders[pos];
+        let (_, port_type, port) = &ports[pos];
         if *port_type != type_name {
             return Err(Error::Runtime(RuntimeError::InvalidConfig(format!(
-                "input port '{name}' has type {port_type}, but requested {type_name}"
+                "{direction} port '{name}' has type {port_type}, but requested {type_name}"
             ))));
         }
-
-        let (_, _, sender_any) = self.input_senders.remove(pos);
-        sender_any
-            .downcast::<crate::dataflow::channel_operators::InputSender<T, D>>()
-            .map(|boxed| *boxed)
-            .map_err(|_| Error::Runtime(RuntimeError::InvalidConfig(format!(
-                "input port '{name}' type downcast failed — if spawned with IoMode::Async, use take_async_input()"
-            ))))
+        if !port.is::<C>() && !port.is::<Alt>() {
+            return Err(Error::Runtime(RuntimeError::InvalidConfig(format!(
+                "{direction} port '{name}' {mode_mismatch}"
+            ))));
+        }
+        let (_, _, port) = ports.remove(pos);
+        let changed_type = || {
+            Error::Runtime(RuntimeError::InvalidConfig(format!(
+                "internal: {direction} port '{name}' changed type during take"
+            )))
+        };
+        match port.downcast::<C>() {
+            Ok(boxed) => Ok(*boxed),
+            Err(port) => port
+                .downcast::<Alt>()
+                .map(|boxed| from_alt(*boxed))
+                .map_err(|_| changed_type()),
+        }
     }
 
     /// Take the output receiver for the named port (consumes it from the handle).
     ///
     /// Output receivers can only be taken once — subsequent calls for the
     /// same port will return an error.
+    ///
+    /// Dropping the receiver (or never taking it before [`join()`](Self::join))
+    /// abandons the port: the dataflow keeps running and discards the port's
+    /// output rather than blocking upstream operators or input senders.
+    ///
+    /// A failed take (unknown name, wrong data type, or a port wired for
+    /// async I/O) leaves the port in place, so a corrected call still works.
     ///
     /// # Type safety
     ///
@@ -4344,31 +4372,14 @@ impl<T: Timestamp> SpawnedDataflow<T> {
         &mut self,
         name: &str,
     ) -> Result<crate::dataflow::channel_operators::OutputReceiver<T, D>> {
-        let type_name = std::any::type_name::<D>();
-        let pos = self
-            .output_receivers
-            .iter()
-            .position(|(n, _, _)| n == name)
-            .ok_or_else(|| {
-                Error::Runtime(RuntimeError::InvalidConfig(format!(
-                    "no output port named '{name}'"
-                )))
-            })?;
-
-        let (_, port_type, _) = &self.output_receivers[pos];
-        if *port_type != type_name {
-            return Err(Error::Runtime(RuntimeError::InvalidConfig(format!(
-                "output port '{name}' has type {port_type}, but requested {type_name}"
-            ))));
-        }
-
-        let (_, _, receiver_any) = self.output_receivers.remove(pos);
-        receiver_any
-            .downcast::<crate::dataflow::channel_operators::OutputReceiver<T, D>>()
-            .map(|boxed| *boxed)
-            .map_err(|_| Error::Runtime(RuntimeError::InvalidConfig(format!(
-                "output port '{name}' type downcast failed — if spawned with IoMode::Async, use take_async_output()"
-            ))))
+        Self::take_port_or(
+            &mut self.output_receivers,
+            name,
+            std::any::type_name::<D>(),
+            "output",
+            "was wired for async I/O (spawned with IoMode::Async) — use take_async_output()",
+            crate::dataflow::channel_operators::OutputReceiver::from_projected,
+        )
     }
 
     /// Take the async input sender for the named port (consumes it).
@@ -4389,33 +4400,13 @@ impl<T: Timestamp> SpawnedDataflow<T> {
         &mut self,
         name: &str,
     ) -> Result<crate::dataflow::channel_operators::AsyncInputSender<T, D>> {
-        let type_name = std::any::type_name::<D>();
-        let pos = self
-            .input_senders
-            .iter()
-            .position(|(n, _, _)| n == name)
-            .ok_or_else(|| {
-                Error::Runtime(RuntimeError::InvalidConfig(format!(
-                    "no input port named '{name}'"
-                )))
-            })?;
-
-        let (_, port_type, _) = &self.input_senders[pos];
-        if *port_type != type_name {
-            return Err(Error::Runtime(RuntimeError::InvalidConfig(format!(
-                "input port '{name}' has type {port_type}, but requested {type_name}"
-            ))));
-        }
-
-        let (_, _, sender_any) = self.input_senders.remove(pos);
-        sender_any
-            .downcast::<crate::dataflow::channel_operators::AsyncInputSender<T, D>>()
-            .map(|boxed| *boxed)
-            .map_err(|_| {
-                Error::Runtime(RuntimeError::InvalidConfig(format!(
-                    "input port '{name}' was not wired for async I/O (spawn with IoMode::Async)"
-                )))
-            })
+        Self::take_port(
+            &mut self.input_senders,
+            name,
+            std::any::type_name::<D>(),
+            "input",
+            "was not wired for async I/O (spawn with IoMode::Async, or use take_input())",
+        )
     }
 
     /// Take the async output receiver for the named port (consumes it).
@@ -4437,33 +4428,14 @@ impl<T: Timestamp> SpawnedDataflow<T> {
         &mut self,
         name: &str,
     ) -> Result<crate::dataflow::channel_operators::AsyncOutputReceiver<T, D>> {
-        let type_name = std::any::type_name::<D>();
-        let pos = self
-            .output_receivers
-            .iter()
-            .position(|(n, _, _)| n == name)
-            .ok_or_else(|| {
-                Error::Runtime(RuntimeError::InvalidConfig(format!(
-                    "no output port named '{name}'"
-                )))
-            })?;
-
-        let (_, port_type, _) = &self.output_receivers[pos];
-        if *port_type != type_name {
-            return Err(Error::Runtime(RuntimeError::InvalidConfig(format!(
-                "output port '{name}' has type {port_type}, but requested {type_name}"
-            ))));
-        }
-
-        let (_, _, receiver_any) = self.output_receivers.remove(pos);
-        receiver_any
-            .downcast::<crate::dataflow::channel_operators::AsyncOutputReceiver<T, D>>()
-            .map(|boxed| *boxed)
-            .map_err(|_| {
-                Error::Runtime(RuntimeError::InvalidConfig(format!(
-                    "output port '{name}' was not wired for async I/O (spawn with IoMode::Async)"
-                )))
-            })
+        Self::take_port_or(
+            &mut self.output_receivers,
+            name,
+            std::any::type_name::<D>(),
+            "output",
+            "was not wired for async I/O (spawn with IoMode::Async, or use take_output())",
+            crate::dataflow::channel_operators::AsyncOutputReceiver::from_projected,
+        )
     }
 
     /// Cancel the running dataflow.
@@ -4632,6 +4604,12 @@ impl<T: Timestamp> MultiSpawnedDataflow<T> {
 
     /// Get a mutable reference to a worker's handle for taking inputs/outputs.
     ///
+    /// This does not provide isolated worker removal. If cancelling this worker
+    /// makes it complete with an error (including `Error::Cancelled`), its
+    /// completion cancels the other workers in the same dataflow. The shared
+    /// token records `WorkerFailed` unless it already has a cancellation reason.
+    /// Use [`Self::cancel`] to request cancellation of the whole dataflow.
+    ///
     /// # Panics
     ///
     /// Panics if `worker_idx >= num_workers`.
@@ -4779,13 +4757,10 @@ impl<T: Timestamp> MultiSpawnedDataflow<T> {
         // Pre-validate: every worker must have this port with the right type
         // and correct channel mode (sync).
         for (idx, w) in self.workers.iter().enumerate() {
-            Self::validate_port::<crate::dataflow::channel_operators::InputSender<T, D>>(
-                &w.input_senders,
-                idx,
-                name,
-                type_name,
-                "input",
-            )?;
+            Self::validate_port::<
+                crate::dataflow::channel_operators::InputSender<T, D>,
+                crate::dataflow::channel_operators::InputSender<T, D>,
+            >(&w.input_senders, idx, name, type_name, "input")?;
         }
         // Consume from each worker. After full validation this cannot fail.
         let mut senders = Vec::with_capacity(self.num_workers);
@@ -4809,13 +4784,10 @@ impl<T: Timestamp> MultiSpawnedDataflow<T> {
     ) -> Result<Vec<crate::dataflow::channel_operators::OutputReceiver<T, D>>> {
         let type_name = std::any::type_name::<D>();
         for (idx, w) in self.workers.iter().enumerate() {
-            Self::validate_port::<crate::dataflow::channel_operators::OutputReceiver<T, D>>(
-                &w.output_receivers,
-                idx,
-                name,
-                type_name,
-                "output",
-            )?;
+            Self::validate_port::<
+                crate::dataflow::channel_operators::OutputReceiver<T, D>,
+                crate::dataflow::channel_operators::ProjectedOutputReceiver<D>,
+            >(&w.output_receivers, idx, name, type_name, "output")?;
         }
         let mut receivers = Vec::with_capacity(self.num_workers);
         for w in &mut self.workers {
@@ -4838,13 +4810,10 @@ impl<T: Timestamp> MultiSpawnedDataflow<T> {
     ) -> Result<Vec<crate::dataflow::channel_operators::AsyncInputSender<T, D>>> {
         let type_name = std::any::type_name::<D>();
         for (idx, w) in self.workers.iter().enumerate() {
-            Self::validate_port::<crate::dataflow::channel_operators::AsyncInputSender<T, D>>(
-                &w.input_senders,
-                idx,
-                name,
-                type_name,
-                "input",
-            )?;
+            Self::validate_port::<
+                crate::dataflow::channel_operators::AsyncInputSender<T, D>,
+                crate::dataflow::channel_operators::AsyncInputSender<T, D>,
+            >(&w.input_senders, idx, name, type_name, "input")?;
         }
         let mut senders = Vec::with_capacity(self.num_workers);
         for w in &mut self.workers {
@@ -4867,13 +4836,10 @@ impl<T: Timestamp> MultiSpawnedDataflow<T> {
     ) -> Result<Vec<crate::dataflow::channel_operators::AsyncOutputReceiver<T, D>>> {
         let type_name = std::any::type_name::<D>();
         for (idx, w) in self.workers.iter().enumerate() {
-            Self::validate_port::<crate::dataflow::channel_operators::AsyncOutputReceiver<T, D>>(
-                &w.output_receivers,
-                idx,
-                name,
-                type_name,
-                "output",
-            )?;
+            Self::validate_port::<
+                crate::dataflow::channel_operators::AsyncOutputReceiver<T, D>,
+                crate::dataflow::channel_operators::ProjectedAsyncOutputReceiver<D>,
+            >(&w.output_receivers, idx, name, type_name, "output")?;
         }
         let mut receivers = Vec::with_capacity(self.num_workers);
         for w in &mut self.workers {
@@ -4889,8 +4855,10 @@ impl<T: Timestamp> MultiSpawnedDataflow<T> {
     // -- Validation helpers ------------------------------------------------
 
     /// Check that a worker has a port with the given name, data type, and
-    /// concrete channel type (sync vs async), without consuming it.
-    fn validate_port<C: 'static>(
+    /// concrete channel type (sync vs async), without consuming it. `Alt` is
+    /// an alternative channel type accepted for the same port (the projected
+    /// receiver of an output declared inside an `iterate` body).
+    fn validate_port<C: 'static, Alt: 'static>(
         ports: &[(String, &'static str, Box<dyn std::any::Any + Send>)],
         worker_idx: usize,
         name: &str,
@@ -4906,7 +4874,7 @@ impl<T: Timestamp> MultiSpawnedDataflow<T> {
                     "worker {worker_idx} {direction} port '{name}' has type {port_type}, but requested {type_name}"
                 ))))
             }
-            Some((_, _, any_box)) if !any_box.is::<C>() => {
+            Some((_, _, any_box)) if !any_box.is::<C>() && !any_box.is::<Alt>() => {
                 Err(Error::Runtime(RuntimeError::InvalidConfig(format!(
                     "worker {worker_idx} {direction} port '{name}' channel mode mismatch \
                      (sync port with async take, or vice versa)"
@@ -4948,41 +4916,16 @@ impl<T: Timestamp> MultiSpawnedDataflow<T> {
     /// Wait for all workers to complete, blocking the current thread.
     ///
     /// Returns `Ok(())` if all workers ran to completion. If any worker
-    /// fails, the remaining workers are cancelled and the first error is returned.
+    /// fails, the remaining workers are cancelled. The first observed non-cancellation
+    /// error takes precedence over cancellation errors from sibling workers.
     ///
     /// # Example
     ///
     /// ```ignore
     /// multi.join_blocking().unwrap();
     /// ```
-    pub fn join_blocking(mut self) -> Result<()> {
-        let mut workers: Vec<SpawnedDataflow<T>> = std::mem::take(&mut self.workers);
-        let mut first_error: Option<Error> = None;
-
-        while !workers.is_empty() {
-            let worker = workers.remove(0);
-            match worker.join_blocking() {
-                Ok(()) => {}
-                Err(e) => {
-                    if first_error.is_none() {
-                        first_error = Some(e);
-                        // Cancel all remaining workers directly.
-                        for w in &workers {
-                            w.cancel
-                                .cancel_with_reason(CancellationReason::WorkerFailed {
-                                    detail: "sibling worker failed".into(),
-                                });
-                        }
-                    }
-                    // Continue draining remaining workers (already cancelled).
-                }
-            }
-        }
-
-        match first_error {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+    pub fn join_blocking(self) -> Result<()> {
+        self.join().wait()
     }
 
     /// Get completion futures for all workers.
@@ -4992,6 +4935,7 @@ impl<T: Timestamp> MultiSpawnedDataflow<T> {
     ///
     /// The returned future implements [`Future`] and can be `.await`ed in
     /// async code, or blocked on via [`.wait()`](MultiDataflowCompletion::wait).
+    /// Originating failures take precedence over sibling cancellation errors.
     pub fn join(mut self) -> MultiDataflowCompletion {
         let workers = std::mem::take(&mut self.workers);
         // Collect per-worker cancel tokens so MultiDataflowCompletion can
@@ -5035,31 +4979,21 @@ impl<T: Timestamp> Drop for MultiSpawnedDataflow<T> {
 ///
 /// # Lifetime
 ///
-/// Dropping this handle cancels all local workers and tears down network
-/// resources (transport session, progress bridges). The `bridge_cancel` token
-/// signals all async bridge tasks to shut down.
+/// The network resources (transport session, bridges, shared-manager
+/// registration) are owned by a per-dataflow lifecycle task, not by this
+/// handle. They are released only after the clean shutdown handshake: every
+/// peer has acknowledged this node's end-of-stream or has finished itself
+/// (see `docs/design/cluster.md` §5.5.3).
+///
+/// Dropping this handle without calling [`join()`](Self::join) cancels the
+/// dataflow on this node and broadcasts the cancellation to every peer.
 #[cfg(feature = "transport")]
 pub struct ClusterSpawnedDataflow<T: Timestamp> {
     inner: Option<MultiSpawnedDataflow<T>>,
     local_worker_range: (usize, usize),
     total_workers: usize,
-    /// Keeps transport alive (background Muxer/Demuxer tasks).
-    _transport: Arc<crate::communication::cluster_transport::ClusterTransport>,
-    /// Keeps shared peer managers alive (prevents task abort on drop).
-    _shared_managers: Option<
-        Arc<
-            std::collections::HashMap<
-                String,
-                crate::communication::shared_transport::SharedPeerManager,
-            >,
-        >,
-    >,
-    /// Keeps progress bridge tasks alive.
-    _progress_handles: Option<crate::progress::network_progress::NetworkProgressHandles>,
-    /// Cancels bridge tasks on drop.
-    _bridge_cancel: tokio_util::sync::CancellationToken,
-    /// Set to true when join() transfers bridge_cancel ownership to ClusterCompletion.
-    _bridge_cancel_moved: bool,
+    /// Resolves once the lifecycle task has torn the dataflow down.
+    teardown: Option<cluster_lifecycle::TeardownWaiter>,
 }
 
 #[cfg(feature = "transport")]
@@ -5262,7 +5196,11 @@ impl<T: Timestamp> ClusterSpawnedDataflow<T> {
             .take_async_output(local_idx, name)
     }
 
-    /// Cancel all local workers and tear down the cluster.
+    /// Cancel all local workers and propagate the cancellation to every peer.
+    ///
+    /// The lifecycle task broadcasts the cancellation and releases network
+    /// resources once the local workers have stopped. Has no effect on peers
+    /// once this node's workers have completed successfully.
     pub fn cancel(&self) {
         if let Some(ref inner) = self.inner {
             if let Some(ref dataflow_cancel) = inner._dataflow_cancel {
@@ -5273,10 +5211,10 @@ impl<T: Timestamp> ClusterSpawnedDataflow<T> {
                 }
             }
         }
-        self._bridge_cancel.cancel();
     }
 
-    /// Cancel all local workers with a specific reason and tear down the cluster.
+    /// Cancel all local workers with a specific reason and propagate the
+    /// cancellation to every peer. See [`cancel()`](Self::cancel).
     pub fn cancel_with_reason(&self, reason: CancellationReason) {
         if let Some(ref inner) = self.inner {
             if let Some(ref dataflow_cancel) = inner._dataflow_cancel {
@@ -5287,17 +5225,20 @@ impl<T: Timestamp> ClusterSpawnedDataflow<T> {
                 }
             }
         }
-        self._bridge_cancel.cancel();
     }
 
     /// Take the completion handles from all local workers.
     ///
-    /// Returns a [`ClusterCompletion`] that keeps transport and bridge resources
-    /// alive until all workers finish. Bridges are cancelled only when the
-    /// returned completion handle is dropped (after awaiting or waiting).
+    /// Returns a [`ClusterCompletion`] that resolves once all local workers
+    /// have finished **and** the cluster shutdown handshake has completed:
+    /// every peer has acknowledged everything this node sent, or has finished
+    /// itself. The result is the local workers' result, except that records
+    /// addressed to this node that arrived after their operator finished
+    /// turn a success into [`CommunicationError::DataLoss`](crate::error::CommunicationError::DataLoss).
     ///
     /// The returned handle implements [`Future`] and can be `.await`ed in
     /// async code, or blocked on via [`.wait()`](ClusterCompletion::wait).
+    /// Dropping it does not stop the dataflow (see [`ClusterCompletion`]).
     pub fn join(mut self) -> Result<ClusterCompletion<T>> {
         let completion = self
             .inner
@@ -5308,24 +5249,30 @@ impl<T: Timestamp> ClusterSpawnedDataflow<T> {
                 })
             })?
             .join();
-        // Transfer all resources to ClusterCompletion so bridges stay alive.
-        // Setting _bridge_cancel_moved prevents Drop from firing it early.
-        self._bridge_cancel_moved = true;
+        let teardown = self.teardown.take().ok_or_else(|| {
+            Error::Runtime(RuntimeError::AlreadyConsumed {
+                resource: "cluster teardown handle".into(),
+            })
+        })?;
         Ok(ClusterCompletion {
             completion: Some(completion),
-            _transport: self._transport.clone(),
-            _shared_managers: self._shared_managers.take(),
-            _progress_handles: self._progress_handles.take(),
-            _bridge_cancel: self._bridge_cancel.clone(),
+            result: None,
+            teardown,
             _phantom: PhantomData,
         })
     }
 
-    /// Block until all local workers complete.
+    /// Block until all local workers complete and the cluster shutdown
+    /// handshake has finished. See [`join()`](Self::join).
     ///
-    /// Bridges stay alive during the wait so workers can still receive
-    /// remote data and progress. They are cancelled only after all
-    /// workers have finished.
+    /// The network runs on the tokio runtime passed to `spawn_cluster`, so it
+    /// must be able to make progress while this thread blocks. On a
+    /// multi-thread runtime's worker thread that is ensured with
+    /// `block_in_place`; if it is a
+    /// `current_thread` runtime driven by this very thread (or by no thread),
+    /// this returns an error instead of deadlocking (see
+    /// [`ClusterCompletion::wait`]); use `.await` on the completion, or block
+    /// from another thread.
     pub fn join_blocking(self) -> Result<()> {
         self.join()?.wait()
     }
@@ -5334,65 +5281,96 @@ impl<T: Timestamp> ClusterSpawnedDataflow<T> {
 #[cfg(feature = "transport")]
 impl<T: Timestamp> Drop for ClusterSpawnedDataflow<T> {
     fn drop(&mut self) {
-        if !self._bridge_cancel_moved {
-            if let Some(ref inner) = self.inner {
-                if let Some(ref dataflow_cancel) = inner._dataflow_cancel {
-                    dataflow_cancel.cancel_with_reason(CancellationReason::HandleDropped);
-                }
+        // Not joined: cancel locally; the lifecycle task tells the peers.
+        if let Some(ref inner) = self.inner {
+            if let Some(ref dataflow_cancel) = inner._dataflow_cancel {
+                dataflow_cancel.cancel_with_reason(CancellationReason::HandleDropped);
             }
-            self._bridge_cancel.cancel();
         }
     }
 }
 
 // ---------------------------------------------------------------------------
-// ClusterCompletion — completion handle with bridge lifetime management
+// ClusterCompletion — local completion plus the cluster shutdown handshake
 // ---------------------------------------------------------------------------
 
 /// Completion handle for a cluster-spawned dataflow.
 ///
-/// Keeps transport and bridge resources alive until all workers finish.
-/// When this handle drops, bridges are cancelled and transport resources
-/// are released. Implements [`Future`] for async usage and provides
-/// [`wait()`](Self::wait) for blocking usage.
+/// Resolves once every local worker has finished and the dataflow's
+/// lifecycle task has completed the clean shutdown handshake and released
+/// the transport. The output is the local workers' result.
+///
+/// Implements [`Future`] for async usage and provides [`wait()`](Self::wait)
+/// for blocking usage. Dropping an unresolved `ClusterCompletion` detaches
+/// it: the dataflow keeps running to completion and the lifecycle task still
+/// performs the handshake, exactly as if the handle had been awaited. Use
+/// [`ClusterSpawnedDataflow::cancel`] (before joining) or the
+/// `SpawnOptions` cancellation token to stop a cluster dataflow.
 #[cfg(feature = "transport")]
 pub struct ClusterCompletion<T: Timestamp> {
     completion: Option<MultiDataflowCompletion>,
-    /// Keeps transport alive (background Muxer/Demuxer tasks).
-    _transport: Arc<crate::communication::cluster_transport::ClusterTransport>,
-    /// Keeps shared peer managers alive (prevents task abort on drop).
-    _shared_managers: Option<
-        Arc<
-            std::collections::HashMap<
-                String,
-                crate::communication::shared_transport::SharedPeerManager,
-            >,
-        >,
-    >,
-    /// Progress handle keepalive (None if not transferrable).
-    _progress_handles: Option<crate::progress::network_progress::NetworkProgressHandles>,
-    /// Cancels bridge tasks when this completion drops.
-    _bridge_cancel: tokio_util::sync::CancellationToken,
+    /// Local workers' result, held until teardown completes.
+    result: Option<Result<()>>,
+    teardown: cluster_lifecycle::TeardownWaiter,
     _phantom: PhantomData<T>,
 }
 
 #[cfg(feature = "transport")]
 impl<T: Timestamp> ClusterCompletion<T> {
-    /// Block the current thread until all workers complete.
+    /// Block the current thread until all workers complete and the cluster
+    /// shutdown handshake has finished.
     ///
-    /// Returns `Ok(())` if all workers succeeded. On first error, cancels
-    /// remaining workers and returns that error. Bridges are cancelled
-    /// after this method returns (when `self` drops).
+    /// Returns `Ok(())` if all workers succeeded and no records addressed to
+    /// this node were lost. On first error, cancels remaining workers,
+    /// preferring an originating failure over cancellation.
+    ///
+    /// The network and the shutdown handshake run on the tokio runtime
+    /// passed to `spawn_cluster`. Called from a task on a worker thread of a
+    /// multi-thread runtime (that one or the application's), the wait uses
+    /// [`block_in_place`](tokio::task::block_in_place), so the runtime keeps
+    /// making progress even if it has a single worker thread. Workers are
+    /// recognised by their thread names (tokio's default, or the names of the
+    /// transport runtime's threads and of the runtime that called
+    /// `spawn_cluster`); a runtime that gives every worker its own name may
+    /// have workers that are not recognised, which then block without handing
+    /// their work over.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::InvalidConfig`] promptly, without waiting,
+    /// if the wait could never finish because the dataflow's transport runs
+    /// on a `current_thread` tokio runtime that is not making progress (for
+    /// example when called from the thread driving that runtime, or when no
+    /// thread drives it). The dataflow keeps running, as if the completion
+    /// had been dropped.
     pub fn wait(mut self) -> Result<()> {
-        let completion = self.completion.take().ok_or_else(|| {
-            Error::Runtime(RuntimeError::AlreadyConsumed {
-                resource: "cluster completion".into(),
-            })
-        })?;
-        let result = completion.wait();
-        // Cancel bridges eagerly so cleanup doesn't wait for handle drop.
-        self._bridge_cancel.cancel();
-        result
+        let result = self.result.take();
+        let completion = self.completion.take();
+        let teardown = &self.teardown;
+        teardown.block(move || {
+            let result = match result {
+                Some(result) => result,
+                None => completion
+                    .ok_or_else(|| {
+                        Error::Runtime(RuntimeError::AlreadyConsumed {
+                            resource: "cluster completion".into(),
+                        })
+                    })?
+                    .wait(),
+            };
+            teardown.wait();
+            merge_data_loss(result, teardown.data_loss())
+        })?
+    }
+}
+
+/// Records lost on the way to this node fail an otherwise successful run;
+/// they also explain a cancellation they caused.
+#[cfg(feature = "transport")]
+fn merge_data_loss(result: Result<()>, loss: Option<cluster_lifecycle::DataLoss>) -> Result<()> {
+    match (result, loss) {
+        (Ok(()), Some(loss)) | (Err(Error::Cancelled { .. }), Some(loss)) => Err(loss.into_error()),
+        (result, _) => result,
     }
 }
 
@@ -5405,38 +5383,44 @@ impl<T: Timestamp> Future for ClusterCompletion<T> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        let Some(completion) = this.completion.as_mut() else {
-            return Poll::Ready(Err(Error::Runtime(RuntimeError::AlreadyConsumed {
-                resource: "cluster completion".into(),
-            })));
-        };
-        let result = Pin::new(completion).poll(cx);
-        if result.is_ready() {
-            // Cancel bridges eagerly so cleanup doesn't wait for handle drop.
-            this._bridge_cancel.cancel();
+        if this.result.is_none() {
+            let Some(completion) = this.completion.as_mut() else {
+                return Poll::Ready(Err(Error::Runtime(RuntimeError::AlreadyConsumed {
+                    resource: "cluster completion".into(),
+                })));
+            };
+            match Pin::new(completion).poll(cx) {
+                Poll::Ready(result) => {
+                    this.completion = None;
+                    this.result = Some(result);
+                }
+                Poll::Pending => return Poll::Pending,
+            }
         }
-        result
-    }
-}
-
-#[cfg(feature = "transport")]
-impl<T: Timestamp> Drop for ClusterCompletion<T> {
-    fn drop(&mut self) {
-        self._bridge_cancel.cancel();
+        match this.teardown.poll_done(cx) {
+            Poll::Ready(()) => match this.result.take() {
+                Some(result) => Poll::Ready(merge_data_loss(result, this.teardown.data_loss())),
+                None => Poll::Ready(Err(Error::Runtime(RuntimeError::AlreadyConsumed {
+                    resource: "cluster completion".into(),
+                }))),
+            },
+            Poll::Pending => Poll::Pending,
+        }
     }
 }
 
 /// Aggregated completion handle for multiple replicated dataflow workers.
 ///
 /// Waits for all workers to finish. On first error, remaining workers are
-/// cancelled and the error is returned.
+/// cancelled. The first observed non-cancellation error is returned when
+/// available, rather than a sibling's cancellation error.
 pub struct MultiDataflowCompletion {
     /// Per-worker cancellation tokens for direct cancellation.
     worker_cancels: Vec<CancellationToken>,
     completions: Vec<DataflowCompletion>,
     /// Tracks which completions have already resolved (for Future impl).
     resolved: Vec<bool>,
-    /// First error encountered (for Future impl).
+    /// First error encountered, preferring an originating failure over cancellation.
     first_error: Option<Error>,
 }
 
@@ -5444,30 +5428,25 @@ impl MultiDataflowCompletion {
     /// Block the current thread until all workers complete.
     ///
     /// Returns `Ok(())` if all workers succeeded. On first error, cancels
-    /// remaining workers and returns that error.
-    pub fn wait(self) -> Result<()> {
-        let mut first_error: Option<Error> = None;
-
-        for (idx, completion) in self.completions.into_iter().enumerate() {
-            match completion.wait() {
-                Ok(()) => {}
-                Err(e) => {
-                    if first_error.is_none() {
-                        first_error = Some(e);
-                        // Cancel remaining workers directly.
-                        for cancel in &self.worker_cancels[idx + 1..] {
-                            cancel.cancel_with_reason(CancellationReason::WorkerFailed {
-                                detail: "sibling worker failed".into(),
-                            });
-                        }
-                    }
-                }
+    /// remaining workers. Polls all workers so a later worker's failure can
+    /// interrupt an earlier worker that is still waiting for input. Originating
+    /// failures take precedence over sibling cancellation errors.
+    pub fn wait(mut self) -> Result<()> {
+        struct CompletionWake(std::thread::Thread);
+        impl std::task::Wake for CompletionWake {
+            fn wake(self: Arc<Self>) {
+                self.0.unpark();
             }
         }
 
-        match first_error {
-            Some(e) => Err(e),
-            None => Ok(()),
+        let waker = Waker::from(Arc::new(CompletionWake(std::thread::current())));
+        let mut cx = Context::from_waker(&waker);
+        loop {
+            if let Poll::Ready(result) = Pin::new(&mut self).poll(&mut cx) {
+                return result;
+            }
+            // unpark retains a token if a completion wakes us between poll and park.
+            std::thread::park();
         }
     }
 }
@@ -5501,6 +5480,13 @@ impl Future for MultiDataflowCompletion {
                                 });
                             }
                         }
+                    } else if this
+                        .first_error
+                        .as_ref()
+                        .is_some_and(Error::is_cancellation)
+                        && !e.is_cancellation()
+                    {
+                        this.first_error = Some(e);
                     }
                 }
                 Poll::Pending => {
@@ -5529,6 +5515,7 @@ impl Future for MultiDataflowCompletion {
 /// Checks: operator count, edge count, feedback edge count, input port
 /// names/types, and output port names/types. All must match across replicas
 /// for correct replicated execution.
+#[cfg(any(feature = "transport", feature = "test-utils"))]
 fn validate_multi_worker_topologies<T: Timestamp>(dataflows: &[LogicalDataflow<T>]) -> Result<()> {
     if dataflows.len() <= 1 {
         return Ok(());
@@ -5624,21 +5611,19 @@ fn validate_multi_worker_topologies<T: Timestamp>(dataflows: &[LogicalDataflow<T
     Ok(())
 }
 
-/// Validate that per-stage parallelism is compatible with the current execution model.
+/// Validates that every stage with explicit parallelism runs on all
+/// `num_workers` workers.
 ///
-/// Validates that all stages in a dataflow have parallelism matching `num_workers`.
+/// This validation is used where every stage must run on every worker:
+/// [`spawn_multi`](RuntimeHandle::spawn_multi) with
+/// [`SpawnOptions::per_stage_parallelism(false)`](SpawnOptions::per_stage_parallelism)
+/// and without auto-parallelism, [`spawn_cluster`](RuntimeHandle::spawn_cluster),
+/// and `SimpleRuntime::spawn_multi`. Stages without explicit parallelism
+/// (None) run on every worker and are always valid.
 ///
-/// This validation is used by [`spawn_multi`](RuntimeHandle::spawn_multi) and
-/// [`spawn_cluster`](RuntimeHandle::spawn_cluster) which create a uniform group
-/// of N workers that all run the complete dataflow.
-///
-/// For heterogeneous parallelism (stage A has M workers, stage B has N workers),
-/// use [`spawn_staged`](RuntimeHandle::spawn_staged) instead, which handles
-/// asymmetric exchange channel wiring automatically.
-///
-/// This validation ensures that every stage with explicit parallelism has a value
-/// equal to `num_workers`. Stages without explicit parallelism (None) inherit
-/// num_workers implicitly and are always valid.
+/// For heterogeneous parallelism (stage A on M workers, stage B on N), use
+/// [`spawn_multi`](RuntimeHandle::spawn_multi) with per-stage parallelism
+/// (the default).
 fn validate_stage_parallelism<T: Timestamp>(
     dataflow: &LogicalDataflow<T>,
     num_workers: usize,
@@ -5652,10 +5637,12 @@ fn validate_stage_parallelism<T: Timestamp>(
         if let Some(parallelism) = stage.parallelism {
             if parallelism != num_workers {
                 return Err(Error::Runtime(RuntimeError::InvalidConfig(format!(
-                    "stage {} has explicit parallelism {} but the runtime is spawning \
-                     {} workers. Use `spawn_staged()` for heterogeneous per-stage \
-                     parallelism, or set all explicit parallelism values equal to \
-                     the spawned worker count.",
+                    "stage {} has explicit parallelism {} but every stage runs on all {} \
+                     workers here. For different parallelism per stage, use \
+                     `RuntimeHandle::spawn_multi` with \
+                     `SpawnOptions::per_stage_parallelism(true)` (the default); clusters and \
+                     `SimpleRuntime::spawn_multi` need every explicit parallelism to equal \
+                     the total worker count.",
                     stage.id.0, parallelism, num_workers
                 ))));
             }
@@ -5665,6 +5652,11 @@ fn validate_stage_parallelism<T: Timestamp>(
     Ok(())
 }
 
+/// The node name of a dataflow that runs in this process only, in the
+/// flight recorder's dumps.
+#[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
+const LOCAL_NODE: &str = "local";
+
 /// Materialize a LogicalDataflow into a ready-to-run DataflowExecutor.
 ///
 /// If `wake_handle` is provided, the executor uses it (shared with InputSenders
@@ -5672,8 +5664,10 @@ fn validate_stage_parallelism<T: Timestamp>(
 ///
 /// Automatically enables fused activation (topological operator ordering) for
 /// reduced scheduling overhead.
+#[allow(clippy::too_many_arguments)]
 fn materialize_executor<T: Timestamp>(
     dataflow: &mut LogicalDataflow<T>,
+    plan: &PhysicalPlan,
     cancel: CancellationToken,
     wake_handle: Option<WakeHandle>,
     worker_context: WorkerContext,
@@ -5687,8 +5681,8 @@ fn materialize_executor<T: Timestamp>(
         max_sweeps_per_poll: 64,
         catch_panics: dataflow.catch_panics,
         collect_metrics: dataflow.collect_metrics,
-        channel_counters: dataflow.channel_counters,
         drain_timeout: dataflow.drain_timeout,
+        stopped_peer_grace: ExecutorConfig::default().stopped_peer_grace,
         channel_metrics_collectors: dataflow.channel_metrics_collectors.clone(),
         activation_timeline: dataflow.activation_timeline,
         frontier_timeline: dataflow.frontier_timeline,
@@ -5697,7 +5691,32 @@ fn materialize_executor<T: Timestamp>(
         max_timeline_events: dataflow.max_timeline_events,
         timeline_start_time,
     };
-    let worker_subgraph_builder = dataflow.subgraph_builder.clone();
+    let mut worker_subgraph_builder = dataflow.subgraph_builder.clone();
+    // Progress edges are the materialized graph's data edges (P-8), each in
+    // its progress scope and counted with the plan's multiplicity (R35).
+    worker_subgraph_builder.assign_graph(&dataflow.graph, Some(plan))?;
+    #[cfg(any(debug_assertions, feature = "progress-check"))]
+    let check_oracle = dataflow.check.clone();
+    #[cfg(any(debug_assertions, feature = "progress-check"))]
+    let check: crate::progress::CheckCtx = check_oracle.as_ref().map(|oracle| {
+        let names: Vec<(usize, String)> = dataflow
+            .graph
+            .operators()
+            .map(|op| (op.index, op.name.clone()))
+            .collect();
+        oracle.register_names(names.clone());
+        oracle
+            .ctx(worker_context.worker_index())
+            .with_scopes(&dataflow.check_scopes, &names)
+    });
+    #[cfg(any(debug_assertions, feature = "progress-check"))]
+    if let Some(ctx) = &check {
+        worker_subgraph_builder.attach_check_reporters(ctx);
+    }
+    #[cfg(not(any(debug_assertions, feature = "progress-check")))]
+    let check: crate::progress::CheckCtx = ();
+    #[cfg(any(debug_assertions, feature = "progress-check"))]
+    let check_ctx = check.clone();
     let progress_reporters = progress_reporters.or_else(|| {
         Some(
             Arc::new(worker_subgraph_builder.materialization_reporters())
@@ -5707,6 +5726,7 @@ fn materialize_executor<T: Timestamp>(
 
     let mut executor: DataflowExecutor<T> = DataflowExecutor::materialize(
         &dataflow.graph,
+        plan,
         &mut dataflow.operator_factories,
         &mut dataflow.channel_factories,
         executor_config,
@@ -5714,51 +5734,118 @@ fn materialize_executor<T: Timestamp>(
         wake_handle,
         worker_context,
         progress_reporters,
+        check,
     )?;
+    traced! {
+        if let Some((id, node)) = &dataflow.trace_site {
+            executor.set_trace(crate::progress::trace::worker(
+                *id,
+                node,
+                worker_context.worker_index(),
+                worker_context.num_workers(),
+            ));
+            let graph = &dataflow.graph;
+            let edges = graph.edges();
+            crate::progress::trace::describe_graph(
+                *id,
+                graph.operators().map(|op| (op.index, op.name.clone())),
+                edges
+                    .iter()
+                    .chain(graph.feedback_edges().iter())
+                    .enumerate()
+                    .map(|(index, edge)| {
+                        (
+                            index,
+                            (edge.source.operator_index, edge.source.slot_index),
+                            (edge.target.operator_index, edge.target.slot_index),
+                        )
+                    }),
+            );
+        }
+    }
 
     // Enable stage-task scheduling if stages were inferred.
     // This groups operators by stage and activates them in fused topological
     // order within each stage task, reducing scheduling overhead.
-    if !dataflow.stages.is_empty() {
-        executor.enable_stage_tasks(&dataflow.stages);
-    } else {
-        // Fallback: enable whole-graph fused activation.
-        if let Err(e) = executor.enable_fusion_from_graph(&dataflow.graph) {
-            tracing::debug!("Fused activation disabled: {e}");
+    // (The progress checker's conformance matrix may force a strategy.)
+    #[cfg(any(debug_assertions, feature = "progress-check"))]
+    let forced = match dataflow.check_activation {
+        Some(crate::progress::check::Activation::Unfused) => true,
+        Some(crate::progress::check::Activation::Fused) => {
+            executor.enable_fusion_from_graph(&dataflow.graph)?;
+            true
+        }
+        Some(crate::progress::check::Activation::StageTasks) => {
+            executor.enable_stage_tasks(&dataflow.stages);
+            true
+        }
+        None => false,
+    };
+    #[cfg(not(any(debug_assertions, feature = "progress-check")))]
+    let forced = false;
+    if !forced {
+        if !dataflow.stages.is_empty() {
+            executor.enable_stage_tasks(&dataflow.stages);
+        } else {
+            // Fallback: enable whole-graph fused activation.
+            if let Err(_e) = executor.enable_fusion_from_graph(&dataflow.graph) {
+                #[cfg(feature = "tracing")]
+                tracing::debug!("Fused activation disabled: {_e}");
+            }
         }
     }
 
-    // Build and attach progress tracker.
-    // For multi-worker dataflows, attach cross-worker progress channels
-    // so the tracker broadcasts capability changes to peers and absorbs
-    // remote changes. This makes is_completed() reflect global state.
-    let mut tracker = worker_subgraph_builder.build();
+    // Build and attach progress tracker. A multi-worker dataflow's tracker
+    // is attached to cross-worker progress channels, so it broadcasts its
+    // changes to peers and absorbs theirs: every worker's view covers the
+    // whole graph and every worker.
+    let mut tracker = worker_subgraph_builder.try_build()?;
+    #[cfg(any(debug_assertions, feature = "progress-check"))]
+    if let (Some(oracle), Some(ctx)) = (check_oracle, &check_ctx) {
+        tracker.attach_check(oracle, worker_context.worker_index(), "worker tracker");
+        tracker.attach_check_children(ctx, "worker tracker");
+    }
     if let Some(channels) = progress_channels {
         tracker.set_progress_channels(channels)?;
     }
-    tracker.initialize()?;
+    // A4: every initial capability is seeded once per worker running its
+    // operator; nothing initial is broadcast.
+    #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
+    let recording = crate::progress::trace::enter(&executor.trace_recorder());
+    tracker.initialize_for_plan(plan, Some(&dataflow.graph), worker_context.worker_index())?;
+    #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
+    drop(recording);
+    // Injected accounting faults (a test knob): committed with this worker's
+    // first commit, as if the operator had consumed records no channel
+    // delivered.
+    #[cfg(any(debug_assertions, feature = "progress-check"))]
+    for (worker, operator, input, time, diff) in &dataflow.check_faults {
+        if *worker != worker_context.worker_index() {
+            continue;
+        }
+        let op = dataflow
+            .graph
+            .operators()
+            .find(|op| &op.name == operator)
+            .map(|op| op.index);
+        if let Some(ledger) = op
+            .and_then(|op| tracker.operator_progress(op))
+            .and_then(|progress| progress.consumed.get(*input))
+        {
+            ledger.update(time.clone(), -*diff);
+        }
+    }
     executor.set_progress_tracker(tracker);
 
-    // Register probes.
-    //
-    // TODO(multi-worker): In build-once-materialize-N, all workers clone the
-    // same ProbeHandle/ProbeNotifier pair, so each worker writes its local
-    // frontier to the same watch channel (last-writer-wins). For correct
-    // multi-worker probes, we need per-worker probe notifiers with a
-    // runtime-level aggregation step that computes the global frontier
-    // (pointwise minimum) before updating the user-visible ProbeHandle.
-    debug_assert_eq!(
-        dataflow.probes.len(),
-        dataflow.probe_notifiers.len(),
-        "probes and probe_notifiers must have matching lengths"
-    );
-    for ((op_idx, probe), notifier) in dataflow
-        .probes
-        .iter()
-        .cloned()
-        .zip(dataflow.probe_notifiers.iter().cloned())
-    {
-        executor.register_probe(op_idx, probe, notifier);
+    // Register probes. Each worker that runs a probed operator attaches its
+    // own writer to the probe, which expects one writer per such worker
+    // (`PhysicalPlan::probe_writers`); a probe shared by several workers
+    // (build-once-materialize-N) reports the monotone meet of their views
+    // (see `dataflow::probe`).
+    for registration in &dataflow.probes {
+        if plan.runs(worker_context.worker_index(), registration.operator) {
+            executor.register_probe(registration, plan.probe_writers(registration.operator))?;
+        }
     }
 
     Ok(executor)
@@ -6141,6 +6228,38 @@ mod tests {
         let result = completion.wait();
         assert!(result.is_err());
         assert!(format!("{}", result.unwrap_err()).contains("unexpectedly"));
+    }
+
+    #[test]
+    fn completion_publication_releases_resources_and_cancels_only_on_failure() {
+        for failed in [false, true] {
+            let (completion, mut notifier) = DataflowCompletion::new();
+            let shared = Arc::downgrade(&completion.shared);
+            let token = CancellationToken::new();
+            notifier.cancel_on_failure(token.clone());
+            let result = if failed {
+                Err(Error::ChannelClosed)
+            } else {
+                Ok(true)
+            };
+            notifier.complete(result);
+            assert_eq!(token.is_cancelled(), failed);
+            assert_eq!(completion.wait().is_err(), failed);
+            assert!(
+                shared.upgrade().is_none(),
+                "published notifier must not leak completion state"
+            );
+        }
+    }
+
+    #[test]
+    fn dropped_notifier_cancels_failed_execution_without_a_join_waiter() {
+        let (completion, mut notifier) = DataflowCompletion::new();
+        let token = CancellationToken::new();
+        notifier.cancel_on_failure(token.clone());
+        drop(notifier);
+        assert!(token.is_cancelled());
+        assert!(completion.wait().is_err());
     }
 
     #[tokio::test]
@@ -8097,6 +8216,31 @@ mod tests {
         assert_eq!(registry.report_peer_down("unknown-node"), 0);
     }
 
+    /// Departed nodes are remembered boundedly: the oldest reports go first.
+    #[cfg(feature = "transport")]
+    #[test]
+    fn peer_registry_remembers_departed_nodes_boundedly() {
+        let registry = PeerRegistry::new();
+        for i in 0..MAX_DOWN_PEERS + 10 {
+            registry.report_peer_down(&format!("node-{i}"));
+        }
+        let state = registry.state.lock().unwrap();
+        assert_eq!(state.down_peers.len(), MAX_DOWN_PEERS);
+        assert_eq!(state.down_order.len(), MAX_DOWN_PEERS);
+        assert!(!state.down_peers.contains("node-0"));
+        assert!(
+            state
+                .down_peers
+                .contains(&format!("node-{}", MAX_DOWN_PEERS + 9))
+        );
+        drop(state);
+        assert!(registry.report_peer_recovered(&format!("node-{}", MAX_DOWN_PEERS + 9)));
+        assert_eq!(
+            registry.state.lock().unwrap().down_order.len(),
+            MAX_DOWN_PEERS - 1
+        );
+    }
+
     #[cfg(feature = "transport")]
     #[test]
     fn peer_registry_stale_entries_pruned() {
@@ -8419,6 +8563,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn track_completion_counts_every_worker_before_registration() {
+        let rt = RuntimeHandle::new(RuntimeConfig {
+            worker_threads: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        let (mut completions, mut notifiers): (Vec<_>, Vec<_>) =
+            (0..3).map(|_| DataflowCompletion::new()).unzip();
+        let finished = rt.track_completion(notifiers.iter_mut());
+        assert_eq!(rt.active_dataflows(), 3, "all workers counted up front");
+
+        // The first worker finishing must not make the runtime look idle while
+        // its siblings are still pending registration or running.
+        notifiers.remove(0).complete(Ok(true));
+        assert_eq!(rt.active_dataflows(), 2);
+        assert!(!finished.is_cancelled());
+        let idle = rt.wait_idle();
+        tokio::pin!(idle);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), idle.as_mut())
+                .await
+                .is_err(),
+            "wait_idle returned while workers were still active"
+        );
+
+        // A dropped notifier (executor torn down) also counts as finished.
+        drop(notifiers.remove(0));
+        notifiers.remove(0).complete(Ok(true));
+        idle.await;
+        assert_eq!(rt.active_dataflows(), 0);
+        assert!(
+            finished.is_cancelled(),
+            "finished fires after the last worker"
+        );
+        for completion in completions.drain(..) {
+            let _ = completion.wait();
+        }
+    }
+
+    #[test]
+    fn root_token_does_not_retain_completed_dataflows() {
+        use crate::dataflow::DataflowBuilder;
+
+        let rt = RuntimeHandle::new(RuntimeConfig {
+            worker_threads: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        for i in 0..500 {
+            let builder = DataflowBuilder::<u64>::new(format!("short-{i}"));
+            builder
+                .source("src", vec![(0u64, vec![1u64])])
+                .for_each("sink", |_t, _v| {});
+            let df = builder.build().unwrap();
+            rt.spawn(df, SpawnOptions::new())
+                .unwrap()
+                .join_blocking()
+                .unwrap();
+        }
+        let registered = rt.cancel.wake_registration_count();
+        assert!(
+            registered <= 64,
+            "runtime root token retained {registered} wake handles for completed dataflows"
+        );
+    }
+
+    #[tokio::test]
     async fn multi_dataflow_completion_future() {
         use crate::dataflow::DataflowBuilder;
 
@@ -8449,6 +8660,140 @@ mod tests {
         // Await the MultiDataflowCompletion as a Future.
         let result = handle.join().await;
         assert!(result.is_ok());
+    }
+
+    fn failing_multi_completion() -> MultiDataflowCompletion {
+        let (cancelled, notifier) = DataflowCompletion::new();
+        notifier.complete(Err(Error::Cancelled {
+            reason: Some(CancellationReason::WorkerFailed {
+                detail: "sibling worker failed".into(),
+            }),
+        }));
+        let (failed, notifier) = DataflowCompletion::new();
+        notifier.complete(Err(crate::error::ProgressError::TimeNotAdvanced {
+            from: "11".into(),
+            to: "10".into(),
+        }
+        .into()));
+        MultiDataflowCompletion {
+            completions: vec![cancelled, failed],
+            worker_cancels: vec![CancellationToken::new(), CancellationToken::new()],
+            resolved: vec![false; 2],
+            first_error: None,
+        }
+    }
+
+    #[test]
+    fn multi_completion_wait_preserves_failure_over_sibling_cancellation() {
+        assert!(matches!(
+            failing_multi_completion().wait(),
+            Err(Error::Progress(
+                crate::error::ProgressError::TimeNotAdvanced { .. }
+            ))
+        ));
+    }
+
+    #[tokio::test]
+    async fn multi_completion_future_preserves_failure_over_sibling_cancellation() {
+        assert!(matches!(
+            failing_multi_completion().await,
+            Err(Error::Progress(
+                crate::error::ProgressError::TimeNotAdvanced { .. }
+            ))
+        ));
+    }
+
+    #[test]
+    fn multi_completion_wait_observes_later_worker_before_waiting_on_earlier_worker() {
+        let (waiting, waiting_notifier) = DataflowCompletion::new();
+        let (failed, failed_notifier) = DataflowCompletion::new();
+        let failed_state = failed.shared.clone();
+        let waiting_cancel = CancellationToken::new();
+        let completion = MultiDataflowCompletion {
+            completions: vec![waiting, failed],
+            worker_cancels: vec![waiting_cancel.clone(), CancellationToken::new()],
+            resolved: vec![false; 2],
+            first_error: None,
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let join = std::thread::spawn(move || tx.send(completion.wait()).unwrap());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while failed_state.lock().unwrap().waker.is_none() && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        let registered = failed_state.lock().unwrap().waker.is_some();
+        failed_notifier.complete(Err(crate::error::ProgressError::TimeNotAdvanced {
+            from: "11".into(),
+            to: "10".into(),
+        }
+        .into()));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !waiting_cancel.is_cancelled() && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        let cancelled_before_completion = waiting_cancel.is_cancelled();
+        // Always release the waiter, including on regression, so the test cannot leak a thread.
+        waiting_notifier.complete(Ok(true));
+        let result = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        join.join().unwrap();
+        assert!(
+            registered,
+            "wait must register for every worker's completion"
+        );
+        assert!(
+            cancelled_before_completion,
+            "later worker failure must cancel the waiting sibling"
+        );
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn multi_completion_preserves_failure_after_wrapped_cancellation_on_earlier_poll() {
+        for blocking in [false, true] {
+            let (cancelled, notifier) = DataflowCompletion::new();
+            notifier.complete(Err(Error::operator(
+                "wrapper",
+                Error::operator(
+                    "cancelled_op",
+                    Error::Cancelled {
+                        reason: Some(CancellationReason::WorkerFailed {
+                            detail: "sibling failed".into(),
+                        }),
+                    },
+                ),
+            )));
+            let (failed, notifier) = DataflowCompletion::new();
+            let mut completion = MultiDataflowCompletion {
+                completions: vec![cancelled, failed],
+                worker_cancels: vec![CancellationToken::new(), CancellationToken::new()],
+                resolved: vec![false; 2],
+                first_error: None,
+            };
+            assert!(
+                Pin::new(&mut completion)
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            notifier.complete(Err(crate::error::ProgressError::InputTimeBeforeFrontier {
+                time: "10".into(),
+                frontier: "11".into(),
+            }
+            .into()));
+            let result = if blocking {
+                completion.wait()
+            } else {
+                completion.await
+            };
+            assert!(
+                matches!(
+                    result,
+                    Err(Error::Progress(
+                        crate::error::ProgressError::InputTimeBeforeFrontier { .. }
+                    ))
+                ),
+                "wrapped cancellation must not hide the later failure: {result:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -8861,6 +9206,29 @@ mod tests {
             let topo = rt.current_topology().unwrap();
             assert_eq!(topo.node_count(), 2);
             assert_eq!(topo.total_workers(), 5);
+        }
+
+        #[tokio::test]
+        async fn membership_rejoin_with_new_worker_count_updates_topology() {
+            let (rt, tx) = test_runtime_with_membership(ClusterTopology::single_node(2));
+
+            tx.send(MembershipEvent::NodeJoined {
+                node_id: "node-x".into(),
+                logical_workers: 3,
+            })
+            .unwrap();
+            tx.send(MembershipEvent::NodeJoined {
+                node_id: "node-x".into(),
+                logical_workers: 5,
+            })
+            .unwrap();
+
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+            let topo = rt.current_topology().unwrap();
+            assert_eq!(topo.node_count(), 2);
+            assert_eq!(topo.worker_range("node-x").map(|(s, e)| e - s), Some(5));
+            assert_eq!(topo.total_workers(), 7);
         }
 
         #[tokio::test]

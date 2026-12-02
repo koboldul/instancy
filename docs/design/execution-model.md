@@ -115,6 +115,17 @@ Worker threads follow a **spin → yield → park → shutdown** idle strategy:
 3. **Parking** (condvar wait): Thread parks on a condition variable. Woken by a new task enqueue. Near-zero CPU usage while parked.
 4. **Shutdown**: After `idle_shutdown` duration with no work, threads above `min_threads` exit. The pool shrinks to conserve resources.
 
+Before parking, a worker rechecks both the activation queue and the executor
+registry under a shared park mutex. Both enqueue paths acquire that same mutex
+before notifying the condition variable, after releasing any queue lock. This
+prevents a notification from being lost between the final empty check and the
+wait; queued work must not depend on the idle-shutdown timer to become runnable.
+
+Executor wakes also retry if a concurrent poll changes `POLLING` to `IDLE`
+between compare-and-exchange attempts. A wake that changes `IDLE` to `QUEUED`
+enqueues the task; one that changes `POLLING` to `QUEUED` leaves re-enqueueing
+to the polling worker.
+
 **Growing the pool**: When a task is enqueued and all threads are busy (active_count == current thread count < max_threads), a new thread is spawned immediately.
 
 ```rust
@@ -210,20 +221,20 @@ completion.await?;
 
 #### Sweep model
 
-A **sweep** is one full pass through the executor's ready queue: it activates each queued operator once (up to `max_activations_per_step`), then propagates progress and updates quiescence counters. Think of it as a single clock tick in a reactor loop:
+A **sweep** is one full pass through the executor's ready queue: it activates each queued operator once (up to `max_activations_per_step`), then commits and propagates progress, and decides (shuts operators down, checks whether the worker has finished; see [progress-tracking.md §11.6](./progress-tracking.md)). Think of it as a single clock tick in a reactor loop:
 
-- **Sweep** = scan all ready operators, activate each, propagate progress, check quiescence.
+- **Sweep** = scan all ready operators, activate each, commit and propagate progress, decide.
 - **Run** = repeated sweeps until completion or idle.
 
 Each sweep returns a `SweepOutcome` that tells the caller what happened:
 
 | Outcome | Meaning |
 |---|---|
-| `Completed` | All operators are done - dataflow finished normally |
-| `Quiescent` | No operator made progress for N consecutive sweeps, no external inputs |
+| `Completed` | The worker succeeded: every hosted operator is shut down and its view of every location that can reach them is exactly zero |
+| `Quiescent` | A single worker with nothing that can wake it made no progress for `max_idle_sweeps` sweeps |
 | `MadeProgress` | At least one operator made progress - more sweeps likely needed |
-| `Idle` | No progress this sweep, but quiescence threshold not yet reached |
-| `WaitingForInput` | Idle threshold reached but external inputs still open |
+| `Idle` | No progress this sweep, but the idle threshold (`max_idle_sweeps`) is not reached yet |
+| `WaitingForInput` | Idle threshold reached: park until data, a peer's progress, a released capability, an async task or an external input wakes the worker |
 
 The spawned executor repeatedly calls `run_one_sweep()`. The async executor path uses `poll_run()` to register a waker and return `Pending` when the dataflow is idle.
 
@@ -803,7 +814,7 @@ Operator full identity: (worker_id, operator_index)
 
 **How instantiation works:**
 
-Each worker runs the graph-building code independently (this is the "single program" in SPMD). Each worker's `.unary(name, logic)` call creates a **new `OperatorFactory`** which, when called at materialization time, produces a new operator with fresh state. The factory closure is `FnMut` and clones the user logic on each `build()` call, giving each worker an independent copy.
+Each worker runs the graph-building code independently (this is the "single program" in SPMD). Each worker's `.unary(name, logic)` call creates a **new `OperatorFactory`** (a crate-private type) which, when called at materialization time, produces a new operator with fresh state. The factory closure is `FnMut` and clones the user logic on each `build()` call, giving each worker an independent copy.
 
 ```rust
 // This code runs on EACH worker independently:
@@ -823,37 +834,38 @@ stream.unary("word_count", |input, output| {
 
 #### 5.4.5 Dynamic Operator Generation (Query Engine Integration)
 
-The `OperatorFactory` pattern supports **dynamic operator generation** — operators created at runtime from a query plan or other configuration rather than being statically coded. This is essential for integration with query engines like Apache DataFusion, where SQL logical plans are compiled into physical instancy operators.
+Operators can be generated at runtime from a query plan or other configuration rather than being statically coded. This is how a query engine compiles a logical plan into an instancy dataflow.
 
-**Use case: datafusion-instancy (distributed SQL execution)**
+Operators are built only through `DataflowBuilder` and its `Pipe` methods (construction by type, `progress-accounting-design.md` §5.2). `OperatorFactory`, `SchedulableOperator`, `ChannelEndpoints`, `DataflowExecutor`, `ExecutorConfig` and `ActivationOutcome` are crate-private, and `Push` and `Pull` are sealed. This keeps every operator inside the operator shell, which does its progress accounting: an operator written directly against those types could bypass it. Dynamic generation doesn't need them: the planner walks its plan and calls builder methods for each node.
 
-A `datafusion-instancy` extension crate would convert DataFusion logical plans into instancy dataflow graphs:
+**Use case: distributed SQL execution**
 
-1. DataFusion produces a logical plan: `Scan → Filter → Project → HashAgg → Exchange → MergeAgg`
-2. The extension crate walks the plan and creates an `OperatorFactory` for each node, capturing the node's **serializable configuration** (filter expressions, column projections, aggregation functions, join keys)
-3. Factories are registered in the `DataflowGraph`
-4. At materialization, each factory creates the concrete physical operator
+A distributed SQL engine built on instancy (a downstream project, outside this repository) converts its logical plans into instancy dataflows:
 
-```rust
-/// Example: converting a logical plan node to an OperatorFactory.
+1. The engine produces a logical plan: `Scan → Filter → Project → HashAgg → Exchange → MergeAgg`
+2. It walks the plan and, for each node, calls the matching `Pipe` methods (`map_batch`, `filter`, `exchange`, `unary`, `binary`, `unary_notify`, `unary_async`, ...). Each closure captures the node's **serializable configuration** (filter expressions, column projections, aggregation functions, join keys)
+3. `DataflowBuilder::build()` records each operator, with its factory, in the `DataflowGraph`
+4. At materialization, each worker gets its own instance of every operator it hosts, with a fresh clone of the closure
+
+```ignore
+/// Example: lowering a logical plan onto builder calls.
 /// This runs on each node independently (SPMD) after receiving the plan.
-fn plan_node_to_factory(node: &LogicalPlan) -> OperatorFactory {
-    match node {
-        LogicalPlan::Filter { predicate, .. } => {
+fn lower(plan: &LogicalPlan, builder: &DataflowBuilder<u64>) -> Result<Pipe<u64, RecordBatch>> {
+    Ok(match plan {
+        LogicalPlan::Scan { table } => builder.input(table.as_str())?,
+        LogicalPlan::Filter { predicate, input } => {
             let expr = compile_predicate(predicate); // serializable config
-            Box::new(move |endpoints: ChannelEndpoints| {
-                Box::new(FilterOperator::new(expr, endpoints))
-            })
+            lower(input, builder)?.map_batch("filter", move |_t, batches| expr.apply(batches))
         }
-        LogicalPlan::HashAggregate { group_by, aggr_fns, .. } => {
-            let keys = group_by.clone();
-            let fns = aggr_fns.clone();
-            Box::new(move |endpoints| {
-                Box::new(HashAggOperator::new(keys, fns, endpoints))
-            })
+        LogicalPlan::HashAggregate { group_by, aggr_fns, input } => {
+            let agg = HashAgg::new(group_by.clone(), aggr_fns.clone());
+            let key = agg.clone();
+            lower(input, builder)?
+                .exchange("partition", move |batch| key.partition_key(batch))
+                .unary_notify("hash_agg", move |input, output, ctx| agg.step(input, output, ctx))
         }
-        // Each logical plan node type maps to a physical operator
-    }
+        // Each logical plan node type maps to one or more builder calls.
+    })
 }
 ```
 
@@ -861,18 +873,26 @@ fn plan_node_to_factory(node: &LogicalPlan) -> OperatorFactory {
 
 - The logical plan is **serializable data** (expressions, column names, types) — not Rust closures
 - The coordinator sends the plan (protobuf/JSON) to each participating node
-- Each node deserializes the plan, calls `plan_node_to_factory()` for each node, builds the graph, and runs
-- The `datafusion-instancy` crate defines extended operator types (FilterOperator, HashAggOperator, etc.) that implement `SchedulableOperator`
+- Each node deserializes the plan, calls `lower()` on it, builds the dataflow, and runs
+- The engine implements no instancy trait: each of its operators is a builder call with a closure over that node's configuration
 - All operators work with `RecordBatch` (Arrow columnar format) as the data type `D`
 
 **Design requirements this imposes on instancy:**
 
-- `OperatorFactory` must remain a simple concrete struct wrapping `FnMut(&WorkerContext, ChannelEndpoints) -> Result<Box<dyn SchedulableOperator>>` — no complex trait hierarchies that prevent dynamic dispatch
-- `SchedulableOperator` trait must be implementable by external crates (no sealed traits, no unstable associated types)
+- The builder must be able to express every plan node: the pipe methods, plus the generic closure operators (`unary`, `binary`, `unary_notify`, `unary_async`) for anything else
+- Builder methods must work when driven by data at runtime, in any order and number, not only from statically written code. Closures must be `Clone + Send + 'static`, so each worker gets its own copy
 - Channel data type `D` must support `RecordBatch` and similar large columnar types efficiently (zero-copy where possible)
-- The `DataflowGraph` metadata must be constructable programmatically (not only via the `.unary()` / `.binary()` extension traits) so query planners can build graphs from plan trees
+- The resulting `DataflowGraph` stays inspectable (operators, edges, `to_dot`), so a planner can check and explain what it built
 
 ### 5.4.6 Input Streams
+
+**Implementation contract:** Channel-backed `input()` and `source_async()` sources
+validate data and frontier events in receive order against an inclusive
+partial-order lower bound. Cloned senders share that bound. Invalid events fail
+execution with structured progress errors. See the
+[input frontier contract](../guide/building-dataflows.md#input-frontier-contract).
+The stream-binding API and per-timestamp capability algorithm below describe the
+original design, not an additional implemented `from_stream` execution path.
 
 The executor accepts a dataflow definition that binds external async streams as inputs. Instead of the caller imperatively calling `input.send()` and `input.advance_to()`, the dataflow is driven by `TimestampedInput` streams — async streams that yield timestamped data. The library reads from these streams, manages capabilities and frontier advancement automatically, and the dataflow makes progress reactively as data arrives.
 
@@ -1236,14 +1256,13 @@ If no repartition operators with parallelism are used, all operators are in one 
 
 1. **Build time**: `builder.build()` walks the operator graph and groups operators into stages by following Pipeline edges. Each repartition edge starts a new stage.
 2. **Stage metadata**: `LogicalDataflow` carries `Vec<StageInfo>` with each stage's parallelism and operator indices.
-3. **Spawn time**: `spawn_multi` reads stage metadata, creates per-stage executors with fused operators, and wires cross-stage exchange channels (M×N asymmetric routing).
+3. **Spawn time**: `spawn_multi` computes the physical plan from the stage metadata (a stage with parallelism `p` runs on workers `0..p`), materializes each worker's operators on the one executor core, and wires cross-stage exchange channels (M×N asymmetric routing).
 
 #### Progress Tracking with Stages
 
-Each stage's workers form an independent progress-tracking group:
+Every worker runs one progress tracker over the whole graph, connected to every other worker, exactly as on the uniform path. Each worker seeds every operator's initial capabilities once per worker that runs the operator (the physical plan's multiplicities), so its view holds every peer's initial state from the start. See `progress-accounting-design.md` §5.1.8 (step 2), which replaced the per-stage trackers this section used to describe.
 
-- **Within a stage**: Workers exchange progress messages among themselves (same as multi-worker progress tracking today).
-- **At stage boundaries**: The exchange channel aggregates upstream workers' frontiers. A downstream worker's input frontier advances only when **all** upstream workers that can route to it have advanced past that timestamp.
+A pipeline edge between stages must not lead into fewer workers than its source runs on: every worker that runs the source must run the target, or the spawn fails. A worker that runs only the target sees that input as already ended. A feedback edge needs equal parallelism at both ends.
 
 #### Restrictions
 
@@ -1300,6 +1319,8 @@ With per-stage parallelism:
 4. Each node's single Stage 0 worker fans out to its 4 local Stage 1 workers — automatically, with no network traffic.
 
 The user never specifies "local" vs "global" — the runtime infers it from the cluster topology and stage placement. This keeps the logical API clean and topology-agnostic.
+
+> **Superseded** by the one executor core and port-counted progress (`progress-accounting-design.md` §5.1.8, §5.1).
 
 **Current status:** Per-stage parallelism is fully implemented via `StageExecutor` — each stage×worker combination runs as an independent executor with inline frontier tracking. `spawn_multi` with `per_stage_parallelism(true)` (the default) creates `max(P_i)` workers, each running a `CombinedStageExecutor` that polls only the stages that worker participates in. Cross-stage data flows through boundary exchange channels; cross-stage feedback loops (from `iterate()` with exchange inside the loop body) use 1:1 feedback boundary channels with dependency tracking for quiescence detection.
 
@@ -1399,7 +1420,7 @@ Disable with `SpawnOptions::new().auto_parallelism(false)` to use the exact `num
 
 The hosting application calls `spawn_cluster()` on **every node** with the same `ClusterTopology` and `DataflowId`. The runtime coordinates via:
 
-1. **Handshake** — nodes exchange a fingerprint (hash of graph topology) over the control channel. If any node has a different graph structure → error. This confirms all nodes are running the same dataflow.
+1. **Handshake** — nodes exchange their cluster protocol version, node id, and a fingerprint (stable hash of graph structure, record/timestamp types, cluster topology and physical plan) over the control channel. If any node speaks another protocol version, is not the node the connection was assigned to, or has a different graph or topology → error. This confirms all nodes are running the same dataflow on the same cluster.
 2. **Ready barrier** — after all local workers are materialized (operators constructed, channels wired), each node waits for ALL peers to also signal "ready." No node begins execution until every node has completed setup. This prevents a fast node from sending data before a slow node's receivers are ready.
 
 ```
@@ -1523,6 +1544,8 @@ impl FusedStageTask {
   1. No more data to process (pipeline drained)
   2. Poll budget exhausted (fairness with other stage-workers)
   3. Blocked on cross-stage input channel (upstream hasn't produced data yet)
+  4. Only blocked operators are left. An operator blocked on backpressure doesn't count as progress, so the task doesn't poll it again in the same activation. If the full channel feeds another stage task, that task gets to drain it instead of waiting behind a task that keeps polling a blocked operator.
+- **Shared sweep budget**: All stage tasks of a worker share one activation budget per sweep. A task that is skipped because the budget ran out (or because too little was left for one full pass over its operators) runs first in the next sweep, so no stage task can be starved by the tasks ahead of it.
 - **No internal ready queue**: Within a fused task, operators are polled in fixed topological order — no per-operator scheduling decisions.
 
 #### Scheduling overhead reduction
@@ -1551,6 +1574,8 @@ Stage-0-worker-7 ──┘
 The existing `ExchangeChannelBuilder` already supports cross-worker routing — it just needs to be generalized from N×N (uniform) to M×N (asymmetric) routing.
 
 ### Step 6: Progress tracking across stages
+
+> **Superseded** by one whole-graph progress tracker per worker and port-counted progress (`progress-accounting-design.md` §5.1.8, §5.1).
 
 Each stage's workers form an independent progress-tracking group:
 
@@ -1662,6 +1687,8 @@ stream
 - Backward compatible: symmetric (M==N) path unchanged
 
 ### Phase 6: Per-stage progress tracking & validation ✅
+> **Superseded** by one whole-graph progress tracker per worker and port-counted progress (`progress-accounting-design.md` §5.1.8, §5.1).
+
 - Cross-stage frontier propagation handled by `ExchangePull::FrontierAggregator`
   (aggregates watermarks from M sources → emits progress to downstream)
 - Each executor's `ProgressTracker` tracks only its own operators; exchange channels
@@ -1781,6 +1808,8 @@ Worker allocation for stages [par=1, par=4, par=1]:
 
 ### Progress Tracking Per Stage
 
+> **Superseded** by one whole-graph progress tracker per worker and port-counted progress (`progress-accounting-design.md` §5.1.8, §5.1).
+
 Each stage forms an independent progress-tracking group:
 
 - **Workers in the same stage** exchange progress among themselves
@@ -1817,6 +1846,8 @@ empty progress messages.
 - Workers only materialize operators for stages they participate in (PR #196)
 
 ### Phase 9: Ghost operators for cross-stage frontier propagation ✅ (superseded)
+> Its replacement, the `StageExecutor` design, was itself superseded by the one executor core and port-counted progress (`progress-accounting-design.md` §5.1.8, §5.1).
+
 - Originally: `SubgraphBuilder::mark_ghost_operators()` kept shapes and connectivity in
   reachability graph for non-participating operators
 - **Superseded by StageExecutor architecture** (PRs #256–#260): each stage×worker runs its
@@ -1895,9 +1926,10 @@ Progress channels and control broadcast channels are also created here.
 ### Phase 4: Register and start (transition to concurrent)
 
 All materialized workers are registered with the executor. Only after ALL
-workers are registered does execution begin — this ensures every worker's
-progress channels contain the full set of initial capability broadcasts
-from all peers.
+workers are registered does execution begin. (Every worker's tracker is
+seeded with every peer's initial capabilities from the physical plan, so this
+ordering is no longer what keeps a worker from seeing incomplete initial
+state; it keeps a failed materialization from leaving siblings running.)
 
 ```
 ── nothing executes until here ──
@@ -1970,6 +2002,13 @@ operators for the stages it participates in. This reduces memory, eliminates
 idle operators, and is described in §5.12 StageExecutor Architecture.
 
 ## 5.12 StageExecutor Architecture
+
+> **Superseded.** The `StageExecutor`, `CombinedStageExecutor` and per-stage
+> trackers described in this section were removed in step 2 of the
+> progress-accounting redesign (`progress-accounting-design.md` §5.1.8): every
+> path now runs the uniform `DataflowExecutor`, hosting the operators the
+> physical plan assigns to its worker, with one whole-graph progress tracker
+> per worker. The section is kept as a record of the earlier design.
 
 ### Problem
 
@@ -2566,10 +2605,11 @@ graph LR
 The probe at C shows "all data through T=5 has been fully processed by
 the entire pipeline" — not just stage C. No global view needed.
 
-**Multi-worker probes** remain an existing limitation: if stage C has
-par=2, two StageExecutors update the same `ProbeHandle`. The frontier
-should be `min(C₀, C₁)`. This is the same probe aggregation issue that
-exists today (documented as a TODO), not a new problem from StageExecutors.
+**Multi-worker probes**: when several executors write the same
+`ProbeHandle` (e.g. the `spawn_multi` workers sharing a probe that was built
+once and materialized N times), each executor owns a writer slot; the handle
+publishes the meet `min(C₀, C₁, …)` of the slots and never moves backwards (a
+regressing view is held back until it catches up).
 
 #### Completion Detection
 
@@ -3168,4 +3208,3 @@ The total work scales with `sum(parallelisms)` not `stages × max(parallelism)`.
 For production dataflows with many stages at varying parallelism, this
 eliminates significant wasted computation in ghost operator progress
 tracking.
-

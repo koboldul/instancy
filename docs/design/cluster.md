@@ -45,16 +45,26 @@ the entire distributed computation winds down consistently. The control channel
 The `reason` field is a human-readable string (e.g., `"user requested shutdown"`,
 `"operator panicked"`).
 
-**Components** — Two tasks are spawned per cluster dataflow during Phase 8.5 of
-`spawn_cluster`:
+**Components** — Two pieces handle cancellation for each cluster dataflow:
 
-| Task | Trigger | Action |
-|------|---------|--------|
-| **Cancel broadcaster** | Local `dataflow_cancel` token fires | Sends `Cancel` to every peer's control channel, then exits |
-| **Cancel listener** | Receives `Cancel` on any peer control channel | Fires local `dataflow_cancel` with `CancellationReason::PeerCancelled { peer_id, detail }` |
+| Component | Trigger | Action |
+|-----------|---------|--------|
+| **Lifecycle coordinator** (spawned in Phase 11) | Local `dataflow_cancel` token fires while local workers are still running, or a link fails before it is retired (§5.5.3) | Sends `Cancel` to every peer's control channel concurrently (bounded by `handshake_timeout`), then tears down once the local workers have stopped |
+| **Control dispatcher** (spawned in Phase 8.5) | Receives `Cancel` on any peer control channel | Fires local `dataflow_cancel` with `CancellationReason::PeerCancelled { peer_id, detail }` |
+| **Spawn abort guard** (Phases 1–9) | `spawn_cluster` fails, or its future is dropped, before the coordinator takes over | Sends `Cancel` to every peer (§5.5.2) |
 
-Both tasks also exit when the `bridge_cancel` token fires (normal completion),
-preventing resource leaks on the happy path.
+Both run on the tokio runtime passed to `spawn_cluster`. The dispatcher keeps
+running until teardown (it also receives the shutdown handshake's
+acknowledgements, §5.5.3) and handles any message already queued before it
+exits. A local cancellation that happens *after* this node's workers completed
+successfully is not broadcast: the node's part of the dataflow is done, and
+the shutdown handshake still runs to completion.
+
+The `Cancel` reason is the `Display` text of the local
+`CancellationReason`, so a failure stays recognisable as one on the
+receiving side (`network error: …`, `worker failed: …`). The broadcast sends
+to all peers at once: a peer whose control queue is stuck does not delay the
+others.
 
 **First-cancel-wins semantics** — `CancellationToken::cancel_with_reason()` is
 idempotent: once the token is cancelled, subsequent calls are no-ops. This
@@ -71,7 +81,7 @@ Each node broadcasts at most once per dataflow.
 **Peer-down integration** — When the hosting application reports a node departure
 via `report_node_leave()`, the `ClusterCancelHandle` cancels the shared
 `dataflow_cancel` token (not just individual worker tokens). This ensures the
-broadcaster fires, notifying healthy peers before bridge teardown.
+coordinator broadcasts `Cancel` to healthy peers before bridge teardown.
 
 **Security assumption** — `Cancel` messages carry no cryptographic signature.
 Peer identity verification is the responsibility of the transport layer (e.g.,
@@ -111,20 +121,69 @@ started.
    ▼  Dataflow running                       ▼  Dataflow running
 ```
 
-1. **Handshake** (Phase 4) — Each node computes a fingerprint from its dataflow
-   graph (operator count, edge count, exchange indices, feedback count, worker
-   count) and exchanges it with all peers. If any peer's fingerprint differs,
-   `spawn_cluster` fails with `HandshakeError::FingerprintMismatch`. This catches
-   bugs where nodes build different dataflow topologies.
+1. **Handshake** (Phase 4) — Each node sends every peer its cluster protocol
+   version (`CLUSTER_PROTOCOL_VERSION`), its own node id, the dataflow id, and a
+   graph fingerprint. The fingerprint is a stable hash (`instancy::hash::StableHasher`)
+   of everything nodes must agree on: the timestamp type; every topology node id,
+   in order, with its worker count; every operator (kind — the builder method
+   that created it — name, port counts, explicit exchange parallelism); every
+   edge and feedback edge in order (endpoints and channel kind); every network
+   exchange edge in order (routing kind, name, timestamp type — the loop's
+   `Product` type inside `iterate` — and record type); and every named
+   input/output port with its record type. Each node checks, per connection:
+   - the protocol version (`HandshakeError::ProtocolVersionMismatch`; an
+     unversioned 0.1.x handshake is reported as version 1),
+   - that the peer identifies as the node the connection was assigned to
+     (`HandshakeError::PeerIdentityMismatch`; catches miswired connections),
+   - the dataflow id (`HandshakeError::DataflowIdMismatch`),
+   - the fingerprint (`HandshakeError::FingerprintMismatch`).
+
+   Exchange edges are paired across nodes by position and progress updates
+   name operators by index, so any of these differences would otherwise
+   misroute data (e.g. branches declared in a different order, `u64` records
+   read as `i64`, or a different per-node worker split). Record and timestamp
+   types are compared by `std::any::type_name`, so nodes must be built against
+   the same versions of the record types.
+
+   Before the handshake, `spawn_cluster` also validates the topology itself
+   (`ClusterTopology::validate`: no duplicate node ids, no zero-worker nodes)
+   and checks that every data and progress channel id of the cluster fits its
+   namespace (see the channel-id layout in `communication.md`).
 
 2. **Ready Barrier** (Phase 6.5) — After all exchange channels and progress
-   channels are wired, each node sends `Ready` and waits for all peers to
+   channels are wired, each node sends `Ready` (carrying its node id, which is
+   checked against the connection again) and waits for all peers to
    respond. This prevents a fast node from starting execution before a slow
    node has finished channel wiring, which would cause lost messages.
 
 Both phases use the same `handshake_timeout` parameter. Each waits at most
 `handshake_timeout` for peer responses; if any peer doesn't respond in time,
-`spawn_cluster` returns `Err(HandshakeError::Timeout { peer_id })`.
+`spawn_cluster` returns `Err(HandshakeError::Timeout { peer_id })`. Both wait
+on every peer at once, so one slow peer does not hide another peer's failure:
+a peer's `Cancel` ends the wait with `HandshakeError::PeerCancelled`, and a
+closed control channel with `HandshakeError::PeerDisconnected`. The ready
+barrier keeps watching peers that already sent `Ready` (after `Ready` a peer
+sends nothing else on its control channel until it cancels), and before it
+returns it applies a `Cancel` already queued behind a peer's `Ready`.
+
+**Failing to spawn notifies the peers.** If `spawn_cluster` fails on a node
+after it started (or its future is dropped) before the lifecycle coordinator
+takes over, the node sends `Cancel` to every peer with the reason
+`worker failed: spawn_cluster failed on node <id>: <error>`. In dedicated
+mode before the transport exists, dropping the connections is the signal
+(peers see `PeerDisconnected`); shared managers connect first if needed.
+Peers still in the handshake or barrier then fail promptly instead of waiting
+for their timeout, and a peer that already passed the barrier (this node's
+`Ready` reached it before the failure) is cancelled by its dispatcher instead
+of running, and possibly succeeding, without this node. A peer that consumed
+this node's `Handshake` before it failed is only told at the barrier (its
+handshake does not watch peers that already answered, because their `Ready`
+follows), so it may still wait out its handshake timeout on a third node.
+
+**Async sources start after the barrier.** `source_async` producers run user
+code (they may consume an external queue), so their pump threads are started
+only after the ready barrier succeeded; a node whose spawn fails never runs
+them.
 
 **What happens when one node doesn't call `spawn_cluster`:**
 
@@ -149,10 +208,385 @@ let result = rt.spawn_cluster(
 // result = Err(HandshakeError::Timeout { peer_id: "node-b" })
 ```
 
-**Control channel** — Handshake, Ready, and Cancel messages share a dedicated
+**Control channel** — Handshake, Ready and Cancel messages share a dedicated
 control channel (channel ID 0) that is separate from data and progress
 channels. Control messages receive biased priority in the transport layer's
-shared FIFO queue.
+shared FIFO queue. (The clean-shutdown acknowledgement deliberately does
+*not* use it; see §5.5.3.) Wire formats (each followed by a CRC32 trailer):
+
+```
+Handshake: [type=0][protocol_version: u32 LE][fingerprint: u64 LE][dataflow_id: 16 bytes]
+           [node_id_len: u32 LE][node_id: UTF-8 bytes]
+Ready:     [type=1][node_id_len: u32 LE][node_id: UTF-8 bytes]
+```
+
+#### 5.5.3 Cluster Shutdown Protocol (clean teardown)
+
+A node whose local workers finish first must not tear down while peers still
+need its frames, and a clean close must be distinguishable on the wire from a
+connection loss. Each cluster dataflow therefore runs a **lifecycle
+coordinator** task per node (spawned at the end of `spawn_cluster`). It owns
+the transport session (or the shared-manager registration), the network
+bridges and the peer-registry entry, so their lifetime no longer depends on
+the user's join handle.
+
+**Ordered per-peer lanes.** Data frames go straight to the transport's
+bounded per-peer payload queue (`try_send`, with backpressure). Everything
+that must never be lost — progress deltas, data-channel close sentinels and
+end-of-stream markers — is queued on an unbounded, ordered per-peer *outbox*
+whose forwarder awaits capacity on that same payload queue. The forwarder is
+never cut short by cancellation; it exits once every producer has released
+its outbox. Because both paths feed one FIFO payload lane per peer (dedicated:
+the peer's payload channel; shared: the dataflow's sequenced lane, pinned to
+one pooled connection), a marker queued after a frame is delivered after it.
+
+**Wire messages.**
+
+| Message | Channel | Format | Meaning |
+|---|---|---|---|
+| Close sentinel | each data channel (payload lane) | `[0xFF]` | No more data on this channel |
+| Progress end-of-stream | each progress channel (payload lane) | `[count = 0xFFFF_FFFF u32 LE][crc32]` | No more progress on this channel |
+| End-of-stream ack | one progress channel (payload lane) | `[count = 0xFFFF_FFFE u32 LE][crc32]` | "I received everything you sent, including your end-of-stream markers" |
+
+Real progress batches are capped below both reserved counts, so the markers
+are unambiguous. The acknowledgement travels on the sender's payload lane,
+not the priority control channel: the receiver of an ack has therefore
+already received (demultiplexed into its inbound queues) every data frame the
+acknowledging node sent before it. A data push that races with retirement
+re-checks the link after enqueueing and fails instead (see step 3), so no
+data frame can follow the ack unnoticed.
+
+**Protocol.**
+
+1. When every local worker has finished with `Ok(true)` (each worker's
+   executor — and with it every network push and progress sender — is
+   dropped before its completion is reported), the coordinator queues one
+   end-of-stream marker on every progress channel to every peer, behind
+   everything else on the lane. These markers are the node's *goodbye*.
+2. A node that has received the end-of-stream marker on every progress channel
+   from a peer replies with the acknowledgement — immediately, even if its
+   own workers are still running.
+3. A link is **retired** once either the peer has acknowledged our goodbye
+   (it holds everything we sent) or we have received the peer's goodbye (its
+   workers are done, so it needs nothing from us). Transport failures on a
+   retired link (EOF, write errors) are benign; corrupt traffic is not. Progress
+   and control signals still addressed to a retired peer are discarded, but
+   *records* are not: a node cannot push data after its own goodbye, so a
+   record for a retired peer means that peer finished while data was still
+   on its way to it. The push fails with `CommunicationError::DataLoss`,
+   failing the dataflow, instead of dropping the record.
+4. The node tears down — stops its bridges, unregisters from the shared
+   managers and the peer registry, releases the transport — once every link is
+   retired, or once a link that is not retired has ended for good (all its
+   channels closed, a corrupt frame or control message, a transport error, our
+   goodbye could not be handed to the transport, or the peer's `Cancel`).
+   On a graceful teardown the node first flushes what it queued (bounded by
+   `handshake_timeout`): it waits for its outbox forwarders to hand their
+   lanes to the transport and, in Shared mode, for a flush barrier on each
+   manager's payload queue (`SharedPeerManager::flush`) before
+   unregistering, because the shared bridge drops queued frames of
+   unregistered dataflows. The lanes can still hold frames peers need: our
+   goodbye and our acknowledgements of their goodbyes (a peer whose goodbye
+   retired our link may still be waiting for our ack), or our final progress
+   for a peer that cancelled and is still draining (`drain_on_cancel`). Once every local worker has finished, teardown also lets the
+   inbound data bridges deliver or report whatever is already queued before
+   they exit (bounded by `handshake_timeout`). A flush barrier only proves
+   that the frames reached a connection's writer queue, so when the dataflow
+   holds the last reference to its shared managers (per-job `Mode::Shared`),
+   teardown then closes them (`SharedPeerManager::close`, bounded by
+   `handshake_timeout`), which waits until their writers have written what is
+   queued, instead of letting the drop discard it.
+
+**Closing connections.** Releasing a connection never resets it. Closing a
+TCP socket while inbound data is still unread makes the OS reset the
+connection, and the peer's OS may then discard bytes it has received but not
+yet delivered: our last frames (goodbye, acknowledgements, `Cancel`). A
+released connection therefore closes in two halves: its writers write what is
+queued and then shut their half down explicitly (dropping a write half sends
+the end of stream only for some streams, such as `OwnedWriteHalf`; split
+halves of TLS streams or pipes send nothing), and its readers keep reading
+(and discarding) until the peer closes its half, for at most 10 s. Since both
+sides shut down their write halves, both readers see the end of stream and
+the connection is gone as soon as both nodes have released it. In Dedicated
+mode the session's demultiplexers keep reading after the session is dropped
+(`Demuxer::run_lingering`); in Shared mode a released manager — closed or
+dropped — closes its connections this way in the background.
+
+**Inbound data loss.** In a correct run an operator cannot finish while
+records addressed to it are in flight. Records that nevertheless reach a node
+after the operator they are addressed to has finished — left unconsumed when
+its input was dropped, arriving afterwards, or arriving after the channel's
+close sentinel — are reported by the inbound bridge (or the dropped input) as
+data loss. While the local workers run, that cancels the dataflow on every
+node; after they have succeeded, the node broadcasts `Cancel`, stops waiting
+for acknowledgements and its `ClusterCompletion` returns
+`CommunicationError::DataLoss` instead of `Ok`. Losses observed while the
+dataflow is being cancelled (cancelled operators drop their inputs) count
+only if every local worker still succeeds (`drain_on_cancel`); losses
+explained by a local worker failure are not reported. A failing worker drops
+its inputs before its result reaches the coordinator, so a loss reported
+before any local worker has succeeded is held until the next worker result:
+a failure keeps the worker's own error, a success makes the loss fatal.
+Together with step 3 this means a premature completion (audit
+C1/C2) can no longer return `Ok` with missing records on every node: some
+node fails with a data-loss error.
+
+No node waits for another node's *completion*, only for the receipt of its own
+goodbye (one round trip), so sequential joins across nodes cannot deadlock.
+
+```text
+ Node A (done first)                       Node B (still running)
+   │ workers Ok                              │
+   │── progress EOS × (A workers × B workers) ──►│ all EOS received
+   │                                         │   → retire link A, send ack
+   │◄──── ack (in-band, behind B's data) ────│
+   │ every link retired → teardown           │
+   │ (join resolves)                         │ ... workers finish later
+   │                                         │── EOS to A (discarded) ──►
+   │                                         │ link A already retired → teardown
+```
+
+**Completion handles.** `ClusterCompletion` resolves once the local workers
+have finished *and* the coordinator has finished teardown; its result is the
+local workers' result, or `CommunicationError::DataLoss` if records addressed
+to this node were lost (see above). Dropping an unresolved
+`ClusterCompletion` detaches it: the dataflow keeps running and the handshake
+still happens. Dropping a `ClusterSpawnedDataflow` without calling `join()`
+cancels the dataflow, and the coordinator broadcasts the cancellation to every
+peer. Blocking waits (`join_blocking`, `ClusterCompletion::wait`) need the
+transport's tokio runtime to make progress. On a worker thread of a
+multi-thread runtime (inside a task; the transport's runtime or the
+application's) the wait runs in
+`tokio::task::block_in_place`, which moves the thread's other work elsewhere
+first, so it works even with a single worker thread or with every worker
+blocked in a wait, and does not strand a task the caller just spawned in the
+worker's LIFO slot. tokio offers no stable way to recognise a worker, and
+`block_in_place` panics on a thread that drives a `current_thread` runtime
+(also one that has entered a multi-thread runtime's handle), so a thread
+counts as a worker if it drives a scheduler (`tokio::task::yield_now` defers
+its wake-up there, and wakes at once on a `block_on` thread, in a `LocalSet`
+it drives, on a `spawn_blocking` thread or outside any runtime) and carries
+the name of a multi-thread runtime's threads: tokio's default name, or a
+name seen on the transport runtime or on the runtime that called
+`spawn_cluster` (learned during `spawn_cluster` and by the coordinator). A
+worker of a runtime that names every thread differently may go
+unrecognised and block without handing its work over; a `current_thread`
+runtime driven by a thread carrying one of these names, with a multi-thread
+handle entered, would make `block_in_place` panic. When the caller is inside a
+`current_thread` runtime
+context, or the transport runs on a `current_thread` runtime, the wait first
+spawns a no-op probe on the transport runtime; if the probe does not run
+within 2 s (typically because the caller is the thread driving that runtime,
+or nothing drives it), the wait returns `RuntimeError::InvalidConfig`
+promptly instead of deadlocking (a thread that drives the transport's
+`current_thread` runtime but pauses for longer than that also gets the
+error). The dataflow keeps running, as if the completion had been dropped.
+Other callers (outside any runtime, in a multi-thread runtime's `block_on`
+or a `LocalSet` it drives, a `current_thread` runtime's thread that entered
+a multi-thread handle, or a `spawn_blocking` thread) block normally once the
+probe, if any, has passed.
+
+**Failure paths.** If a local worker fails (or the dataflow is cancelled
+before local completion), the coordinator broadcasts `Cancel` (bounded by
+`handshake_timeout`), waits for the local workers to stop, and tears down
+without sending a goodbye. The `Cancel` carries the local cancellation
+reason, and a peer treats a forwarded failure as a failure (it never drains
+into a partial result); a node whose bridges are stopped from outside while
+its workers run reports a network error. `Cancel` therefore acts as a terminal goodbye in
+both directions: a node that receives a peer's `Cancel` (in any phase) stops
+waiting for that peer, and a node that broadcast `Cancel` but whose workers
+still succeed (the cancellation raced with completion) queues its goodbye and
+tears down without waiting for acknowledgements. Otherwise two nodes that
+both finish successfully after a crossing cancellation could each wait for a
+goodbye or ack from a peer that had already torn down; in Shared mode nothing
+else could resolve that wait.
+A link that is not retired and fails while the local workers still run (EOF,
+a corrupt frame or control message, a send or encode failure, a poisoned
+lock, a shared-transport error) is fatal: the coordinator cancels the local
+dataflow (`CancellationReason::NetworkError`, or `InternalError` for a
+poisoned lock), broadcasts `Cancel` to every reachable peer and tears down
+once the local workers have stopped. An EOF, or a send failure (usually the
+peer's side of the connection is gone), counts only once every channel
+from the peer has closed; the control channel closes last, after any
+`Cancel` queued on it has been applied, so a cancelling peer is reported as
+`PeerCancelled` rather than as a network failure. Such a soft failure is
+escalated anyway if the link has not fully closed within `handshake_timeout`:
+a local write error (an oversized frame, say) leaves our reader and the
+peer's side open, so nothing else would follow. In Dedicated mode the failed
+writer is kept (not dropped) until the session is dropped, so a local write
+error never half-closes the connection and the peer never mistakes it for
+this node leaving. The same
+grace period applies while draining. A failed send dropped frames the peer
+needs, so it stays undecided, and the node does not tear down, until the
+link has fully closed or the grace period has expired; by then any `Cancel`
+the peer queued has been applied. A peer that cancelled, or that said
+goodbye and then closed the link (it left after finishing, which is what
+made the send fail), does not need the frames. A peer that said goodbye
+while the link stayed open (only our writer failed), or a failure that our
+own workers outlived, leaves the result incomplete and is reported as data
+loss. It never tears down silently: that
+would leave the workers running without bridges and peers that already
+finished waiting for an acknowledgement that never comes. An operator whose
+push finds the queue to a peer that has not finished closed does not fail
+with `ChannelClosed` either, which would hide why the link closed: the push
+reports the link failure to the coordinator (once) and backs off as for a
+full queue until the coordinator cancels the dataflow with the actual reason
+(the peer's `Cancel`, the link ending, or the grace period). Every failure is
+decided in `LifecycleMachine::on_link_failure` (losses) or
+`LifecycleMachine::on_corruption` (corrupt traffic, see below).
+If the dataflow is already being cancelled because of a failure, such failures
+are expected and the coordinator simply waits for the local workers to stop.
+
+**A requested stop that can no longer complete.** A cancellation that is not a
+failure (`UserRequested`, `RuntimeShutdown`, `HandleDropped`, or a peer
+forwarding one) is a *requested stop*: nodes with `drain_on_cancel` drain on
+it. A drain can complete only if every peer it needs finishes its part: the
+peer's workers succeed, close their channels and say goodbye. When that can
+no longer happen, the drain stops at once instead of at its deadline:
+
+- A node whose workers do not all succeed after it announced a requested stop
+  (a worker failed during the drain, the drain timed out, the node does not
+  drain, or its runtime was dropped) sends a second `Cancel`
+  (`AnnounceUnfinished`, at most once, and not if its first `Cancel` already
+  described a failure). If it failed (a worker error other than a
+  cancellation, or a failure that stopped its own drain: a peer's, a lost
+  link, lost records) the second `Cancel` carries that failure. Otherwise it
+  repeats the requested stop, marked as unfinished.
+- A failure stops every drain (as if it had come first, nothing would have
+  drained): the receiving node *escalates* its cancellation
+  (`CancellationToken::escalate`). The first reason stays, so workers that are
+  not draining report it unchanged, but a draining executor stops at its next
+  sweep and reports the escalated failure.
+- An unfinished peer stops only the drains that need it (`AbortDrain`): those
+  still waiting for one of its data channels (no close sentinel yet), or with
+  a data push to it that found its queue closed (the push backs off on a frame
+  that can never leave). A drain that needs nothing more from it may still
+  complete, even if other writes to it (progress, say) fail. A peer
+  counts as unfinished after its second `Cancel`, or when its link ends before
+  its goodbye during a requested stop, also after its first `Cancel` (its
+  runtime or process went away before it could say anything). An EOF counts
+  once the whole link has closed, so a `Cancel` queued behind it is applied
+  first.
+- During a requested stop, corrupt traffic and a data channel that ends
+  without its close sentinel also stop the drain (the loss is reported
+  anyway).
+
+The stopped workers then fail, and the node announces that in turn.
+A local cancellation or runtime shutdown that happens after the goodbye was
+committed is not broadcast and does not cut the handshake short. The same
+holds for an external abort of the network bridges (`report_node_leave`,
+runtime shutdown): after local success the node still tears down gracefully,
+so the bounded flush delivers its queued goodbye and acknowledgements to the
+reachable peers; while its workers still run, it broadcasts `Cancel` first.
+
+**Unclean loss and corruption are fatal.** A link that is not retired ends
+*uncleanly* when one of its channels ends without its marker, or carries a
+frame that cannot be decoded or that breaks the protocol. Every such end is
+reported to the coordinator:
+
+| Signal | Reported by |
+|---|---|
+| A data channel closes before its close sentinel; a data frame fails to decode | the data receive bridge / `NetworkPull` (`DataChannelEnded`) |
+| Records arrive after a data channel's close sentinel, or after the consuming operator finished | the data receive bridge / `NetworkPull` (`InboundDataLost`) |
+| A progress channel closes before its end-of-stream; a progress frame fails its CRC or decode; a frame other than the acknowledgement follows the end-of-stream | the progress receive bridge (`ProgressChannelEnded`) |
+| The control channel closes; a control message fails to decode | the control dispatcher (`ControlClosed`, `ControlUndecodable`) |
+| The peer closes the connection (Shared: a pooled connection the peer's frames arrive on), or reading fails (I/O error, checksum mismatch, a frame announcing a payload over the limit; Shared: a frame out of sequence or off its lane) | the transport session or shared manager (`ConnectionFailed`) |
+| Writing fails (Shared: on the pooled connection the dataflow is pinned to, or that connection's read side ended), or an outbound frame exceeds the frame limit | the transport session or shared manager (`OutboundFailed`) |
+| Our goodbye or progress could not be handed to the transport | the outbox forwarder (`OutboundFailed`) |
+
+A receive channel that ended uncleanly never counts as exhausted, so no worker
+can complete with missing data while the failure is decided. A dedicated
+session (and a shared manager, for the dataflows whose frames arrive on the
+connection) keeps a peer's channels open until the event that ended its read side
+has been handed to the coordinator, so the coordinator always learns *why* a
+connection ended (EOF, I/O error, corrupt or oversize frame) before it sees
+the channels close. *Losses* (EOF, a closed channel, a writer gone, a
+pooled connection failing) follow the rules
+above: soft until the whole link has closed, fatal while the workers run,
+benign on a retired link, and only resolving the peer after local success.
+
+*Corrupt traffic* is classified by its cause: a frame that fails to decode or
+its checksum, a received frame announcing a payload over the frame limit, or
+a frame that breaks the protocol (any frame after a data channel's close
+sentinel, a progress frame other than the acknowledgement after a progress
+channel's end-of-stream, or an acknowledgement before our own goodbye). A
+frame truncated by a peer's teardown is an EOF, not corruption. Corrupt traffic never occurs in a healthy run, and whatever the
+frame carried is lost (half of a progress batch that was split across frames,
+say), so nothing proves the local result did not need it. It is therefore
+fatal in every phase before teardown and even on a retired link, and it is
+recorded as data loss: while the workers run, the dataflow is cancelled on
+every node (a worker that completes successfully before it observes the
+cancellation still reports the loss); after local success, the node sends
+`Cancel` to every peer that has not sent its goodbye — including one that
+only acknowledged ours, which may still be running on our now-suspect output
+— stops waiting for them, and its completion returns
+`CommunicationError::DataLoss`. Corruption (or data loss) reported after the
+machine decided to tear down (queued behind the last acknowledgement, say)
+is still applied while teardown drains the remaining events, and the peers
+are then sent `Cancel` before the transport is released. Frames the
+consuming operator never decodes itself (left in its buffer when it
+finishes, or arriving afterwards) are decoded by the runtime, so a corrupt
+one is reported rather than discarded. During the ready barrier an
+undecodable control message from any peer (it may have been a `Cancel`)
+fails `spawn_cluster`.
+
+A data channel that ends without its close sentinel while our workers still
+read it, from a peer that has said (or then says) goodbye, is data loss too:
+a peer says goodbye only after every one of its workers succeeded, and a
+successful worker closes each of its data channels — including those that
+never carried a record — before that. The check does not depend on whether
+the channel's end or the peer's last end-of-stream is processed first.
+
+**Only a successful worker closes its channels cleanly.** An operator closes
+its output channels (sending the close sentinel) when its input is exhausted.
+An async source whose producer is cut off by a cancellation (without
+`drain_on_cancel`), or whose producer never started, does not count its closed
+channel as the end of its input: it neither finishes nor closes its output,
+and the worker stops on the cancellation.
+An exchange or broadcast output that is dropped without being closed —
+operators force-closed at completion, or a worker that fails, is cancelled, or
+never runs (its spawn failed) — closes each target (`Push::close_on_drop`)
+only if its worker completed successfully, which the runtime records before
+it drops the executor. This holds for network targets (no close sentinel) and
+for same-node targets alike. Otherwise a peer, or a sibling worker that then
+closes its own outputs to peers, could treat a truncated stream as complete
+and finish with missing data. A close sentinel is exactly one byte; a close
+tag followed by anything is a decode error, not an end of stream. A push
+whose encoding exceeds the transport's frame limit fails with
+`CommunicationError::FrameTooLarge` (it never reaches the transport). If an
+outbound frame is nevertheless dropped by the transport while draining (it
+exceeded the limit), the peer cannot finish correctly; that is handled like
+any failed send.
+**Residual limits.** The last message of any handshake cannot itself be
+confirmed. If a node's transport is *aborted* (its tokio runtime dropped) at
+the instant its peer also finishes, that peer may miss both the goodbye and
+the ack. It then detects the link loss (EOF on its connection) and still
+reports its own local result.
+Frames still waiting in a shared manager's bridge queue (not yet on a
+connection's writer queue) are lost when an application drops the last
+reference to that manager outside a dataflow's teardown. A peer that is
+partitioned but whose connection never fails is not detected: the dataflow
+waits until the connection fails or the application reports the node down
+(`report_node_leave`). If a `Cancel` broadcast times out (its control queue
+stayed full for `handshake_timeout`) and the local workers then still succeed,
+a Shared-mode peer that never received the `Cancel` may miss the goodbye too,
+because the goodbye is dropped when the dataflow unregisters. A frame that
+arrives while the node tears down (after its last link resolved) may not be
+read at all; corruption in it is then not seen. Detection of protocol
+violations assumes a peer running this protocol: a peer that sends data on a
+channel after its own goodbye without ever closing it, or acknowledges
+before our goodbye in a race with our last worker result, is not caught.
+If a node's runtime is dropped together with the tokio runtime its coordinator
+runs on, the node cannot announce that its part will not complete; draining
+peers then rely on the link loss, which in Shared mode they see only if the
+shared connections go too (otherwise they drain until their deadline). A
+drain that waits only for an unfinished peer's progress (not its data) is not
+stopped early.
+A connection loss can be reported before a `Cancel` the peer queued just
+before it, so the reason may be `NetworkError` instead of `PeerCancelled`.
+Since protocol version 6 every frame is checksummed in both modes, and a
+Shared-mode frame out of sequence (lost or duplicated) or off its pinned
+connection is corrupt traffic, reported at once.
 
 ### 12.5 Dynamic Cluster Scaling
 

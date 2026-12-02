@@ -25,16 +25,17 @@ use std::time::Instant;
 
 use crate::cancellation::CancellationToken;
 use crate::dataflow::channels::wake::WakeHandle;
-use crate::dataflow::control::{ControlReceiver, ControlSender};
+use crate::dataflow::control::{ControlReceiver, ControlSender, WorkerControl};
 use crate::dataflow::graph::DataflowGraph;
-use crate::dataflow::probe::ProbeHandle;
+use crate::dataflow::probe::ErasedProbe;
 use crate::dataflow::schedulable::{
     ActivationOutcome, ChannelEndpoints, ChannelFactory, OperatorFactory, SchedulableOperator,
     group_by_port,
 };
 use crate::dataflow::stage::FusedActivationOrder;
-use crate::error::{DataflowError, Error, Result};
+use crate::error::{DataflowError, Error, ProgressError, Result};
 use crate::metrics::{DataflowMetrics, OperatorMetricsCollector};
+use crate::progress::frontier::Antichain;
 use crate::progress::notificator::Notificator;
 use crate::progress::subgraph::ProgressTracker;
 use crate::progress::timestamp::Timestamp;
@@ -64,8 +65,15 @@ pub struct ExecutorConfig {
     /// Whether to catch panics in operator `activate()` calls.
     ///
     /// When enabled, a panicking operator produces an `Error::OperatorPanic`
-    /// instead of unwinding through the executor task. This is useful when
-    /// operators run user-defined functions (UDFs) that may panic.
+    /// at the operator boundary instead of unwinding through the executor.
+    /// This is useful when operators run user-defined functions (UDFs) that
+    /// may panic.
+    ///
+    /// When disabled, the panic unwinds out of the sweep. [`DataflowExecutor::run`]
+    /// propagates it to the caller unchanged; when the executor is polled as a
+    /// future (as the runtime does), the panic is contained at the poll
+    /// boundary and the future resolves to `Error::OperatorPanic`. Either way
+    /// the executor must not be used again.
     ///
     /// **Caveats:**
     /// - After a caught panic, the operator is in an unknown state. The
@@ -74,20 +82,18 @@ pub struct ExecutorConfig {
     /// - The default panic hook still prints the panic message to stderr.
     /// - Partial outputs produced before the panic are not rolled back.
     ///
-    /// Default: `false` (panics unwind normally).
+    /// Default: `false` (panics unwind out of the sweep).
     pub catch_panics: bool,
     /// Whether to collect per-operator metrics (activation count, CPU time,
     /// records processed). Overhead is ~1 Instant::now() per activation.
     /// Default: false.
     pub collect_metrics: bool,
-    /// Whether to collect per-exchange-edge channel counters (items and bytes
-    /// transferred). Overhead is ~2 atomic adds per batch push.
-    /// Default: false.
-    pub channel_counters: bool,
     /// When set, cancellation triggers a graceful drain phase instead of
     /// immediate termination. During the drain phase:
     ///
-    /// 1. External inputs are closed (no new data accepted).
+    /// 1. External inputs are closed: later sends fail with
+    ///    `Error::ChannelClosed`, while everything already accepted is still
+    ///    delivered.
     /// 2. In-flight data continues to flow through operators.
     /// 3. The executor keeps running sweeps until all operators complete
     ///    or the timeout expires.
@@ -96,8 +102,23 @@ pub struct ExecutorConfig {
     /// `Ok(true)` (normal completion). If the timeout expires, the
     /// dataflow returns `Err(Cancelled)` with the original reason.
     ///
+    /// Cancellation caused by a failure (an operator error, a failed sibling
+    /// worker, a lost peer) never drains: it stops immediately, and a sibling
+    /// failure reported during a drain ends that drain at once.
+    ///
     /// Default: `None` (immediate cancellation).
     pub drain_timeout: Option<std::time::Duration>,
+    /// How long a draining worker waits, with its progress view unchanged,
+    /// before it fails because a peer stopped without releasing what the
+    /// drain still needs (R48, R50). The grace covers the window in which a
+    /// stopped peer's records, or its last progress, arrive after its stop
+    /// announcement (they travel on other channels, which it can overtake):
+    /// anything that changes the view restarts it. It can only turn a drain
+    /// that would wait for its deadline into a prompt failure, never into a
+    /// success.
+    ///
+    /// Default: 500 ms.
+    pub stopped_peer_grace: std::time::Duration,
     /// Pre-created channel metrics collectors for exchange edges.
     /// These are shared across workers and registered in `DataflowMetrics`
     /// during executor materialization. Empty when `channel_counters` is false.
@@ -130,8 +151,8 @@ impl Default for ExecutorConfig {
             max_sweeps_per_poll: 64,
             catch_panics: false,
             collect_metrics: false,
-            channel_counters: false,
             drain_timeout: None,
+            stopped_peer_grace: std::time::Duration::from_millis(500),
             channel_metrics_collectors: Vec::new(),
             activation_timeline: false,
             frontier_timeline: false,
@@ -181,6 +202,17 @@ pub(crate) enum SweepOutcome {
     WaitingForInput,
 }
 
+/// What the decision module decided after a commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Decision {
+    /// The worker succeeded (S2b).
+    Succeeded,
+    /// Some operator shut down (S2a); the worker has not succeeded yet.
+    ShutDown,
+    /// Nothing changed: not ready.
+    NotReady,
+}
+
 // ---------------------------------------------------------------------------
 // Panic-guarded operator activation
 // ---------------------------------------------------------------------------
@@ -191,8 +223,9 @@ pub(crate) enum SweepOutcome {
 /// panics into `Error::OperatorPanic`. The operator name is captured BEFORE
 /// the activation call to avoid touching poisoned state after a panic.
 ///
-/// When `catch_panics` is false, calls `activate()` directly (zero overhead).
-fn activate_operator(
+/// When `catch_panics` is false, the panic keeps unwinding, re-raised with an
+/// [`OperatorUnwind`] payload so the executor boundary can name the operator.
+pub(crate) fn activate_operator(
     op: &mut Box<dyn SchedulableOperator>,
     catch_panics: bool,
 ) -> Result<ActivationOutcome> {
@@ -211,7 +244,58 @@ fn activate_operator(
             }
         }
     } else {
-        op.activate()
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| op.activate())) {
+            Ok(result) => result,
+            Err(payload) => {
+                let operator = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    op.name().to_string()
+                }))
+                .unwrap_or_else(|_| UNKNOWN_PANIC_SOURCE.to_string());
+                // resume_unwind does not re-run the panic hook.
+                std::panic::resume_unwind(Box::new(OperatorUnwind { operator, payload }))
+            }
+        }
+    }
+}
+
+/// Placeholder operator name for a panic that did not come from an operator
+/// activation (or whose operator name could not be read).
+const UNKNOWN_PANIC_SOURCE: &str = "<dataflow executor>";
+
+/// Panic payload for an operator panic that unwinds through the executor
+/// (`catch_panics == false`), tagged with the operator's name.
+pub(crate) struct OperatorUnwind {
+    operator: String,
+    payload: Box<dyn std::any::Any + Send>,
+}
+
+/// Convert a panic payload caught at an executor boundary into
+/// [`Error::OperatorPanic`].
+pub(crate) fn operator_panic_error(
+    payload: Box<dyn std::any::Any + Send>,
+    worker_index: Option<usize>,
+) -> Error {
+    match payload.downcast::<OperatorUnwind>() {
+        Ok(unwind) => Error::OperatorPanic {
+            operator: unwind.operator,
+            worker_index,
+            message: extract_panic_message(&unwind.payload),
+        },
+        Err(payload) => Error::OperatorPanic {
+            operator: UNKNOWN_PANIC_SOURCE.to_string(),
+            worker_index,
+            message: extract_panic_message(&payload),
+        },
+    }
+}
+
+/// Strip the [`OperatorUnwind`] tag so synchronous callers see the original
+/// panic payload.
+#[cfg(any(test, feature = "test-utils"))]
+fn original_panic_payload(payload: Box<dyn std::any::Any + Send>) -> Box<dyn std::any::Any + Send> {
+    match payload.downcast::<OperatorUnwind>() {
+        Ok(unwind) => unwind.payload,
+        Err(payload) => payload,
     }
 }
 
@@ -224,6 +308,25 @@ fn extract_panic_message(payload: &Box<dyn std::any::Any + Send>) -> String {
     } else {
         "unknown panic payload".to_string()
     }
+}
+
+// ---------------------------------------------------------------------------
+// FusedStageTask
+// ---------------------------------------------------------------------------
+
+/// Whether a sweep that is in progress should stop early because of
+/// cancellation. Only the start of a sweep acts on cancellation (it returns
+/// the error or enters drain mode), so this just ends the current sweep
+/// sooner. While draining, the sweep keeps going until the drain deadline.
+fn sweep_should_stop(
+    cancel: &CancellationToken,
+    draining: bool,
+    drain_deadline: Option<Instant>,
+) -> bool {
+    if !cancel.is_cancelled() {
+        return false;
+    }
+    !draining || drain_deadline.is_some_and(|deadline| Instant::now() >= deadline)
 }
 
 // ---------------------------------------------------------------------------
@@ -254,6 +357,18 @@ impl FusedStageTask {
     /// Uses multi-pass semantics: keeps iterating until no operator makes progress
     /// or the budget is exhausted. This matches the existing fused activation behavior.
     ///
+    /// An operator that returns `BlockedOnBackpressure` keeps the dataflow alive
+    /// (`any_progress`), but it neither starts another pass nor uses up the budget.
+    /// If its output goes to a later operator in this stage, that operator runs
+    /// later in the same pass and its own progress starts the next pass. If the
+    /// output goes to another stage task (exchange edge) or off this executor,
+    /// running this stage again cannot unblock it. Counting it as progress would
+    /// make the stage spin until the sweep budget runs out, so the stage task
+    /// that drains the channel would never run (livelock).
+    ///
+    /// `should_stop` is checked between passes so that cancellation takes
+    /// effect without waiting for the whole budget to be spent.
+    ///
     /// Returns `(any_progress, productive_activations, async_waiting_positions)`.
     #[allow(clippy::too_many_arguments)]
     fn activate(
@@ -266,6 +381,7 @@ impl FusedStageTask {
         catch_panics: bool,
         op_collectors: &[Option<Arc<OperatorMetricsCollector>>],
         timeline_collector: Option<&crate::metrics::TimelineCollector>,
+        should_stop: &dyn Fn() -> bool,
     ) -> Result<(bool, usize, Vec<usize>)> {
         let mut any_progress = false;
         let mut productive_activations = 0usize;
@@ -278,8 +394,15 @@ impl FusedStageTask {
 
         // Multi-pass: keep iterating until no operator makes progress or budget exhausted.
         let mut made_progress_this_pass = true;
+        let mut first_pass = true;
         while made_progress_this_pass {
             made_progress_this_pass = false;
+            // Let cancellation take effect between passes rather than only
+            // after the whole sweep budget is spent.
+            if !first_pass && should_stop() {
+                break;
+            }
+            first_pass = false;
 
             for &pos in &self.operator_positions {
                 if done[pos] {
@@ -338,9 +461,8 @@ impl FusedStageTask {
                         async_waiting_set.insert(pos);
                     }
                     ActivationOutcome::BlockedOnBackpressure => {
-                        productive_activations += 1;
+                        // Not progress on its own; see the method docs.
                         any_progress = true;
-                        made_progress_this_pass = true;
                     }
                     ActivationOutcome::Done => {
                         productive_activations += 1;
@@ -362,6 +484,14 @@ impl FusedStageTask {
     /// Whether all operators in this task are done.
     fn is_done(&self, done: &[bool]) -> bool {
         self.operator_positions.iter().all(|&pos| done[pos])
+    }
+
+    /// Number of operators in this task that are not done yet.
+    fn live_operator_count(&self, done: &[bool]) -> usize {
+        self.operator_positions
+            .iter()
+            .filter(|&&pos| !done[pos])
+            .count()
     }
 }
 
@@ -399,13 +529,6 @@ pub struct DataflowExecutor<T: Timestamp = u64> {
     /// Per-operator notificators, indexed by position in `operators` vec.
     /// Only populated when a progress tracker is attached.
     notificators: Vec<Option<Notificator<T>>>,
-    /// Registered probes: (operator_index, probe_handle).
-    /// Updated during progress propagation with the operator's input frontier.
-    probes: Vec<(usize, ProbeHandle<T>)>,
-    /// Async notifiers for registered probes.
-    /// Each probe has a corresponding notifier that wakes async waiters.
-    /// Indices correspond 1:1 with `probes`.
-    probe_notifiers: Vec<crate::dataflow::probe::ProbeNotifier<T>>,
     /// Number of external input sources still open (e.g., channel-based inputs
     /// fed by the caller via `DataflowHandle`). While > 0, the executor will
     /// not declare quiescence — it waits for external data instead.
@@ -443,6 +566,14 @@ pub struct DataflowExecutor<T: Timestamp = u64> {
     op_pos_to_task: Vec<usize>,
     /// Per-task queue membership (mirrors `in_queue` but for stage tasks).
     task_in_queue: Vec<bool>,
+    /// Stage task that the next stage-task sweep starts from.
+    ///
+    /// Normally 0 (topological order). When a sweep runs out of activation
+    /// budget before reaching every task, this is set to the first task it
+    /// skipped, so that task runs first in the next sweep. Without this, a
+    /// task early in the order that keeps exhausting the budget would starve
+    /// every later task, including the ones that drain its output.
+    stage_task_cursor: usize,
     /// Aggregate dataflow metrics. None when collect_metrics is false.
     dataflow_metrics: Option<Arc<DataflowMetrics>>,
     /// Start time for live wall-clock metrics when collection is enabled.
@@ -465,22 +596,49 @@ pub struct DataflowExecutor<T: Timestamp = u64> {
     /// Deadline for the drain phase. If `Some`, the executor entered drain
     /// mode and will return `Err(Cancelled)` if this deadline is exceeded.
     drain_deadline: Option<Instant>,
+    /// The flight recorder (see [`trace`](crate::progress::trace)).
+    #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
+    trace: ExecutorTrace,
+}
+
+/// The executor's part of the flight recorder: its worker's recorder, the
+/// path its run is ending on, and the last decision recorded.
+#[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
+#[derive(Default)]
+struct ExecutorTrace {
+    recorder: Option<Arc<crate::progress::trace::Recorder>>,
+    /// The path that produced the result being returned.
+    exit: Option<crate::progress::trace::ExitSource>,
+    /// The last decision recorded: `(outcome, all done, all exhausted,
+    /// uncollected, sealed, view activity, lane changes)`.
+    last: Option<(usize, bool, bool, bool, bool, u64, u64)>,
+    /// Decisions since the last one recorded, not recorded.
+    skipped: u64,
 }
 
 impl<T: Timestamp> DataflowExecutor<T> {
-    /// Materialize a dataflow from its graph, factories, and channel factories.
+    /// Materialize this worker's part of a dataflow from its graph, factories,
+    /// and channel factories.
     ///
-    /// This is the bridge between the build phase and the execution phase:
-    /// - Creates channels for each edge using the channel factories.
-    /// - Invokes operator factories with their assigned channel endpoints.
-    /// - Returns a ready-to-run executor.
+    /// This is the bridge between the build phase and the execution phase.
+    /// `plan` decides what this worker (`worker_context.worker_index()`) runs:
+    /// - It builds every edge one of whose ends runs here
+    ///   ([`EdgePlan::built_on`](crate::dataflow::plan::EdgePlan::built_on)).
+    ///   A worker-local edge whose source does not run here (its target does)
+    ///   gives the target an input that is already exhausted.
+    /// - It invokes the factory of every operator that runs here, with that
+    ///   operator's worker context (its stage's).
     ///
     /// If `external_wake_handle` is provided, the executor uses it instead of
     /// creating its own. This allows the runtime to share the same WakeHandle
     /// with InputSenders and CancellationTokens created before materialization.
+    ///
+    /// `check` is the progress checker's context (`()` when it is compiled
+    /// out): every channel is built through it, so the checker observes it.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn materialize(
         graph: &DataflowGraph,
+        plan: &crate::dataflow::plan::PhysicalPlan,
         operator_factories: &mut [(usize, OperatorFactory)],
         channel_factories: &mut [(usize, ChannelFactory)],
         config: ExecutorConfig,
@@ -488,10 +646,18 @@ impl<T: Timestamp> DataflowExecutor<T> {
         external_wake_handle: Option<WakeHandle>,
         worker_context: WorkerContext,
         progress_reporters: Option<Arc<dyn std::any::Any + Send + Sync>>,
+        check: crate::progress::CheckCtx,
     ) -> Result<Self> {
         let edges = graph.edges();
         let feedback_edges = graph.feedback_edges();
         let total_edge_count = edges.len() + feedback_edges.len();
+        let worker = worker_context.worker_index();
+        if worker_context.num_workers() != plan.total_workers() {
+            return Err(Error::Dataflow(DataflowError::InvalidGraph(format!(
+                "worker context {worker_context} does not match the plan's {} workers",
+                plan.total_workers()
+            ))));
+        }
 
         // Create timeline collector early so exchange channels can capture it.
         let timeline_start = config.timeline_start_time.unwrap_or_else(Instant::now);
@@ -508,13 +674,6 @@ impl<T: Timestamp> DataflowExecutor<T> {
             None
         };
 
-        // Phase 1: Create channels for each edge (regular + feedback).
-        // channel_endpoints[edge_index] = (push_end, pull_end)
-        // Regular edges: indices 0..edges.len()
-        // Feedback edges: indices edges.len()..total_edge_count
-        let mut push_ends: Vec<Option<Box<dyn std::any::Any + Send>>> = Vec::new();
-        let mut pull_ends: Vec<Option<Box<dyn std::any::Any + Send>>> = Vec::new();
-
         // Channel factories are indexed by edge index.
         // Create a map from edge_index → position in the factory vec.
         let factory_positions: HashMap<usize, usize> = channel_factories
@@ -525,84 +684,84 @@ impl<T: Timestamp> DataflowExecutor<T> {
 
         let wake_handle = external_wake_handle.unwrap_or_default();
 
+        // Phase 1: Create this worker's channels (regular edges at indices
+        // 0..edges.len(), feedback edges after them) and collect their
+        // endpoints per operator:
+        //   - input_pullers: pull ends of edges targeting the operator (by target port)
+        //   - output_pushers: push ends of edges sourced from the operator (by source port)
+        let mut op_input_pullers: HashMap<usize, Vec<(usize, Box<dyn std::any::Any + Send>)>> =
+            HashMap::new();
+        let mut op_output_pushers: HashMap<usize, Vec<(usize, Box<dyn std::any::Any + Send>)>> =
+            HashMap::new();
         for edge_idx in 0..total_edge_count {
+            let edge = if edge_idx < edges.len() {
+                &edges[edge_idx]
+            } else {
+                &feedback_edges[edge_idx - edges.len()]
+            };
+            let planned = plan.edge(edge_idx).ok_or_else(|| {
+                Error::Dataflow(DataflowError::InvalidGraph(format!(
+                    "edge {edge_idx} ({edge}) is not in the physical plan"
+                )))
+            })?;
+            if !planned.built_on(worker) {
+                continue;
+            }
             let pos = *factory_positions.get(&edge_idx).ok_or_else(|| {
                 Error::Dataflow(DataflowError::MissingFactory {
                     edge_index: edge_idx,
                 })
             })?;
+            let ctx = plan.channel_context(worker, planned)?;
             let (_, factory) = &mut channel_factories[pos];
-            let (push, pull) = factory.build(&worker_context, Some(wake_handle.clone()))?;
-            push_ends.push(Some(push));
-            pull_ends.push(Some(pull));
+            if planned.routing != crate::dataflow::plan::EdgeRouting::Exchange
+                && !planned.runs_source(worker)
+            {
+                // A worker-local edge whose source does not run here: no
+                // upstream on this worker, so the input is exhausted.
+                let pull = factory.build_exhausted_pull(
+                    &ctx,
+                    Some(wake_handle.clone()),
+                    &check,
+                    edge.source,
+                    edge.target,
+                )?;
+                op_input_pullers
+                    .entry(edge.target.operator_index)
+                    .or_default()
+                    .push((edge.target.slot_index, pull));
+                continue;
+            }
+            let (push, pull) = factory.build_checked(
+                &ctx,
+                Some(wake_handle.clone()),
+                &check,
+                edge.source,
+                edge.target,
+            )?;
+            // An exchange end whose operator does not run here holds no
+            // channels of this worker and is dropped.
+            if planned.runs_target(worker) {
+                op_input_pullers
+                    .entry(edge.target.operator_index)
+                    .or_default()
+                    .push((edge.target.slot_index, pull));
+            }
+            if planned.runs_source(worker) {
+                op_output_pushers
+                    .entry(edge.source.operator_index)
+                    .or_default()
+                    .push((edge.source.slot_index, push));
+            }
         }
 
-        // Phase 2: Collect channel endpoints per operator.
-        // For each operator, gather:
-        //   - input_pullers: pull ends of edges targeting this operator (by target port)
-        //   - output_pushers: push ends of edges sourced from this operator (by source port)
-        let mut op_input_pullers: std::collections::HashMap<
-            usize,
-            Vec<(usize, Box<dyn std::any::Any + Send>)>,
-        > = std::collections::HashMap::new();
-        let mut op_output_pushers: std::collections::HashMap<
-            usize,
-            Vec<(usize, Box<dyn std::any::Any + Send>)>,
-        > = std::collections::HashMap::new();
-
-        // Process regular edges
-        for (edge_idx, edge) in edges.iter().enumerate() {
-            let pull = pull_ends[edge_idx].take().ok_or_else(|| {
-                Error::Dataflow(DataflowError::InvalidGraph(
-                    "edge endpoint missing or already materialized".into(),
-                ))
-            })?;
-            let push = push_ends[edge_idx].take().ok_or_else(|| {
-                Error::Dataflow(DataflowError::InvalidGraph(
-                    "edge endpoint missing or already materialized".into(),
-                ))
-            })?;
-
-            op_input_pullers
-                .entry(edge.target.operator_index)
-                .or_default()
-                .push((edge.target.slot_index, pull));
-
-            op_output_pushers
-                .entry(edge.source.operator_index)
-                .or_default()
-                .push((edge.source.slot_index, push));
-        }
-
-        // Process feedback edges (same as regular edges for materialization purposes)
-        for (i, edge) in feedback_edges.iter().enumerate() {
-            let edge_idx = edges.len() + i;
-            let pull = pull_ends[edge_idx].take().ok_or_else(|| {
-                Error::Dataflow(DataflowError::InvalidGraph(
-                    "edge endpoint missing or already materialized".into(),
-                ))
-            })?;
-            let push = push_ends[edge_idx].take().ok_or_else(|| {
-                Error::Dataflow(DataflowError::InvalidGraph(
-                    "edge endpoint missing or already materialized".into(),
-                ))
-            })?;
-
-            op_input_pullers
-                .entry(edge.target.operator_index)
-                .or_default()
-                .push((edge.target.slot_index, pull));
-
-            op_output_pushers
-                .entry(edge.source.operator_index)
-                .or_default()
-                .push((edge.source.slot_index, push));
-        }
-
-        // Phase 3: Invoke operator factories with their endpoints.
-        // Sort positions by operator index for deterministic creation without
-        // disturbing the persistent factory order stored on LogicalDataflow.
-        let mut factory_positions: Vec<usize> = (0..operator_factories.len()).collect();
+        // Phase 2: Invoke the factories of the operators this worker runs,
+        // with their endpoints. Sort positions by operator index for
+        // deterministic creation without disturbing the persistent factory
+        // order stored on LogicalDataflow.
+        let mut factory_positions: Vec<usize> = (0..operator_factories.len())
+            .filter(|&pos| plan.runs(worker, operator_factories[pos].0))
+            .collect();
         factory_positions.sort_by_key(|&pos| operator_factories[pos].0);
 
         let mut operators: Vec<Box<dyn SchedulableOperator>> = Vec::new();
@@ -624,8 +783,8 @@ impl<T: Timestamp> DataflowExecutor<T> {
             // Collect input pullers sorted by port index.
             let mut inputs = op_input_pullers.remove(&op_idx).unwrap_or_default();
             inputs.sort_by_key(|(port, _)| *port);
-            let input_pullers: Vec<Box<dyn std::any::Any + Send>> =
-                inputs.into_iter().map(|(_, pull)| pull).collect();
+            let input_pullers: Vec<Option<Box<dyn std::any::Any + Send>>> =
+                inputs.into_iter().map(|(_, pull)| Some(pull)).collect();
 
             // Collect output pushers grouped by port index.
             let mut outputs = op_output_pushers.remove(&op_idx).unwrap_or_default();
@@ -633,13 +792,14 @@ impl<T: Timestamp> DataflowExecutor<T> {
             let output_pushers = group_by_port(outputs);
 
             let endpoints = ChannelEndpoints {
+                operator: op_idx,
                 input_pullers,
                 output_pushers,
                 wake_handle: Some(wake_handle.clone()),
                 progress_reporters: progress_reporters.clone(),
             };
 
-            let operator = factory.build(&worker_context, endpoints)?;
+            let operator = factory.build(&plan.operator_context(worker, op_idx)?, endpoints)?;
             let pos = operators.len();
             if op_idx < index_to_pos.len() {
                 index_to_pos[op_idx] = pos;
@@ -733,8 +893,6 @@ impl<T: Timestamp> DataflowExecutor<T> {
             cancel,
             progress_tracker: None,
             notificators: Vec::new(),
-            probes: Vec::new(),
-            probe_notifiers: Vec::new(),
             external_inputs_open: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wake_handle,
             consecutive_idle: 0,
@@ -746,6 +904,7 @@ impl<T: Timestamp> DataflowExecutor<T> {
             stage_tasks: Vec::new(),
             op_pos_to_task: Vec::new(),
             task_in_queue: Vec::new(),
+            stage_task_cursor: 0,
             dataflow_metrics,
             wall_start,
             op_collectors,
@@ -758,6 +917,8 @@ impl<T: Timestamp> DataflowExecutor<T> {
             _phantom: PhantomData,
             draining: false,
             drain_deadline: None,
+            #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
+            trace: ExecutorTrace::default(),
         })
     }
 
@@ -774,22 +935,6 @@ impl<T: Timestamp> DataflowExecutor<T> {
         }
     }
 
-    /// Get a shared reference to the external inputs counter.
-    ///
-    /// Used by `ChannelSourceOperator` to decrement when its channel closes.
-    pub fn external_inputs_counter(&self) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
-        std::sync::Arc::clone(&self.external_inputs_open)
-    }
-
-    /// Set the number of external input sources.
-    ///
-    /// While this count is > 0, the executor will not declare quiescence,
-    /// allowing channel-based input operators to wait for external data.
-    pub fn set_external_inputs_open(&self, count: usize) {
-        self.external_inputs_open
-            .store(count, std::sync::atomic::Ordering::SeqCst);
-    }
-
     /// Get the wake handle for this executor.
     ///
     /// Share this handle with channels so they can notify the executor when
@@ -799,6 +944,7 @@ impl<T: Timestamp> DataflowExecutor<T> {
     /// When an external `WakeHandle` is passed to `materialize()`, this returns
     /// that same handle — ensuring InputSenders, CancellationTokens, and
     /// internal channels all share a single notification path.
+    #[cfg(test)]
     pub fn wake_handle(&self) -> WakeHandle {
         self.wake_handle.clone()
     }
@@ -843,27 +989,207 @@ impl<T: Timestamp> DataflowExecutor<T> {
         self.progress_tracker = Some(tracker);
     }
 
-    /// Register a probe handle to observe the frontier at a specific operator.
+    /// Register a probe observing the stream at `registration.operator`'s
+    /// output `registration.output`.
     ///
-    /// The probe's frontier is updated during each progress propagation step
-    /// with the operator's input frontier (the combined frontier of all inputs).
+    /// The progress scope that counts the stream (the root, or the loop body
+    /// the stream is in) updates the probe with the stream's frontier, in its
+    /// own time, on every propagation (see
+    /// [`ProgressTracker::stream_frontier`]). `writers` is the number of
+    /// workers that run the probed operator
+    /// ([`PhysicalPlan::probe_writers`](crate::dataflow::plan::PhysicalPlan::probe_writers));
+    /// the probe uses it to decide whether its writers cover every worker.
     /// On registration, the probe is immediately seeded with the current frontier.
-    ///
-    /// The notifier is stored to send async notifications when the frontier changes.
     pub(crate) fn register_probe(
         &mut self,
-        operator_index: usize,
-        probe: ProbeHandle<T>,
-        notifier: crate::dataflow::probe::ProbeNotifier<T>,
-    ) {
-        // Seed the probe with the current frontier from the tracker.
-        if let Some(ref tracker) = self.progress_tracker {
-            let frontier = tracker.operator_input_frontier_meet(operator_index);
-            probe.update_frontier(&frontier);
-            notifier.notify(&frontier);
+        registration: &ErasedProbe,
+        writers: usize,
+    ) -> Result<()> {
+        let tracker = self.progress_tracker.as_mut().ok_or_else(|| {
+            Error::Dataflow(DataflowError::InvalidGraph(
+                "a probe needs the executor's progress tracker".into(),
+            ))
+        })?;
+        if tracker.register_probe(
+            registration.operator,
+            registration.output,
+            registration.registration.as_ref(),
+            writers,
+        ) {
+            Ok(())
+        } else {
+            Err(Error::Dataflow(DataflowError::InvalidGraph(format!(
+                "no progress scope counts the stream probed at output {} of operator {}",
+                registration.output, registration.operator
+            ))))
         }
-        self.probes.push((operator_index, probe));
-        self.probe_notifiers.push(notifier);
+    }
+
+    /// Reports this executor's success to its probes (once): every probe
+    /// finishes with an empty frontier, as the worker retired with nothing
+    /// left in its scope.
+    fn finish_probes(&mut self) {
+        if let Some(tracker) = &mut self.progress_tracker {
+            tracker.finish_probes(true);
+        }
+    }
+
+    /// Name each worker's peer for errors (by worker index; on a cluster,
+    /// its node's id). Unnamed workers are reported as `worker N`.
+    #[cfg_attr(not(feature = "transport"), allow(dead_code))]
+    pub(crate) fn set_peer_names(&mut self, names: Vec<String>) {
+        if let Some(tracker) = &mut self.progress_tracker {
+            tracker.set_peer_names(names);
+        }
+    }
+
+    /// Record this worker into `recorder`: the flight recorder (see
+    /// [`trace`](crate::progress::trace)).
+    #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
+    pub(crate) fn set_trace(&mut self, recorder: Option<Arc<crate::progress::trace::Recorder>>) {
+        self.trace.recorder = recorder;
+    }
+
+    /// This worker's flight recorder, if it records.
+    #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
+    #[cfg_attr(not(feature = "transport"), allow(dead_code))]
+    pub(crate) fn trace_recorder(&self) -> Option<Arc<crate::progress::trace::Recorder>> {
+        self.trace.recorder.clone()
+    }
+
+    /// The flight recorder: this run ends on `source`'s path.
+    #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
+    fn trace_ending(&mut self, source: crate::progress::trace::ExitSource) {
+        self.trace.exit = Some(source);
+    }
+
+    /// The flight recorder: the executor returns `Ok(ok)`, or fails with
+    /// `error` (`panicked`: an operator panic unwound out of it).
+    #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
+    fn trace_exit(&mut self, ok: Option<bool>, error: Option<&Error>, panicked: bool) {
+        use crate::progress::trace::{Ev, ExitSource, Kind, Note};
+        let tagged = self.trace.exit.take();
+        let Some(recorder) = &self.trace.recorder else {
+            return;
+        };
+        let (code, source) = match ok {
+            _ if panicked => (3, ExitSource::Panic),
+            Some(true) => (1, tagged.unwrap_or(ExitSource::Unknown)),
+            Some(false) => (0, tagged.unwrap_or(ExitSource::Unknown)),
+            None => (2, tagged.unwrap_or(ExitSource::Error)),
+        };
+        let sealed = self
+            .progress_tracker
+            .as_ref()
+            .is_some_and(ProgressTracker::is_sealed);
+        recorder.record(
+            Ev::new(Kind::Exit)
+                .a(code)
+                .b(source as usize)
+                .w(0, u64::from(sealed) | u64::from(self.draining) << 1),
+        );
+        if let Some(error) = error {
+            recorder.note(Note::ExitError, &error.to_string());
+        }
+        // A dump found in this run (a residual, records lost to a retired
+        // link) waits for the failure it explains.
+        recorder.fire_pending();
+    }
+
+    /// The flight recorder: a decision (`outcome`, see
+    /// `trace::decision`). A success, a residual and an S3 failure are
+    /// always recorded. A not-ready or shut-down decision is recorded only
+    /// once every hosted operator is shut down or exhausted (before that S2b
+    /// cannot hold), and only when its outcome, flags, lane states or view
+    /// changed since the last one recorded; the others are counted.
+    #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
+    fn trace_decision(&mut self, outcome: usize, all_exhausted: bool, uncollected: bool) {
+        use crate::progress::trace::{Ev, Kind, decision};
+        let Some(recorder) = self.trace.recorder.clone() else {
+            return;
+        };
+        let all_done = self.done.iter().all(|&d| d);
+        let (activity, lane_changes, sealed) =
+            self.progress_tracker
+                .as_ref()
+                .map_or((0, 0, false), |tracker| {
+                    (
+                        tracker.trace_activity(),
+                        tracker.trace_lane_changes(),
+                        tracker.is_sealed(),
+                    )
+                });
+        let key = (
+            outcome,
+            all_done,
+            all_exhausted,
+            uncollected,
+            sealed,
+            activity,
+            lane_changes,
+        );
+        let always = !matches!(outcome, decision::NOT_READY | decision::SHUT_DOWN);
+        if !always && (!(all_done || all_exhausted) || self.trace.last == Some(key)) {
+            self.trace.skipped += 1;
+            return;
+        }
+        self.trace.last = Some(key);
+        let skipped = std::mem::take(&mut self.trace.skipped);
+        let mut flags = 0;
+        for (on, flag) in [
+            (all_done, decision::ALL_DONE),
+            (all_exhausted, decision::ALL_EXHAUSTED),
+            (uncollected, decision::UNCOLLECTED),
+            (sealed, decision::SEALED),
+        ] {
+            if on {
+                flags |= flag;
+            }
+        }
+        let (mut stopped, mut commits) = (0, 0);
+        let mut counts = Vec::new();
+        let mut lanes = Vec::new();
+        match &self.progress_tracker {
+            Some(tracker) => {
+                for (on, flag) in [
+                    (tracker.is_completed(), decision::SCOPE_ZERO),
+                    (tracker.all_sealed(), decision::ALL_SEALED),
+                    (tracker.peer_lanes_final(), decision::LANES_FINAL),
+                ] {
+                    if on {
+                        flags |= flag;
+                    }
+                }
+                stopped = tracker.stopped_peers().len() as u64;
+                commits = tracker.trace_commits();
+                tracker.trace_nonzero(&mut |change| counts.push(change));
+                if always {
+                    lanes = tracker.trace_lanes();
+                }
+            }
+            None => flags |= decision::SCOPE_ZERO,
+        }
+        recorder.record(
+            Ev::new(Kind::Decision)
+                .a(outcome)
+                .b(counts.len())
+                .w(0, flags)
+                .w(1, activity)
+                .w(2, skipped)
+                .w(3, stopped)
+                .w(4, commits),
+        );
+        for change in &counts {
+            recorder.change(Kind::DecisionCount, change, 0, 0);
+        }
+        for (worker, batches, state) in lanes {
+            recorder.record(
+                Ev::new(Kind::DecisionLane)
+                    .a(usize::from(state.sealed) | usize::from(state.closed) << 1)
+                    .b(worker)
+                    .w(0, batches),
+            );
+        }
     }
 
     /// Attach cross-worker control broadcast sender and receiver.
@@ -893,6 +1219,7 @@ impl<T: Timestamp> DataflowExecutor<T> {
     /// # Panics
     ///
     /// Panics if the order length doesn't match the operator count.
+    #[cfg(test)]
     pub fn enable_fusion(&mut self, order: FusedActivationOrder) {
         // SAFETY: fused order is constructed from this executor's operators
         assert_eq!(
@@ -957,14 +1284,15 @@ impl<T: Timestamp> DataflowExecutor<T> {
     ///
     /// * `stages` — Stage metadata from `LogicalDataflow.stages()`. Each stage's
     ///   `operator_indices` contains logical graph indices that are mapped to
-    ///   physical executor positions via `index_to_pos`.
+    ///   physical executor positions via `index_to_pos`. A stage none of
+    ///   whose operators run on this worker gets no task.
     pub fn enable_stage_tasks(&mut self, stages: &[crate::dataflow::stage::StageInfo]) {
         let mut tasks = Vec::with_capacity(stages.len());
         let mut op_pos_to_task = vec![usize::MAX; self.operators.len()];
 
-        for (task_idx, stage) in stages.iter().enumerate() {
+        for stage in stages {
             // Map logical operator indices to physical positions, filtering
-            // any indices that don't exist in this executor (defensive).
+            // the operators that do not run on this worker.
             let positions: Vec<usize> = stage
                 .operator_indices
                 .iter()
@@ -978,8 +1306,12 @@ impl<T: Timestamp> DataflowExecutor<T> {
                     None
                 })
                 .collect();
+            if positions.is_empty() {
+                continue;
+            }
 
             // Record mapping from operator position → task index.
+            let task_idx = tasks.len();
             for &pos in &positions {
                 op_pos_to_task[pos] = task_idx;
             }
@@ -1008,11 +1340,13 @@ impl<T: Timestamp> DataflowExecutor<T> {
     }
 
     /// Whether stage-task scheduling is enabled.
+    #[cfg(test)]
     pub fn has_stage_tasks(&self) -> bool {
         !self.stage_tasks.is_empty()
     }
 
     /// Whether fused activation is enabled (either via fused_order or stage_tasks).
+    #[cfg(test)]
     pub fn is_fused(&self) -> bool {
         self.fused_order.is_some() || !self.stage_tasks.is_empty()
     }
@@ -1038,15 +1372,30 @@ impl<T: Timestamp> DataflowExecutor<T> {
 
         let dirty: Vec<usize> = tracker.propagate()?.to_vec();
 
-        // Collect frontier updates for dirty operators before releasing tracker borrow.
-        let frontier_updates: Vec<(usize, _)> = dirty
+        // Collect frontier updates for dirty operators before releasing
+        // tracker borrow. Each operator's inputs are counted by one progress
+        // scope (the root, or the loop body it is in), so its frontiers come
+        // type-erased, in that scope's time.
+        #[allow(clippy::type_complexity)]
+        let frontier_updates: Vec<(
+            usize,
+            Box<dyn std::any::Any + Send>,
+            Vec<Box<dyn std::any::Any + Send>>,
+            Option<String>,
+        )> = dirty
             .iter()
             .filter_map(|&op_idx| {
                 if op_idx < self.index_to_pos.len() {
                     let pos = self.index_to_pos[op_idx];
                     if pos != usize::MAX && pos < self.operators.len() {
-                        let frontier = tracker.operator_input_frontier_meet(op_idx);
-                        return Some((pos, frontier));
+                        let meet = tracker.input_meet_any(op_idx)?;
+                        let ports = tracker.input_frontiers_any(op_idx).unwrap_or_default();
+                        let debug = self
+                            .config
+                            .frontier_timeline
+                            .then(|| tracker.input_debug(op_idx))
+                            .flatten();
+                        return Some((pos, meet, ports, debug));
                     }
                 }
                 None
@@ -1055,20 +1404,22 @@ impl<T: Timestamp> DataflowExecutor<T> {
 
         // Apply frontier updates to:
         // 1. Executor-owned notificators (legacy path, for operators that don't
-        //    override update_input_frontier — i.e., regular unary/binary operators).
-        // 2. The operators themselves (for notify-capable operators that manage
-        //    their own internal notificator). The default implementation is a no-op,
-        //    so this is safe to call on all operators.
-        for (pos, frontier) in &frontier_updates {
-            // Legacy path: executor-owned notificator
-            if *pos < self.notificators.len() {
-                if let Some(notificator) = &mut self.notificators[*pos] {
-                    notificator.update_frontier(frontier);
+        //    override update_input_frontier; root-scope operators only).
+        // 2. The operators themselves: every input port's frontier, and the
+        //    meet for operator-owned notificators (the operator downcasts the
+        //    `&dyn Any` to its own time).
+        for (pos, meet, ports, _) in &frontier_updates {
+            if let Some(frontier) = meet.downcast_ref::<Antichain<T>>() {
+                if *pos < self.notificators.len() {
+                    if let Some(notificator) = &mut self.notificators[*pos] {
+                        notificator.update_frontier(frontier);
+                    }
                 }
             }
-            // New path: operator-owned notificator (WiredUnaryNotifyOperator etc.)
-            // The operator downcasts &dyn Any to &Antichain<T> internally.
-            self.operators[*pos].update_input_frontier(frontier);
+            for (port, port_frontier) in ports.iter().enumerate() {
+                self.operators[*pos].update_port_frontier(port, port_frontier.as_ref());
+            }
+            self.operators[*pos].update_input_frontier(meet.as_ref());
         }
 
         // Record frontier events for dirty operators when frontier timeline is enabled.
@@ -1076,8 +1427,11 @@ impl<T: Timestamp> DataflowExecutor<T> {
         // be marked for output-frontier-only changes).
         if self.config.frontier_timeline {
             if let Some(ref tc) = self.timeline_collector {
-                for &(pos, ref frontier) in &frontier_updates {
-                    let s = format!("{:?}", frontier);
+                for (pos, _, _, debug) in &frontier_updates {
+                    let pos = *pos;
+                    let Some(s) = debug.clone() else {
+                        continue;
+                    };
                     if pos < self.last_recorded_frontiers.len()
                         && self.last_recorded_frontiers[pos] != s
                     {
@@ -1163,23 +1517,140 @@ impl<T: Timestamp> DataflowExecutor<T> {
             }
         }
 
-        // Update registered probes with current frontiers.
-        if !self.probes.is_empty() {
-            let tracker = self.progress_tracker.as_ref().ok_or_else(|| {
-                Error::Dataflow(DataflowError::InvalidGraph(
-                    "progress tracker missing while probes are registered".into(),
-                ))
-            })?;
-            for (i, (op_idx, probe)) in self.probes.iter().enumerate() {
-                let frontier = tracker.operator_input_frontier_meet(*op_idx);
-                probe.update_frontier(&frontier);
-                if let Some(notifier) = self.probe_notifiers.get(i) {
-                    notifier.notify(&frontier);
+        Ok(activated)
+    }
+
+    /// The decision module: the only place that shuts operators down (S2a)
+    /// and the only place that reports this worker's success (S2b). Runs
+    /// right after a commit ([`propagate_progress`](Self::propagate_progress)),
+    /// so it only ever acts on committed state (R26).
+    ///
+    /// - **S2a:** an operator shuts down once every input frontier is empty
+    ///   in this worker's view and it holds nothing (no capability, nothing
+    ///   left to hand over). It then closes its outputs.
+    /// - **S2b:** the worker succeeds once every hosted operator is shut down
+    ///   and every count in its scope is exactly zero.
+    ///
+    /// An operator's own `Done` or exhaustion is only a hint. Without a
+    /// progress tracker (unit tests of the executor), an exhausted operator
+    /// shuts down and the worker succeeds once all have.
+    fn decide(&mut self) -> Result<Decision> {
+        let mut shut_down = false;
+        for pos in 0..self.operators.len() {
+            if self.done[pos] || !self.operators[pos].can_shut_down() {
+                continue;
+            }
+            let ready = match &self.progress_tracker {
+                Some(tracker) => tracker.inputs_empty(self.operators[pos].index()),
+                None => self.operators[pos].exhausted(),
+            };
+            if ready {
+                self.operators[pos].shut_down();
+                self.done[pos] = true;
+                self.async_waiting[pos] = false;
+                self.propagate_completion(pos);
+                shut_down = true;
+                traced! {
+                    if let Some(recorder) = &self.trace.recorder {
+                        recorder.record(
+                            crate::progress::trace::Ev::new(crate::progress::trace::Kind::ShutDown)
+                                .b(self.operators[pos].index()),
+                        );
+                    }
                 }
             }
         }
 
-        Ok(activated)
+        // Seal: once every hosted operator is shut down or exhausted (R39),
+        // this worker can produce no further progress update; its last
+        // commit was just sent, and the seal follows it. Exhaustion is read
+        // after the commit, so a release made since (a `Retained` dropped on
+        // another thread) may still be uncollected: the seal then waits for
+        // the next commit, which carries it.
+        let all_exhausted =
+            (0..self.operators.len()).all(|pos| self.done[pos] || self.operators[pos].exhausted());
+        #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
+        let mut uncollected = false;
+        if let Some(tracker) = &mut self.progress_tracker {
+            if all_exhausted && !tracker.is_sealed() {
+                if tracker.uncollected() {
+                    shut_down = true;
+                    traced! {
+                        uncollected = true;
+                    }
+                } else {
+                    tracker.seal();
+                }
+            }
+        }
+
+        let all_done = self.done.iter().all(|&d| d);
+        let scope_zero = self
+            .progress_tracker
+            .as_ref()
+            .is_none_or(ProgressTracker::is_completed);
+        if !all_done || !scope_zero {
+            // Once every worker's seal is applied (its own included), no
+            // further progress update can arrive: a non-zero raw count in
+            // this worker's scope is an accounting bug, never a wait.
+            if let Some(tracker) = &self.progress_tracker {
+                if !scope_zero && tracker.all_sealed() {
+                    let mut residual = tracker.scope_residual();
+                    residual.sort();
+                    let more = residual.len().saturating_sub(16);
+                    residual.truncate(16);
+                    if more > 0 {
+                        residual.push(format!("... and {more} more"));
+                    }
+                    let error = Error::Progress(ProgressError::Residual {
+                        residual: format!("worker {}: {}", self.worker_index, residual.join(", ")),
+                    });
+                    traced! {
+                        use crate::progress::trace::{ExitSource, Trigger, decision};
+                        self.trace_decision(decision::RESIDUAL, all_exhausted, uncollected);
+                        self.trace_ending(ExitSource::Residual);
+                        if let Some(recorder) = &self.trace.recorder {
+                            recorder.defer(Trigger::Residual, &error.to_string());
+                        }
+                    }
+                    return Err(error);
+                }
+            }
+            traced! {
+                self.trace_decision(
+                    if shut_down {
+                        crate::progress::trace::decision::SHUT_DOWN
+                    } else {
+                        crate::progress::trace::decision::NOT_READY
+                    },
+                    all_exhausted,
+                    uncollected,
+                );
+            }
+            return Ok(if shut_down {
+                Decision::ShutDown
+            } else {
+                Decision::NotReady
+            });
+        }
+        // S3: nothing may have reached a shut-down operator.
+        let worker_index = self.worker_index;
+        let checked = self.operators.iter_mut().try_for_each(|op| {
+            let name = op.name().to_string();
+            op.check_after_shutdown()
+                .map_err(|e| e.with_operator_context(name, worker_index))
+        });
+        traced! {
+            use crate::progress::trace::{ExitSource, decision};
+            if checked.is_err() {
+                self.trace_decision(decision::S3_FAILED, all_exhausted, uncollected);
+                self.trace_ending(ExitSource::S3);
+            } else {
+                self.trace_decision(decision::SUCCEEDED, all_exhausted, uncollected);
+            }
+        }
+        checked?;
+        Ok(Decision::Succeeded)
     }
 
     /// Run the dataflow to completion or cancellation using a simple single-threaded
@@ -1192,12 +1663,25 @@ impl<T: Timestamp> DataflowExecutor<T> {
     /// but not all operators are done — e.g., waiting for external input).
     /// Returns `Err(Error::Cancelled { .. })` if the cancellation token fires.
     /// Returns `Err(...)` if any operator produces an error.
+    ///
+    /// Only `SimpleRuntime` (the `test-utils` feature) and tests drive an
+    /// executor this way.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn run(&mut self) -> Result<bool> {
-        let result = self.run_loop();
+        #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
+        let _trace = crate::progress::trace::enter(&self.trace.recorder);
+        // With catch_panics disabled an operator panic propagates to the
+        // caller unchanged (minus the executor's internal operator tag).
+        let result =
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run_loop())) {
+                Ok(result) => result,
+                Err(payload) => std::panic::resume_unwind(original_panic_payload(payload)),
+            };
         self.update_wall_time_metric();
         result
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
     fn run_loop(&mut self) -> Result<bool> {
         loop {
             match self.run_one_sweep()? {
@@ -1262,29 +1746,22 @@ impl<T: Timestamp> DataflowExecutor<T> {
     ///
     /// This is the original scheduling strategy. Each operator is independently
     /// scheduled; data flowing from op A to op B requires multiple sweeps.
+    ///
+    /// Every sweep considers every operator that is not done, as the fused
+    /// and stage-task paths do: data arriving on a channel wakes the worker
+    /// but does not enqueue the channel's consumer. Enqueueing only when the
+    /// queue was empty let an operator blocked on a full channel re-queue
+    /// itself every sweep while the consumer that would drain that channel,
+    /// idle when last run, never ran again (a livelock).
     fn run_unfused_activation(&mut self) -> Result<bool> {
-        // If the ready queue is empty, re-populate with non-done operators.
-        // Also enqueue any operators waiting for async task completion —
-        // a wake notification means their results may be ready to collect.
+        for pos in 0..self.operators.len() {
+            if !self.done[pos] && !self.in_queue[pos] {
+                self.ready_queue.push_back(pos);
+                self.in_queue[pos] = true;
+            }
+        }
         if self.ready_queue.is_empty() {
-            for pos in 0..self.operators.len() {
-                if !self.done[pos] {
-                    self.ready_queue.push_back(pos);
-                    self.in_queue[pos] = true;
-                }
-            }
-            if self.ready_queue.is_empty() {
-                return Ok(false);
-            }
-        } else {
-            // Queue not empty, but async-waiting operators may need activation
-            // after a wake notification. Enqueue them if not already queued.
-            for pos in 0..self.async_waiting.len() {
-                if self.async_waiting[pos] && !self.in_queue[pos] && !self.done[pos] {
-                    self.ready_queue.push_back(pos);
-                    self.in_queue[pos] = true;
-                }
-            }
+            return Ok(false);
         }
 
         let mut any_progress = false;
@@ -1320,10 +1797,10 @@ impl<T: Timestamp> DataflowExecutor<T> {
                     self.async_waiting[pos] = false;
                 }
                 ActivationOutcome::WaitingForAsync => {
-                    // Don't re-queue immediately — wake_handle.notify() will
-                    // wake the executor when a task completes. The per-operator
-                    // async_waiting flag prevents premature quiescence and
-                    // ensures re-enqueue on the next sweep.
+                    // Don't re-queue immediately: wake_handle.notify() wakes
+                    // the executor when a task completes, and the next sweep
+                    // enqueues every live operator. The per-operator
+                    // async_waiting flag prevents premature quiescence.
                     self.async_waiting[pos] = true;
                 }
                 ActivationOutcome::BlockedOnBackpressure => {
@@ -1349,8 +1826,10 @@ impl<T: Timestamp> DataflowExecutor<T> {
     /// When an upstream operator produces output, its downstream is activated
     /// immediately in the same sweep — no re-scheduling round-trip needed.
     ///
-    /// Budget limits only *productive* activations (MadeProgress, BlockedOnBackpressure,
-    /// Done). Idle activations are free — they represent operators with no input.
+    /// Budget limits only *productive* activations (MadeProgress, Done). Idle
+    /// activations are free: they are operators with no input. Blocked
+    /// activations (BlockedOnBackpressure) are also free, and they don't start
+    /// another pass on their own. See [`FusedStageTask::activate`] for why.
     fn run_fused_activation(&mut self) -> Result<bool> {
         // Clear queue state at the start — fused mode ignores the ready_queue
         // but propagate_progress() uses in_queue to gate enqueuing. Keep state
@@ -1379,8 +1858,13 @@ impl<T: Timestamp> DataflowExecutor<T> {
         // Multi-pass: keep iterating until no operator makes progress or budget exhausted.
         // This ensures that when op[i] pushes data, op[i+1..] can consume it in the same sweep.
         let mut made_progress_this_pass = true;
+        let mut first_pass = true;
         while made_progress_this_pass {
             made_progress_this_pass = false;
+            if !first_pass && sweep_should_stop(&self.cancel, self.draining, self.drain_deadline) {
+                break;
+            }
+            first_pass = false;
 
             for &pos in &positions {
                 if self.done[pos] {
@@ -1406,9 +1890,7 @@ impl<T: Timestamp> DataflowExecutor<T> {
                         self.async_waiting[pos] = true;
                     }
                     ActivationOutcome::BlockedOnBackpressure => {
-                        productive_activations += 1;
                         any_progress = true;
-                        made_progress_this_pass = true;
                     }
                     ActivationOutcome::Done => {
                         productive_activations += 1;
@@ -1427,9 +1909,15 @@ impl<T: Timestamp> DataflowExecutor<T> {
     /// Stage-task activation: process stage tasks from the ready queue.
     ///
     /// Each task runs its operators in fused topological order (multi-pass).
-    /// All non-done tasks are activated every sweep (matching old fused semantics
-    /// where all operators are considered each sweep). This prevents downstream
-    /// starvation when an upstream stage keeps producing data.
+    /// Every sweep queues all non-done tasks (matching the old fused semantics,
+    /// where every operator is considered each sweep), so downstream stages
+    /// still run while an upstream stage keeps producing data.
+    ///
+    /// The sweep shares one activation budget across all tasks. If the budget
+    /// runs out before every task has run, the next sweep starts with the
+    /// first task that was skipped (see `stage_task_cursor`). Every non-done
+    /// task therefore runs within a bounded number of sweeps, even if a task
+    /// ahead of it keeps using up the whole budget.
     fn run_stage_task_activation(&mut self) -> Result<bool> {
         // Always repopulate with all non-done tasks at the start of each sweep.
         // This ensures downstream stages are activated even when upstream stages
@@ -1438,7 +1926,15 @@ impl<T: Timestamp> DataflowExecutor<T> {
         for flag in self.task_in_queue.iter_mut() {
             *flag = false;
         }
-        for (task_idx, task) in self.stage_tasks.iter().enumerate() {
+        let num_tasks = self.stage_tasks.len();
+        let start = if self.stage_task_cursor < num_tasks {
+            self.stage_task_cursor
+        } else {
+            0
+        };
+        self.stage_task_cursor = 0;
+        for task_idx in (start..num_tasks).chain(0..start) {
+            let task = &self.stage_tasks[task_idx];
             if !task.operator_positions.is_empty() && !task.is_done(&self.done) {
                 self.ready_queue.push_back(task_idx);
                 self.task_in_queue[task_idx] = true;
@@ -1452,6 +1948,9 @@ impl<T: Timestamp> DataflowExecutor<T> {
         let budget = self.config.max_activations_per_step;
         let mut total_productive = 0usize;
         let batch_size = self.ready_queue.len();
+        let (cancel, draining, drain_deadline) = (&self.cancel, self.draining, self.drain_deadline);
+        let should_stop = || sweep_should_stop(cancel, draining, drain_deadline);
+        let mut tasks_run = 0usize;
 
         for _ in 0..batch_size {
             let Some(task_idx) = self.ready_queue.pop_front() else {
@@ -1464,10 +1963,20 @@ impl<T: Timestamp> DataflowExecutor<T> {
             }
 
             let remaining_budget = budget.saturating_sub(total_productive);
-            if remaining_budget == 0 {
-                // Budget exhausted — stop processing more tasks this sweep.
+            // A task that runs after others in this sweep needs enough budget
+            // for one full pass over its operators. Otherwise its last
+            // operators could be cut off every sweep by the tasks ahead of it.
+            let too_little_left = total_productive > 0
+                && remaining_budget < self.stage_tasks[task_idx].live_operator_count(&self.done);
+            if remaining_budget == 0 || too_little_left || (tasks_run > 0 && should_stop()) {
+                // Skip the remaining tasks this sweep, and start the next
+                // sweep with this one so it can't be starved.
+                self.ready_queue.push_front(task_idx);
+                self.task_in_queue[task_idx] = true;
+                self.stage_task_cursor = task_idx;
                 break;
             }
+            tasks_run += 1;
 
             let (progress, productive, async_positions) = self.stage_tasks[task_idx].activate(
                 &mut self.operators,
@@ -1478,6 +1987,7 @@ impl<T: Timestamp> DataflowExecutor<T> {
                 self.config.catch_panics,
                 &self.op_collectors,
                 self.timeline_collector.as_deref(),
+                &should_stop,
             )?;
 
             total_productive += productive;
@@ -1514,7 +2024,33 @@ impl<T: Timestamp> DataflowExecutor<T> {
             None
         };
 
-        let outcome = self.run_one_sweep_inner()?;
+        let outcome = self.run_one_sweep_inner();
+
+        // The flight recorder: how this run ends, before the checker's
+        // report of it (which may dump).
+        traced! {
+            match &outcome {
+                Ok(SweepOutcome::Completed) => self.trace_exit(Some(true), None, false),
+                Ok(SweepOutcome::Quiescent) => self.trace_exit(Some(false), None, false),
+                Err(error) => self.trace_exit(None, Some(error), false),
+                Ok(_) => {}
+            }
+        }
+
+        // Tell the progress checker how this worker ended.
+        #[cfg(any(debug_assertions, feature = "progress-check"))]
+        if let Some(tracker) = &mut self.progress_tracker {
+            match &outcome {
+                Ok(SweepOutcome::Completed) => tracker.check_finish(true, true),
+                Ok(SweepOutcome::Quiescent) | Err(_) => tracker.check_finish(false, true),
+                _ => {}
+            }
+        }
+        let outcome = outcome?;
+
+        if matches!(outcome, SweepOutcome::Completed) {
+            self.finish_probes();
+        }
 
         // Record scheduling overhead = total sweep time - operator activation time.
         // Operator time is already accumulated via record_activation() inside the
@@ -1532,38 +2068,70 @@ impl<T: Timestamp> DataflowExecutor<T> {
         // This is checked BEFORE the cancellation check so that control
         // signals are consumed even when cancellation is already in flight.
         if let Some(ref mut rx) = self.control_receiver {
-            // Signals are drained; currently the executor doesn't act on
-            // individual signals beyond what the CancellationToken provides.
-            // Future extensions (LimitReached handling, etc.) hook here.
-            let _signals = rx.try_recv();
+            let signals = rx.try_recv();
+            if signals
+                .iter()
+                .any(|signal| matches!(signal, WorkerControl::WorkerError { .. }))
+            {
+                // A sibling failed, so this computation can no longer succeed:
+                // a drain (current or future) must stop at once. An expired
+                // deadline makes a later drain entry stop on its first check.
+                self.drain_deadline = Some(Instant::now());
+            }
         }
 
         // Check cancellation — either enter drain mode or return error.
         if self.cancel.is_cancelled() {
-            if self.draining {
-                // Already draining — check if deadline expired.
-                if let Some(deadline) = self.drain_deadline {
-                    if Instant::now() >= deadline {
-                        // Drain timed out — propagate the cancellation error.
-                        self.cancel.check()?;
+            if !self.draining {
+                // Drain is a graceful-stop mechanism: failure-driven
+                // cancellation (a sibling's error, a lost peer) stops at once.
+                let failed = self
+                    .cancel
+                    .reason()
+                    .is_some_and(|reason| reason.is_failure());
+                match self.config.drain_timeout {
+                    Some(timeout) if !failed => {
+                        self.draining = true;
+                        let deadline = Instant::now() + timeout;
+                        self.drain_deadline =
+                            Some(self.drain_deadline.map_or(deadline, |d| d.min(deadline)));
+                        // Stop accepting external input; data already accepted
+                        // keeps flowing. Sources then finish on their own,
+                        // releasing their capabilities.
+                        for op in &mut self.operators {
+                            op.close_external_input();
+                        }
+                    }
+                    _ => {
+                        traced! {
+                            self.trace.exit = Some(crate::progress::trace::ExitSource::Cancelled);
+                        }
+                        self.cancel.check()?
                     }
                 }
-            } else if let Some(timeout) = self.config.drain_timeout {
-                // Enter drain mode: set deadline. Instead of zeroing the
-                // external_inputs_open counter (which would race with
-                // ChannelSourceOperator::close_inputs() calling fetch_sub),
-                // we skip the external-inputs-open check when draining.
-                self.draining = true;
-                self.drain_deadline = Some(Instant::now() + timeout);
-            } else {
-                // No drain configured — immediate cancellation.
+            }
+            if self.draining {
+                // A failure arrived after the requested stop (a peer's
+                // forwarded failure, a lost link): the drain cannot complete.
+                if let Some(reason) = self.cancel.escalation() {
+                    traced! {
+                        self.trace.exit = Some(crate::progress::trace::ExitSource::Escalation);
+                    }
+                    return Err(crate::error::Error::Cancelled {
+                        reason: Some(reason),
+                    });
+                }
+            }
+            if self
+                .drain_deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
+            {
+                // Drain timed out (or was aborted) — propagate the cancellation.
+                traced! {
+                    self.trace.exit = Some(crate::progress::trace::ExitSource::DrainDeadline);
+                }
                 self.cancel.check()?;
             }
-        }
-
-        // If all operators are done, we're finished.
-        if self.done.iter().all(|&d| d) {
-            return Ok(SweepOutcome::Completed);
         }
 
         // Activate operators — stage-task, fused, or unfused path.
@@ -1581,88 +2149,94 @@ impl<T: Timestamp> DataflowExecutor<T> {
             self.consecutive_idle += 1;
         }
 
-        // After each batch, propagate progress and enqueue dirty operators.
+        // Commit: drain every hosted ledger and capability reporter, apply
+        // the batch to this worker's view, send it to every peer and absorb
+        // theirs. Then enqueue the operators whose frontiers changed.
         if self.propagate_progress()? {
             self.consecutive_idle = 0;
         }
 
-        if self.consecutive_idle >= self.config.max_idle_sweeps {
-            // If any operators have in-flight async tasks, don't declare
-            // quiescence — results will arrive and trigger a wake notification.
-            if self.async_waiting.iter().any(|&w| w) {
-                self.consecutive_idle = 0;
-                return Ok(SweepOutcome::WaitingForInput);
-            }
-
-            // Check if external inputs are still open — if so, don't
-            // declare quiescence, but signal the caller to wait.
-            // During drain mode, we ignore external inputs (they should
-            // close naturally; we don't want to wait for them).
-            if !self.draining
-                && self
-                    .external_inputs_open
-                    .load(std::sync::atomic::Ordering::SeqCst)
-                    > 0
-            {
-                self.consecutive_idle = 0;
-                return Ok(SweepOutcome::WaitingForInput);
-            }
-
-            if let Some(ref tracker) = self.progress_tracker {
-                // If the tracker reports completion AND we've heard from all
-                // peers AND no peer progress is pending, force-close any
-                // remaining operators (feedback cycles that quiesced).
-                if tracker.is_completed()
-                    && !tracker.has_pending_peer_progress()?
-                    && tracker.all_peers_synced()
-                {
-                    for pos in 0..self.operators.len() {
-                        if !self.done[pos] {
-                            self.operators[pos].close_inputs();
-                            self.done[pos] = true;
-                        }
-                    }
-                    return Ok(SweepOutcome::Completed);
-                }
-
-                // Any of these conditions means the global dataflow is still
-                // active and we should wait rather than declare quiescence:
-                // - Tracker not completed: outstanding capabilities somewhere
-                // - Peers not synced: initial caps still in transit
-                // - Pending peer progress: buffered updates not yet absorbed
-                //
-                // During drain mode, we don't wait — the drain deadline
-                // controls when to give up, not the progress tracker.
-                if !self.draining
-                    && (!tracker.is_completed()
-                        || !tracker.all_peers_synced()
-                        || tracker.has_pending_peer_progress()?)
-                {
-                    self.consecutive_idle = 0;
-                    return Ok(SweepOutcome::WaitingForInput);
-                }
-            }
-
-            // Quiescent — no operator made progress.
-            // During drain mode, quiescence means all in-flight data has been
-            // processed — treat this as successful completion, BUT only if the
-            // progress tracker agrees (if present). If the tracker shows
-            // outstanding capabilities, the dataflow isn't truly done — keep
-            // draining until the deadline.
-            if self.draining {
-                let tracker_active = self
-                    .progress_tracker
-                    .as_ref()
-                    .is_some_and(|t| !t.is_completed());
-                if tracker_active {
-                    // Dataflow still has outstanding capabilities but no progress.
-                    // Return Idle to let the drain deadline check fire next sweep.
-                    // In sync mode, run_loop adds a brief sleep to avoid spin-busy.
-                    // In async mode, Idle respects poll budget and self-wakes.
-                    self.consecutive_idle = 0;
-                    return Ok(SweepOutcome::Idle);
+        // Only now, on committed state, decide.
+        match self.decide()? {
+            Decision::Succeeded => {
+                traced! {
+                    self.trace.exit = Some(crate::progress::trace::ExitSource::S2b);
                 }
                 return Ok(SweepOutcome::Completed);
+            }
+            Decision::ShutDown => self.consecutive_idle = 0,
+            Decision::NotReady => {}
+        }
+
+        // `max_idle_sweeps` only decides when to park.
+        if self.consecutive_idle >= self.config.max_idle_sweeps {
+            self.consecutive_idle = 0;
+            if self.draining {
+                // R48: a peer stopped (its lane closed without a seal) and no
+                // further progress update can arrive, while nothing here can
+                // run and this worker's view still holds work: the drain needs
+                // what the stopped peer never released, so it fails now
+                // rather than at the drain deadline. Once that has held for a
+                // short grace with the view unchanged: records the peer sent
+                // before it stopped may still be arriving.
+                if let Some(tracker) = &mut self.progress_tracker {
+                    let stopped = tracker.stopped_peers();
+                    let waiting = !stopped.is_empty()
+                        && tracker.peer_lanes_final()
+                        && !tracker.is_completed()
+                        && !self.async_waiting.iter().any(|&w| w);
+                    if !waiting {
+                        tracker.not_stopped();
+                    } else if tracker.stopped_and_quiet(self.config.stopped_peer_grace) {
+                        // A failure forwarded during this sweep explains
+                        // the stop better.
+                        if let Some(reason) = self.cancel.escalation() {
+                            traced! {
+                                self.trace.exit =
+                                    Some(crate::progress::trace::ExitSource::Escalation);
+                            }
+                            return Err(Error::Cancelled {
+                                reason: Some(reason),
+                            });
+                        }
+                        let mut peers: Vec<String> =
+                            stopped.iter().map(|&w| tracker.peer_name(w)).collect();
+                        peers.dedup();
+                        traced! {
+                            self.trace.exit = Some(crate::progress::trace::ExitSource::StoppedPeer);
+                        }
+                        return Err(Error::Cancelled {
+                            reason: Some(crate::cancellation::CancellationReason::NetworkError {
+                                detail: format!(
+                                    "peer {} stopped before finishing its part of the cancelled \
+                                     dataflow, which the drain needs",
+                                    peers.join(", ")
+                                ),
+                            }),
+                        });
+                    }
+                }
+                // Keep sweeping (and exchanging progress) until the worker
+                // succeeds or the drain deadline fails the run (M12).
+                return Ok(SweepOutcome::Idle);
+            }
+            // Something can still wake this worker: an async task, an
+            // external input, or a peer's progress.
+            let external_open = self
+                .external_inputs_open
+                .load(std::sync::atomic::Ordering::SeqCst)
+                > 0;
+            let has_peers = self
+                .progress_tracker
+                .as_ref()
+                .is_some_and(ProgressTracker::has_peers);
+            if self.async_waiting.iter().any(|&w| w) || external_open || has_peers {
+                return Ok(SweepOutcome::WaitingForInput);
+            }
+            // A single worker with nothing that can wake it: it cannot make
+            // progress any more.
+            traced! {
+                self.trace.exit = Some(crate::progress::trace::ExitSource::Quiescent);
             }
             return Ok(SweepOutcome::Quiescent);
         }
@@ -1703,6 +2277,15 @@ impl<T: Timestamp> DataflowExecutor<T> {
     /// Returns `Poll::Ready(Ok(true))` on completion, `Poll::Ready(Ok(false))`
     /// on quiescence, or `Poll::Ready(Err(...))` on error/cancellation.
     pub fn poll_run(&mut self, cx: &mut Context<'_>) -> Poll<Result<bool>> {
+        // Every event this worker records while it runs goes to its ring
+        // (only for this synchronous call: never across an `.await`).
+        #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
+        let _trace = crate::progress::trace::enter(&self.trace.recorder);
+        self.poll_sweeps(cx)
+    }
+
+    /// [`poll_run`](Self::poll_run)'s sweeps.
+    fn poll_sweeps(&mut self, cx: &mut Context<'_>) -> Poll<Result<bool>> {
         let budget = self.config.max_sweeps_per_poll;
         let mut sweeps_this_poll: usize = 0;
 
@@ -1811,17 +2394,14 @@ impl<T: Timestamp> DataflowExecutor<T> {
         }
     }
 
-    /// Get the number of operators.
-    pub fn operator_count(&self) -> usize {
-        self.operators.len()
-    }
-
     /// Check if all operators have completed.
+    #[cfg(test)]
     pub fn is_complete(&self) -> bool {
         self.done.iter().all(|&d| d)
     }
 
     /// Get the number of completed operators.
+    #[cfg(test)]
     pub fn completed_count(&self) -> usize {
         self.done.iter().filter(|&&d| d).count()
     }
@@ -1831,6 +2411,7 @@ impl<T: Timestamp> DataflowExecutor<T> {
     ///
     /// The notification will fire once the input frontier meets (across all ports)
     /// advances past `time`.
+    #[cfg(test)]
     pub fn notify_at(&mut self, pos: usize, time: T) {
         if let Some(Some(notificator)) = self.notificators.get_mut(pos) {
             notificator.notify_at(time);
@@ -1840,6 +2421,7 @@ impl<T: Timestamp> DataflowExecutor<T> {
     /// Drain ready notifications for the operator at the given position.
     ///
     /// Returns an iterator of timestamps whose frontier has advanced past.
+    #[cfg(test)]
     pub fn drain_notifications(&mut self, pos: usize) -> Vec<T> {
         if let Some(Some(notificator)) = self.notificators.get_mut(pos) {
             let mut times = Vec::new();
@@ -1865,10 +2447,40 @@ impl<T: Timestamp> DataflowExecutor<T> {
 impl<T: Timestamp> Future for DataflowExecutor<T> {
     type Output = Result<bool>;
 
+    /// Drives [`poll_run`](DataflowExecutor::poll_run).
+    ///
+    /// An operator panic that unwinds out of a sweep (`catch_panics == false`)
+    /// is contained here: the executor stops, siblings are told via the
+    /// control broadcast, and the future resolves to [`Error::OperatorPanic`].
+    /// The caller must not poll again; dropping the executor releases every
+    /// channel endpoint it owns.
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         // SAFETY: DataflowExecutor is Unpin (no self-referential fields).
         let this = self.get_mut();
-        this.poll_run(cx)
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| this.poll_run(cx))) {
+            Ok(poll) => poll,
+            Err(payload) => {
+                this.wake_handle.clear_waker();
+                let error = operator_panic_error(payload, Some(this.worker_index));
+                traced! {
+                    this.trace_exit(None, Some(&error), true);
+                }
+                if let (Some(ctrl), Error::OperatorPanic { operator, .. }) =
+                    (this.control_sender.as_ref(), &error)
+                {
+                    ctrl.broadcast_error(operator.clone(), error.to_string());
+                }
+                Poll::Ready(Err(error))
+            }
+        }
+    }
+}
+
+impl<T: Timestamp> Drop for DataflowExecutor<T> {
+    fn drop(&mut self) {
+        // Break the WakeHandle → Waker → task reference chain even when the
+        // executor is torn down without completing (panic or runtime abort).
+        self.wake_handle.clear_waker();
     }
 }
 
@@ -1902,8 +2514,6 @@ mod tests {
                 cancel: CancellationToken::new(),
                 progress_tracker: None,
                 notificators: Vec::new(),
-                probes: Vec::new(),
-                probe_notifiers: Vec::new(),
                 external_inputs_open: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 wake_handle: WakeHandle::new(),
                 consecutive_idle: 0,
@@ -1915,6 +2525,7 @@ mod tests {
                 stage_tasks: Vec::new(),
                 op_pos_to_task: Vec::new(),
                 task_in_queue: Vec::new(),
+                stage_task_cursor: 0,
                 successors_by_pos: Vec::new(),
                 predecessors_by_pos: Vec::new(),
                 dataflow_metrics: None,
@@ -1925,6 +2536,8 @@ mod tests {
                 _phantom: PhantomData,
                 draining: false,
                 drain_deadline: None,
+                #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
+                trace: ExecutorTrace::default(),
             }
         }
     }
@@ -1965,10 +2578,6 @@ mod tests {
         fn stage_id(&self) -> crate::dataflow::stage::StageId {
             self.stage_id
         }
-
-        fn close_inputs(&mut self) {
-            self.remaining = 0;
-        }
     }
 
     /// An operator that always returns Idle — never makes progress, never finishes.
@@ -2002,10 +2611,6 @@ mod tests {
         fn stage_id(&self) -> crate::dataflow::stage::StageId {
             self.stage_id
         }
-
-        fn close_inputs(&mut self) {
-            self.closed = true;
-        }
     }
 
     #[test]
@@ -2025,8 +2630,6 @@ mod tests {
             cancel: CancellationToken::new(),
             progress_tracker: None,
             notificators: Vec::new(),
-            probes: Vec::new(),
-            probe_notifiers: Vec::new(),
             external_inputs_open: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wake_handle: WakeHandle::new(),
             consecutive_idle: 0,
@@ -2038,6 +2641,7 @@ mod tests {
             stage_tasks: Vec::new(),
             op_pos_to_task: Vec::new(),
             task_in_queue: Vec::new(),
+            stage_task_cursor: 0,
             successors_by_pos: Vec::new(),
             predecessors_by_pos: Vec::new(),
             dataflow_metrics: None,
@@ -2048,6 +2652,8 @@ mod tests {
             _phantom: PhantomData,
             draining: false,
             drain_deadline: None,
+            #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
+            trace: ExecutorTrace::default(),
         };
 
         let result = executor.run();
@@ -2075,8 +2681,6 @@ mod tests {
             cancel,
             progress_tracker: None,
             notificators: Vec::new(),
-            probes: Vec::new(),
-            probe_notifiers: Vec::new(),
             external_inputs_open: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wake_handle: WakeHandle::new(),
             consecutive_idle: 0,
@@ -2088,6 +2692,7 @@ mod tests {
             stage_tasks: Vec::new(),
             op_pos_to_task: Vec::new(),
             task_in_queue: Vec::new(),
+            stage_task_cursor: 0,
             successors_by_pos: Vec::new(),
             predecessors_by_pos: Vec::new(),
             dataflow_metrics: None,
@@ -2098,6 +2703,8 @@ mod tests {
             _phantom: PhantomData,
             draining: false,
             drain_deadline: None,
+            #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
+            trace: ExecutorTrace::default(),
         };
 
         let result = executor.run();
@@ -2129,8 +2736,6 @@ mod tests {
             cancel: CancellationToken::new(),
             progress_tracker: None,
             notificators: Vec::new(),
-            probes: Vec::new(),
-            probe_notifiers: Vec::new(),
             external_inputs_open: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wake_handle: WakeHandle::new(),
             consecutive_idle: 0,
@@ -2142,6 +2747,7 @@ mod tests {
             stage_tasks: Vec::new(),
             op_pos_to_task: Vec::new(),
             task_in_queue: Vec::new(),
+            stage_task_cursor: 0,
             successors_by_pos: Vec::new(),
             predecessors_by_pos: Vec::new(),
             dataflow_metrics: None,
@@ -2152,6 +2758,8 @@ mod tests {
             _phantom: PhantomData,
             draining: false,
             drain_deadline: None,
+            #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
+            trace: ExecutorTrace::default(),
         };
 
         let result = executor.run();
@@ -2171,8 +2779,6 @@ mod tests {
             cancel: CancellationToken::new(),
             progress_tracker: None,
             notificators: Vec::new(),
-            probes: Vec::new(),
-            probe_notifiers: Vec::new(),
             external_inputs_open: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wake_handle: WakeHandle::new(),
             consecutive_idle: 0,
@@ -2184,6 +2790,7 @@ mod tests {
             stage_tasks: Vec::new(),
             op_pos_to_task: Vec::new(),
             task_in_queue: Vec::new(),
+            stage_task_cursor: 0,
             successors_by_pos: Vec::new(),
             predecessors_by_pos: Vec::new(),
             dataflow_metrics: None,
@@ -2194,6 +2801,8 @@ mod tests {
             _phantom: PhantomData,
             draining: false,
             drain_deadline: None,
+            #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
+            trace: ExecutorTrace::default(),
         };
 
         let result = executor.run();
@@ -2220,7 +2829,6 @@ mod tests {
             fn stage_id(&self) -> crate::dataflow::stage::StageId {
                 crate::dataflow::stage::StageId::new(0)
             }
-            fn close_inputs(&mut self) {}
         }
 
         let mut executor: DataflowExecutor<u64> = DataflowExecutor {
@@ -2235,8 +2843,8 @@ mod tests {
                 max_sweeps_per_poll: 0,
                 catch_panics: false,
                 collect_metrics: false,
-                channel_counters: false,
                 drain_timeout: None,
+                stopped_peer_grace: std::time::Duration::from_millis(500),
                 channel_metrics_collectors: Vec::new(),
                 activation_timeline: false,
                 frontier_timeline: false,
@@ -2248,8 +2856,6 @@ mod tests {
             cancel: CancellationToken::new(),
             progress_tracker: None,
             notificators: Vec::new(),
-            probes: Vec::new(),
-            probe_notifiers: Vec::new(),
             external_inputs_open: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wake_handle: WakeHandle::new(),
             consecutive_idle: 0,
@@ -2261,6 +2867,7 @@ mod tests {
             stage_tasks: Vec::new(),
             op_pos_to_task: Vec::new(),
             task_in_queue: Vec::new(),
+            stage_task_cursor: 0,
             successors_by_pos: Vec::new(),
             predecessors_by_pos: Vec::new(),
             dataflow_metrics: None,
@@ -2271,6 +2878,8 @@ mod tests {
             _phantom: PhantomData,
             draining: false,
             drain_deadline: None,
+            #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
+            trace: ExecutorTrace::default(),
         };
 
         // Should terminate via quiescence, not infinite loop.
@@ -2284,23 +2893,22 @@ mod tests {
         use crate::communication::allocator::ChannelAllocator;
         use crate::dataflow::operators::handles::{InputHandle, OutputHandle};
         use crate::dataflow::stage::StageId;
-        use crate::dataflow::wired_operators::{
-            WiredSinkOperator, WiredSourceOperator, WiredUnaryOperator,
-        };
+        use crate::dataflow::wired_operators::{self as wired, tests::input, tests::output};
 
         let mut alloc = ChannelAllocator::new();
         let ch1 = alloc.allocate::<u64, i32, ()>();
         let ch2 = alloc.allocate::<u64, i32, ()>();
 
-        let source: Box<dyn SchedulableOperator> = Box::new(WiredSourceOperator::new(
+        let source = wired::source(
             "source",
             0,
             StageId::new(0),
             vec![(0u64, vec![1, 2, 3]), (1u64, vec![10, 20])],
-            ch1.pusher,
-        ));
+            output(ch1.pusher),
+        )
+        .boxed();
 
-        let double: Box<dyn SchedulableOperator> = Box::new(WiredUnaryOperator::new(
+        let double = wired::unary(
             "double",
             1,
             StageId::new(0),
@@ -2313,16 +2921,12 @@ mod tests {
                 }
                 Ok(())
             },
-            ch1.puller,
-            ch2.pusher,
-        ));
+            input(ch1.puller),
+            output(ch2.pusher),
+        )
+        .boxed();
 
-        let sink: Box<dyn SchedulableOperator> = Box::new(WiredSinkOperator::new(
-            "sink",
-            2,
-            StageId::new(0),
-            ch2.puller,
-        ));
+        let sink = wired::sink("sink", 2, StageId::new(0), |_, _| {}, input(ch2.puller)).boxed();
 
         let mut executor: DataflowExecutor<u64> = DataflowExecutor {
             operators: vec![source, double, sink],
@@ -2334,8 +2938,6 @@ mod tests {
             cancel: CancellationToken::new(),
             progress_tracker: None,
             notificators: Vec::new(),
-            probes: Vec::new(),
-            probe_notifiers: Vec::new(),
             external_inputs_open: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wake_handle: WakeHandle::new(),
             consecutive_idle: 0,
@@ -2347,6 +2949,7 @@ mod tests {
             stage_tasks: Vec::new(),
             op_pos_to_task: Vec::new(),
             task_in_queue: Vec::new(),
+            stage_task_cursor: 0,
             successors_by_pos: Vec::new(),
             predecessors_by_pos: Vec::new(),
             dataflow_metrics: None,
@@ -2357,6 +2960,8 @@ mod tests {
             _phantom: PhantomData,
             draining: false,
             drain_deadline: None,
+            #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
+            trace: ExecutorTrace::default(),
         };
 
         let result = executor.run();
@@ -2402,8 +3007,6 @@ mod tests {
             cancel: CancellationToken::new(),
             progress_tracker: None,
             notificators: Vec::new(),
-            probes: Vec::new(),
-            probe_notifiers: Vec::new(),
             external_inputs_open: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wake_handle: WakeHandle::new(),
             consecutive_idle: 0,
@@ -2415,6 +3018,7 @@ mod tests {
             stage_tasks: Vec::new(),
             op_pos_to_task: Vec::new(),
             task_in_queue: Vec::new(),
+            stage_task_cursor: 0,
             successors_by_pos: Vec::new(),
             predecessors_by_pos: Vec::new(),
             dataflow_metrics: None,
@@ -2425,6 +3029,8 @@ mod tests {
             _phantom: PhantomData,
             draining: false,
             drain_deadline: None,
+            #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
+            trace: ExecutorTrace::default(),
         };
 
         // Attach progress tracker
@@ -2456,8 +3062,6 @@ mod tests {
             cancel: CancellationToken::new(),
             progress_tracker: None,
             notificators: vec![Some(Notificator::new(Antichain::from_elem(0u64)))],
-            probes: Vec::new(),
-            probe_notifiers: Vec::new(),
             external_inputs_open: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wake_handle: WakeHandle::new(),
             consecutive_idle: 0,
@@ -2469,6 +3073,7 @@ mod tests {
             stage_tasks: Vec::new(),
             op_pos_to_task: Vec::new(),
             task_in_queue: Vec::new(),
+            stage_task_cursor: 0,
             successors_by_pos: Vec::new(),
             predecessors_by_pos: Vec::new(),
             dataflow_metrics: None,
@@ -2479,6 +3084,8 @@ mod tests {
             _phantom: PhantomData,
             draining: false,
             drain_deadline: None,
+            #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
+            trace: ExecutorTrace::default(),
         };
 
         // Request notification at time 5
@@ -2523,8 +3130,6 @@ mod tests {
             cancel: CancellationToken::new(),
             progress_tracker: None,
             notificators: vec![Some(Notificator::new(Antichain::new()))],
-            probes: Vec::new(),
-            probe_notifiers: Vec::new(),
             external_inputs_open: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wake_handle: WakeHandle::new(),
             consecutive_idle: 0,
@@ -2536,6 +3141,7 @@ mod tests {
             stage_tasks: Vec::new(),
             op_pos_to_task: Vec::new(),
             task_in_queue: Vec::new(),
+            stage_task_cursor: 0,
             successors_by_pos: Vec::new(),
             predecessors_by_pos: Vec::new(),
             dataflow_metrics: None,
@@ -2546,6 +3152,8 @@ mod tests {
             _phantom: PhantomData,
             draining: false,
             drain_deadline: None,
+            #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
+            trace: ExecutorTrace::default(),
         };
 
         // Request notification at time 3 — frontier already past, fires immediately
@@ -2583,8 +3191,6 @@ mod tests {
             cancel: CancellationToken::new(),
             progress_tracker: None,
             notificators: Vec::new(),
-            probes: Vec::new(),
-            probe_notifiers: Vec::new(),
             external_inputs_open: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wake_handle: WakeHandle::new(),
             consecutive_idle: 0,
@@ -2596,6 +3202,7 @@ mod tests {
             stage_tasks: Vec::new(),
             op_pos_to_task: Vec::new(),
             task_in_queue: Vec::new(),
+            stage_task_cursor: 0,
             successors_by_pos: Vec::new(),
             predecessors_by_pos: Vec::new(),
             dataflow_metrics: None,
@@ -2606,6 +3213,8 @@ mod tests {
             _phantom: PhantomData,
             draining: false,
             drain_deadline: None,
+            #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
+            trace: ExecutorTrace::default(),
         };
 
         // Poll the Future — should complete in one poll since all operators finish.
@@ -2652,8 +3261,8 @@ mod tests {
                 max_sweeps_per_poll: 0, // no budget limit for this test
                 catch_panics: false,
                 collect_metrics: false,
-                channel_counters: false,
                 drain_timeout: None,
+                stopped_peer_grace: std::time::Duration::from_millis(500),
                 channel_metrics_collectors: Vec::new(),
                 activation_timeline: false,
                 frontier_timeline: false,
@@ -2665,8 +3274,6 @@ mod tests {
             cancel: CancellationToken::new(),
             progress_tracker: None,
             notificators: Vec::new(),
-            probes: Vec::new(),
-            probe_notifiers: Vec::new(),
             external_inputs_open: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1)),
             wake_handle: WakeHandle::new(),
             consecutive_idle: 0,
@@ -2678,6 +3285,7 @@ mod tests {
             stage_tasks: Vec::new(),
             op_pos_to_task: Vec::new(),
             task_in_queue: Vec::new(),
+            stage_task_cursor: 0,
             successors_by_pos: Vec::new(),
             predecessors_by_pos: Vec::new(),
             dataflow_metrics: None,
@@ -2688,6 +3296,8 @@ mod tests {
             _phantom: PhantomData,
             draining: false,
             drain_deadline: None,
+            #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
+            trace: ExecutorTrace::default(),
         };
 
         // IdleOperator always returns Idle → hits idle threshold → WaitingForInput.
@@ -2747,8 +3357,8 @@ mod tests {
                 max_sweeps_per_poll: 0,
                 catch_panics: false,
                 collect_metrics: false,
-                channel_counters: false,
                 drain_timeout: None,
+                stopped_peer_grace: std::time::Duration::from_millis(500),
                 channel_metrics_collectors: Vec::new(),
                 activation_timeline: false,
                 frontier_timeline: false,
@@ -2760,8 +3370,6 @@ mod tests {
             cancel: CancellationToken::new(),
             progress_tracker: None,
             notificators: Vec::new(),
-            probes: Vec::new(),
-            probe_notifiers: Vec::new(),
             external_inputs_open: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1)),
             wake_handle: WakeHandle::new(),
             consecutive_idle: 0,
@@ -2773,6 +3381,7 @@ mod tests {
             stage_tasks: Vec::new(),
             op_pos_to_task: Vec::new(),
             task_in_queue: Vec::new(),
+            stage_task_cursor: 0,
             successors_by_pos: Vec::new(),
             predecessors_by_pos: Vec::new(),
             dataflow_metrics: None,
@@ -2783,6 +3392,8 @@ mod tests {
             _phantom: PhantomData,
             draining: false,
             drain_deadline: None,
+            #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
+            trace: ExecutorTrace::default(),
         };
 
         let wake = executor.wake_handle();
@@ -2829,8 +3440,6 @@ mod tests {
             cancel,
             progress_tracker: None,
             notificators: Vec::new(),
-            probes: Vec::new(),
-            probe_notifiers: Vec::new(),
             external_inputs_open: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wake_handle: WakeHandle::new(),
             consecutive_idle: 0,
@@ -2842,6 +3451,7 @@ mod tests {
             stage_tasks: Vec::new(),
             op_pos_to_task: Vec::new(),
             task_in_queue: Vec::new(),
+            stage_task_cursor: 0,
             successors_by_pos: Vec::new(),
             predecessors_by_pos: Vec::new(),
             dataflow_metrics: None,
@@ -2852,6 +3462,8 @@ mod tests {
             _phantom: PhantomData,
             draining: false,
             drain_deadline: None,
+            #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
+            trace: ExecutorTrace::default(),
         };
 
         let result = Pin::new(&mut executor).poll(&mut cx);
@@ -3258,8 +3870,8 @@ mod tests {
                 max_sweeps_per_poll: budget,
                 catch_panics: false,
                 collect_metrics: false,
-                channel_counters: false,
                 drain_timeout: None,
+                stopped_peer_grace: std::time::Duration::from_millis(500),
                 channel_metrics_collectors: Vec::new(),
                 activation_timeline: false,
                 frontier_timeline: false,
@@ -3271,8 +3883,6 @@ mod tests {
             cancel: CancellationToken::new(),
             progress_tracker: None,
             notificators: Vec::new(),
-            probes: Vec::new(),
-            probe_notifiers: Vec::new(),
             external_inputs_open: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wake_handle: wake_handle.clone(),
             consecutive_idle: 0,
@@ -3284,6 +3894,7 @@ mod tests {
             stage_tasks: Vec::new(),
             op_pos_to_task: Vec::new(),
             task_in_queue: Vec::new(),
+            stage_task_cursor: 0,
             successors_by_pos: Vec::new(),
             predecessors_by_pos: Vec::new(),
             dataflow_metrics: None,
@@ -3294,6 +3905,8 @@ mod tests {
             _phantom: PhantomData,
             draining: false,
             drain_deadline: None,
+            #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
+            trace: ExecutorTrace::default(),
         };
 
         // First poll: should yield after `budget` sweeps (Pending, not Ready)
@@ -3339,8 +3952,8 @@ mod tests {
                 max_sweeps_per_poll: 0, // unlimited
                 catch_panics: false,
                 collect_metrics: false,
-                channel_counters: false,
                 drain_timeout: None,
+                stopped_peer_grace: std::time::Duration::from_millis(500),
                 channel_metrics_collectors: Vec::new(),
                 activation_timeline: false,
                 frontier_timeline: false,
@@ -3352,8 +3965,6 @@ mod tests {
             cancel: CancellationToken::new(),
             progress_tracker: None,
             notificators: Vec::new(),
-            probes: Vec::new(),
-            probe_notifiers: Vec::new(),
             external_inputs_open: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wake_handle: WakeHandle::new(),
             consecutive_idle: 0,
@@ -3365,6 +3976,7 @@ mod tests {
             stage_tasks: Vec::new(),
             op_pos_to_task: Vec::new(),
             task_in_queue: Vec::new(),
+            stage_task_cursor: 0,
             successors_by_pos: Vec::new(),
             predecessors_by_pos: Vec::new(),
             dataflow_metrics: None,
@@ -3375,6 +3987,8 @@ mod tests {
             _phantom: PhantomData,
             draining: false,
             drain_deadline: None,
+            #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
+            trace: ExecutorTrace::default(),
         };
 
         // Should run to completion without yielding
@@ -3408,8 +4022,6 @@ mod tests {
             cancel: CancellationToken::new(),
             progress_tracker: None,
             notificators: Vec::new(),
-            probes: Vec::new(),
-            probe_notifiers: Vec::new(),
             external_inputs_open: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wake_handle: WakeHandle::new(),
             consecutive_idle: 0,
@@ -3421,6 +4033,7 @@ mod tests {
             stage_tasks: Vec::new(),
             op_pos_to_task: Vec::new(),
             task_in_queue: Vec::new(),
+            stage_task_cursor: 0,
             successors_by_pos: Vec::new(),
             predecessors_by_pos: Vec::new(),
             dataflow_metrics: None,
@@ -3431,6 +4044,8 @@ mod tests {
             _phantom: PhantomData,
             draining: false,
             drain_deadline: None,
+            #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
+            trace: ExecutorTrace::default(),
         };
 
         // Enable fusion with topological order.
@@ -3476,8 +4091,6 @@ mod tests {
             cancel: CancellationToken::new(),
             progress_tracker: None,
             notificators: Vec::new(),
-            probes: Vec::new(),
-            probe_notifiers: Vec::new(),
             external_inputs_open: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wake_handle: WakeHandle::new(),
             consecutive_idle: 0,
@@ -3489,6 +4102,7 @@ mod tests {
             stage_tasks: Vec::new(),
             op_pos_to_task: Vec::new(),
             task_in_queue: Vec::new(),
+            stage_task_cursor: 0,
             successors_by_pos: Vec::new(),
             predecessors_by_pos: Vec::new(),
             dataflow_metrics: None,
@@ -3499,6 +4113,8 @@ mod tests {
             _phantom: PhantomData,
             draining: false,
             drain_deadline: None,
+            #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
+            trace: ExecutorTrace::default(),
         };
 
         // Topological order: source → transform → sink
@@ -3533,8 +4149,6 @@ mod tests {
             cancel: CancellationToken::new(),
             progress_tracker: None,
             notificators: Vec::new(),
-            probes: Vec::new(),
-            probe_notifiers: Vec::new(),
             external_inputs_open: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wake_handle: WakeHandle::new(),
             consecutive_idle: 0,
@@ -3546,6 +4160,7 @@ mod tests {
             stage_tasks: Vec::new(),
             op_pos_to_task: Vec::new(),
             task_in_queue: Vec::new(),
+            stage_task_cursor: 0,
             successors_by_pos: Vec::new(),
             predecessors_by_pos: Vec::new(),
             dataflow_metrics: None,
@@ -3556,6 +4171,8 @@ mod tests {
             _phantom: PhantomData,
             draining: false,
             drain_deadline: None,
+            #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
+            trace: ExecutorTrace::default(),
         };
 
         executor.enable_fusion(FusedActivationOrder::new(vec![0]));
@@ -3589,8 +4206,6 @@ mod tests {
             cancel,
             progress_tracker: None,
             notificators: Vec::new(),
-            probes: Vec::new(),
-            probe_notifiers: Vec::new(),
             external_inputs_open: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wake_handle: WakeHandle::new(),
             consecutive_idle: 0,
@@ -3602,6 +4217,7 @@ mod tests {
             stage_tasks: Vec::new(),
             op_pos_to_task: Vec::new(),
             task_in_queue: Vec::new(),
+            stage_task_cursor: 0,
             successors_by_pos: Vec::new(),
             predecessors_by_pos: Vec::new(),
             dataflow_metrics: None,
@@ -3612,6 +4228,8 @@ mod tests {
             _phantom: PhantomData,
             draining: false,
             drain_deadline: None,
+            #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
+            trace: ExecutorTrace::default(),
         };
 
         executor.enable_fusion(FusedActivationOrder::new(vec![0]));
@@ -3645,8 +4263,6 @@ mod tests {
             cancel: CancellationToken::new(),
             progress_tracker: None,
             notificators: Vec::new(),
-            probes: Vec::new(),
-            probe_notifiers: Vec::new(),
             external_inputs_open: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wake_handle: WakeHandle::new(),
             consecutive_idle: 0,
@@ -3658,6 +4274,7 @@ mod tests {
             stage_tasks: Vec::new(),
             op_pos_to_task: Vec::new(),
             task_in_queue: Vec::new(),
+            stage_task_cursor: 0,
             successors_by_pos: Vec::new(),
             predecessors_by_pos: Vec::new(),
             dataflow_metrics: None,
@@ -3668,6 +4285,8 @@ mod tests {
             _phantom: PhantomData,
             draining: false,
             drain_deadline: None,
+            #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
+            trace: ExecutorTrace::default(),
         };
 
         executor.enable_fusion(FusedActivationOrder::new(vec![0]));
@@ -3736,8 +4355,6 @@ mod tests {
             cancel: CancellationToken::new(),
             progress_tracker: None,
             notificators: Vec::new(),
-            probes: Vec::new(),
-            probe_notifiers: Vec::new(),
             external_inputs_open: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wake_handle: WakeHandle::new(),
             consecutive_idle: 0,
@@ -3749,6 +4366,7 @@ mod tests {
             stage_tasks: Vec::new(),
             op_pos_to_task: Vec::new(),
             task_in_queue: Vec::new(),
+            stage_task_cursor: 0,
             successors_by_pos: Vec::new(),
             predecessors_by_pos: Vec::new(),
             dataflow_metrics: None,
@@ -3759,6 +4377,8 @@ mod tests {
             _phantom: PhantomData,
             draining: false,
             drain_deadline: None,
+            #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
+            trace: ExecutorTrace::default(),
         };
 
         // Should succeed and enable fusion.
@@ -3805,8 +4425,6 @@ mod tests {
             cancel: CancellationToken::new(),
             progress_tracker: None,
             notificators: Vec::new(),
-            probes: Vec::new(),
-            probe_notifiers: Vec::new(),
             external_inputs_open: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wake_handle: WakeHandle::new(),
             consecutive_idle: 0,
@@ -3818,6 +4436,7 @@ mod tests {
             stage_tasks: Vec::new(),
             op_pos_to_task: Vec::new(),
             task_in_queue: Vec::new(),
+            stage_task_cursor: 0,
             successors_by_pos: Vec::new(),
             predecessors_by_pos: Vec::new(),
             dataflow_metrics: None,
@@ -3828,6 +4447,8 @@ mod tests {
             _phantom: PhantomData,
             draining: false,
             drain_deadline: None,
+            #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
+            trace: ExecutorTrace::default(),
         };
 
         // Should return error, not panic.
@@ -3872,8 +4493,6 @@ mod tests {
             cancel: CancellationToken::new(),
             progress_tracker: None,
             notificators: Vec::new(),
-            probes: Vec::new(),
-            probe_notifiers: Vec::new(),
             external_inputs_open: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wake_handle: WakeHandle::new(),
             consecutive_idle: 0,
@@ -3885,6 +4504,7 @@ mod tests {
             stage_tasks: Vec::new(),
             op_pos_to_task: Vec::new(),
             task_in_queue: Vec::new(),
+            stage_task_cursor: 0,
             successors_by_pos: Vec::new(),
             predecessors_by_pos: Vec::new(),
             dataflow_metrics: None,
@@ -3895,6 +4515,8 @@ mod tests {
             _phantom: PhantomData,
             draining: false,
             drain_deadline: None,
+            #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
+            trace: ExecutorTrace::default(),
         };
 
         executor.enable_fusion(FusedActivationOrder::new(vec![0, 1, 2]));
@@ -3942,8 +4564,6 @@ mod tests {
             cancel: CancellationToken::new(),
             progress_tracker: None,
             notificators: Vec::new(),
-            probes: Vec::new(),
-            probe_notifiers: Vec::new(),
             external_inputs_open: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wake_handle: WakeHandle::new(),
             consecutive_idle: 0,
@@ -3955,6 +4575,7 @@ mod tests {
             stage_tasks: Vec::new(),
             op_pos_to_task: Vec::new(),
             task_in_queue: Vec::new(),
+            stage_task_cursor: 0,
             successors_by_pos: Vec::new(),
             predecessors_by_pos: Vec::new(),
             dataflow_metrics: None,
@@ -3965,6 +4586,8 @@ mod tests {
             _phantom: PhantomData,
             draining: false,
             drain_deadline: None,
+            #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
+            trace: ExecutorTrace::default(),
         };
 
         // Create stage info for two stages.
@@ -4026,8 +4649,6 @@ mod tests {
             cancel: CancellationToken::new(),
             progress_tracker: None,
             notificators: Vec::new(),
-            probes: Vec::new(),
-            probe_notifiers: Vec::new(),
             external_inputs_open: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wake_handle: WakeHandle::new(),
             consecutive_idle: 0,
@@ -4039,6 +4660,7 @@ mod tests {
             stage_tasks: Vec::new(),
             op_pos_to_task: Vec::new(),
             task_in_queue: Vec::new(),
+            stage_task_cursor: 0,
             successors_by_pos: Vec::new(),
             predecessors_by_pos: Vec::new(),
             dataflow_metrics: None,
@@ -4049,6 +4671,8 @@ mod tests {
             _phantom: PhantomData,
             draining: false,
             drain_deadline: None,
+            #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
+            trace: ExecutorTrace::default(),
         };
 
         use crate::dataflow::stage::{FusedActivationOrder, StageId, StageInfo};
@@ -4083,8 +4707,6 @@ mod tests {
             cancel: CancellationToken::new(),
             progress_tracker: None,
             notificators: Vec::new(),
-            probes: Vec::new(),
-            probe_notifiers: Vec::new(),
             external_inputs_open: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wake_handle: WakeHandle::new(),
             consecutive_idle: 0,
@@ -4096,6 +4718,7 @@ mod tests {
             stage_tasks: Vec::new(),
             op_pos_to_task: Vec::new(),
             task_in_queue: Vec::new(),
+            stage_task_cursor: 0,
             successors_by_pos: Vec::new(),
             predecessors_by_pos: Vec::new(),
             dataflow_metrics: None,
@@ -4106,6 +4729,8 @@ mod tests {
             _phantom: PhantomData,
             draining: false,
             drain_deadline: None,
+            #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
+            trace: ExecutorTrace::default(),
         };
 
         use crate::dataflow::stage::{FusedActivationOrder, StageId, StageInfo};
@@ -4126,12 +4751,422 @@ mod tests {
         ];
 
         executor.enable_stage_tasks(&stages);
-        // Two tasks created, but second has no valid positions.
-        assert_eq!(executor.stage_tasks.len(), 2);
-        assert!(executor.stage_tasks[1].operator_positions.is_empty());
+        // The stage with no operator on this worker gets no task.
+        assert_eq!(executor.stage_tasks.len(), 1);
+        assert_eq!(executor.stage_tasks[0].operator_positions, vec![0]);
 
         let result = executor.run().unwrap();
         assert!(result);
+    }
+
+    // -----------------------------------------------------------------------
+    // Stage-task starvation tests
+    // -----------------------------------------------------------------------
+
+    /// One-slot-per-item bounded queue shared by `QueueProducer` (pushes) and
+    /// `QueueConsumer` (drains), modelling an exchange channel between two
+    /// stage tasks on the same worker.
+    #[derive(Default)]
+    struct SharedQueue {
+        len: std::sync::atomic::AtomicUsize,
+        delivered: std::sync::atomic::AtomicUsize,
+        producer_done: std::sync::atomic::AtomicBool,
+    }
+
+    /// Pushes `remaining` items into a queue of `capacity`, returning
+    /// `BlockedOnBackpressure` whenever the queue is full.
+    struct QueueProducer {
+        index: usize,
+        queue: Arc<SharedQueue>,
+        capacity: usize,
+        remaining: usize,
+        activations: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl SchedulableOperator for QueueProducer {
+        fn activate(&mut self) -> Result<ActivationOutcome> {
+            use std::sync::atomic::Ordering::SeqCst;
+            self.activations.fetch_add(1, SeqCst);
+            if self.remaining == 0 {
+                self.queue.producer_done.store(true, SeqCst);
+                return Ok(ActivationOutcome::Done);
+            }
+            let mut pushed = 0;
+            while self.remaining > 0 && self.queue.len.load(SeqCst) < self.capacity {
+                self.queue.len.fetch_add(1, SeqCst);
+                self.remaining -= 1;
+                pushed += 1;
+            }
+            if self.remaining > 0 && pushed == 0 {
+                Ok(ActivationOutcome::BlockedOnBackpressure)
+            } else {
+                Ok(ActivationOutcome::MadeProgress)
+            }
+        }
+        fn is_done(&self) -> bool {
+            self.remaining == 0
+        }
+        fn name(&self) -> &str {
+            "producer"
+        }
+        fn index(&self) -> usize {
+            self.index
+        }
+        fn stage_id(&self) -> crate::dataflow::stage::StageId {
+            crate::dataflow::stage::StageId::new(0)
+        }
+    }
+
+    /// Drains the shared queue; done once the producer is done and the queue
+    /// is empty.
+    struct QueueConsumer {
+        index: usize,
+        queue: Arc<SharedQueue>,
+    }
+
+    impl SchedulableOperator for QueueConsumer {
+        fn activate(&mut self) -> Result<ActivationOutcome> {
+            use std::sync::atomic::Ordering::SeqCst;
+            let n = self.queue.len.swap(0, SeqCst);
+            self.queue.delivered.fetch_add(n, SeqCst);
+            if n > 0 {
+                Ok(ActivationOutcome::MadeProgress)
+            } else if self.queue.producer_done.load(SeqCst) {
+                Ok(ActivationOutcome::Done)
+            } else {
+                Ok(ActivationOutcome::Idle)
+            }
+        }
+        fn is_done(&self) -> bool {
+            false
+        }
+        fn name(&self) -> &str {
+            "consumer"
+        }
+        fn index(&self) -> usize {
+            self.index
+        }
+        fn stage_id(&self) -> crate::dataflow::stage::StageId {
+            crate::dataflow::stage::StageId::new(1)
+        }
+    }
+
+    /// Reports `MadeProgress` on every activation without ever finishing, like
+    /// an operator polling for work it cannot do yet.
+    struct BusyOperator {
+        index: usize,
+    }
+
+    impl SchedulableOperator for BusyOperator {
+        fn activate(&mut self) -> Result<ActivationOutcome> {
+            Ok(ActivationOutcome::MadeProgress)
+        }
+        fn is_done(&self) -> bool {
+            false
+        }
+        fn name(&self) -> &str {
+            "busy"
+        }
+        fn index(&self) -> usize {
+            self.index
+        }
+        fn stage_id(&self) -> crate::dataflow::stage::StageId {
+            crate::dataflow::stage::StageId::new(0)
+        }
+    }
+
+    fn two_stage_tasks(
+        operators: Vec<Box<dyn SchedulableOperator>>,
+        budget: usize,
+    ) -> DataflowExecutor<u64> {
+        stage_task_executor(operators, budget, &[&[0], &[1]])
+    }
+
+    /// Builds an executor whose stage task `i` holds the operator indices in
+    /// `layout[i]`.
+    fn stage_task_executor(
+        operators: Vec<Box<dyn SchedulableOperator>>,
+        budget: usize,
+        layout: &[&[usize]],
+    ) -> DataflowExecutor<u64> {
+        use crate::dataflow::stage::{FusedActivationOrder, StageId, StageInfo};
+        let config = ExecutorConfig {
+            max_activations_per_step: budget,
+            ..ExecutorConfig::default()
+        };
+        let mut executor = DataflowExecutor::new_test(operators, config, 0);
+        let stages: Vec<StageInfo> = layout
+            .iter()
+            .enumerate()
+            .map(|(i, ops)| StageInfo {
+                id: StageId(i),
+                parallelism: None,
+                operator_indices: ops.to_vec(),
+                fused_order: FusedActivationOrder::new(ops.to_vec()),
+            })
+            .collect();
+        executor.enable_stage_tasks(&stages);
+        executor
+    }
+
+    /// Reports `MadeProgress` for `quota` activations in a row, then `Idle`
+    /// once, then repeats.
+    struct QuotaOperator {
+        index: usize,
+        quota: usize,
+        used: usize,
+    }
+
+    impl SchedulableOperator for QuotaOperator {
+        fn activate(&mut self) -> Result<ActivationOutcome> {
+            if self.used == self.quota {
+                self.used = 0;
+                return Ok(ActivationOutcome::Idle);
+            }
+            self.used += 1;
+            Ok(ActivationOutcome::MadeProgress)
+        }
+        fn is_done(&self) -> bool {
+            false
+        }
+        fn name(&self) -> &str {
+            "quota"
+        }
+        fn index(&self) -> usize {
+            self.index
+        }
+        fn stage_id(&self) -> crate::dataflow::stage::StageId {
+            crate::dataflow::stage::StageId::new(1)
+        }
+    }
+
+    /// Runs sweeps until the executor completes; panics after `max_sweeps`
+    /// so a livelock fails the test instead of hanging it.
+    fn run_bounded(executor: &mut DataflowExecutor<u64>, max_sweeps: usize) {
+        for _ in 0..max_sweeps {
+            if executor.run_one_sweep().unwrap() == SweepOutcome::Completed {
+                return;
+            }
+        }
+        panic!("executor did not complete within {max_sweeps} sweeps");
+    }
+
+    #[test]
+    fn blocked_operator_is_activated_once_and_uses_no_budget() {
+        let queue = Arc::new(SharedQueue::default());
+        // Queue already full: the producer can only report backpressure.
+        queue.len.store(4, std::sync::atomic::Ordering::SeqCst);
+        let activations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut operators: Vec<Box<dyn SchedulableOperator>> = vec![Box::new(QueueProducer {
+            index: 0,
+            queue,
+            capacity: 4,
+            remaining: 10,
+            activations: Arc::clone(&activations),
+        })];
+        let mut done = vec![false];
+        let task = FusedStageTask {
+            operator_positions: vec![0],
+        };
+        let (any_progress, productive, async_waiting) = task
+            .activate(
+                &mut operators,
+                &mut done,
+                1024,
+                0,
+                None,
+                false,
+                &[],
+                None,
+                &|| false,
+            )
+            .unwrap();
+        // Still alive (no quiescence), but no budget used and no re-passes.
+        assert!(any_progress);
+        assert_eq!(productive, 0);
+        assert!(async_waiting.is_empty());
+        assert_eq!(activations.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn blocked_upstream_stage_task_lets_downstream_stage_task_drain() {
+        let queue = Arc::new(SharedQueue::default());
+        let activations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let items = 50_000;
+        let operators: Vec<Box<dyn SchedulableOperator>> = vec![
+            Box::new(QueueProducer {
+                index: 0,
+                queue: Arc::clone(&queue),
+                capacity: 4,
+                remaining: items,
+                activations: Arc::clone(&activations),
+            }),
+            Box::new(QueueConsumer {
+                index: 1,
+                queue: Arc::clone(&queue),
+            }),
+        ];
+        let mut executor = two_stage_tasks(operators, 1024);
+        run_bounded(&mut executor, 100_000);
+        assert_eq!(
+            queue.delivered.load(std::sync::atomic::Ordering::SeqCst),
+            items
+        );
+        // One producer activation per sweep while blocked, not one per
+        // budget unit.
+        assert!(activations.load(std::sync::atomic::Ordering::SeqCst) <= 2 * items);
+    }
+
+    #[test]
+    fn budget_exhaustion_gives_skipped_stage_task_the_next_turn() {
+        let operators: Vec<Box<dyn SchedulableOperator>> = vec![
+            Box::new(BusyOperator { index: 0 }),
+            Box::new(CountingOperator {
+                name: "downstream".into(),
+                index: 1,
+                stage_id: crate::dataflow::stage::StageId::new(1),
+                remaining: 3,
+            }),
+        ];
+        let mut executor = two_stage_tasks(operators, 16);
+
+        // Sweep 1: the busy task uses the whole budget, so task 1 is skipped
+        // and becomes the starting task for the next sweep.
+        assert_eq!(
+            executor.run_one_sweep().unwrap(),
+            SweepOutcome::MadeProgress
+        );
+        assert!(!executor.done[1]);
+        assert_eq!(executor.stage_task_cursor, 1);
+
+        // Task 1 needs three activations; it gets one at least every other sweep.
+        for _ in 0..6 {
+            executor.run_one_sweep().unwrap();
+        }
+        assert!(executor.done[1], "downstream stage task was starved");
+        assert!(!executor.done[0]);
+    }
+
+    #[test]
+    fn stage_task_with_too_little_budget_left_goes_first_next_sweep() {
+        // Task 0 uses the whole budget whenever it runs first. Task 1 uses all
+        // but two activations whenever it runs first. Task 2 has three
+        // operators, so with two activations left it would run only its first
+        // two operators, and its last operator would never run.
+        let operators: Vec<Box<dyn SchedulableOperator>> = vec![
+            Box::new(BusyOperator { index: 0 }),
+            Box::new(QuotaOperator {
+                index: 1,
+                quota: 14,
+                used: 0,
+            }),
+            Box::new(BusyOperator { index: 2 }),
+            Box::new(BusyOperator { index: 3 }),
+            Box::new(CountingOperator {
+                name: "last".into(),
+                index: 4,
+                stage_id: crate::dataflow::stage::StageId::new(2),
+                remaining: 1,
+            }),
+        ];
+        let mut executor = stage_task_executor(operators, 16, &[&[0], &[1], &[2, 3, 4]]);
+        for _ in 0..10 {
+            executor.run_one_sweep().unwrap();
+        }
+        assert!(
+            executor.done[4],
+            "last operator of stage task 2 was starved"
+        );
+    }
+
+    #[test]
+    fn cancellation_stops_a_long_stage_task_sweep_early() {
+        // An operator that keeps making progress and cancels the dataflow on
+        // its third activation. Without a cancellation check inside the
+        // sweep, the sweep would run all 1024 budgeted activations first.
+        struct CancellingOperator {
+            cancel: CancellationToken,
+            activations: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl SchedulableOperator for CancellingOperator {
+            fn activate(&mut self) -> Result<ActivationOutcome> {
+                let n = self
+                    .activations
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    + 1;
+                if n == 3 {
+                    self.cancel.cancel();
+                }
+                Ok(ActivationOutcome::MadeProgress)
+            }
+            fn is_done(&self) -> bool {
+                false
+            }
+            fn name(&self) -> &str {
+                "cancelling"
+            }
+            fn index(&self) -> usize {
+                0
+            }
+            fn stage_id(&self) -> crate::dataflow::stage::StageId {
+                crate::dataflow::stage::StageId::new(0)
+            }
+        }
+
+        for drain in [false, true] {
+            let cancel = CancellationToken::new();
+            let activations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let operators: Vec<Box<dyn SchedulableOperator>> = vec![
+                Box::new(CancellingOperator {
+                    cancel: cancel.clone(),
+                    activations: Arc::clone(&activations),
+                }),
+                Box::new(BusyOperator { index: 1 }),
+            ];
+            let mut executor = stage_task_executor(operators, 1024, &[&[0], &[1]]);
+            executor.cancel = cancel;
+            if drain {
+                executor.config.drain_timeout = Some(std::time::Duration::from_secs(60));
+            }
+            assert_eq!(
+                executor.run_one_sweep().unwrap(),
+                SweepOutcome::MadeProgress
+            );
+            assert_eq!(activations.load(std::sync::atomic::Ordering::SeqCst), 3);
+            if drain {
+                // Draining keeps running full sweeps until the deadline.
+                executor.run_one_sweep().unwrap();
+                executor.run_one_sweep().unwrap();
+                assert!(executor.draining);
+                assert!(activations.load(std::sync::atomic::Ordering::SeqCst) > 100);
+            } else {
+                assert!(executor.run_one_sweep().is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn stage_task_order_returns_to_topological_when_budget_suffices() {
+        let operators: Vec<Box<dyn SchedulableOperator>> = vec![
+            Box::new(CountingOperator {
+                name: "upstream".into(),
+                index: 0,
+                stage_id: crate::dataflow::stage::StageId::new(0),
+                remaining: 40,
+            }),
+            Box::new(CountingOperator {
+                name: "downstream".into(),
+                index: 1,
+                stage_id: crate::dataflow::stage::StageId::new(1),
+                remaining: 40,
+            }),
+        ];
+        let mut executor = two_stage_tasks(operators, 16);
+        executor.run_one_sweep().unwrap();
+        assert_eq!(executor.stage_task_cursor, 1);
+        executor.run_one_sweep().unwrap();
+        run_bounded(&mut executor, 100);
+        assert_eq!(executor.stage_task_cursor, 0);
     }
 
     // -----------------------------------------------------------------------
@@ -4161,7 +5196,6 @@ mod tests {
         fn stage_id(&self) -> crate::dataflow::stage::StageId {
             self.stage_id
         }
-        fn close_inputs(&mut self) {}
     }
 
     #[test]
@@ -4215,6 +5249,42 @@ mod tests {
 
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| executor.run()));
         assert!(result.is_err(), "expected panic to propagate");
+        // Synchronous callers see the operator's own payload, not the internal tag.
+        let payload = result.unwrap_err();
+        assert!(
+            extract_panic_message(&payload).contains("exploded"),
+            "original panic payload must be preserved"
+        );
+    }
+
+    #[test]
+    fn catch_panics_disabled_future_resolves_to_operator_panic() {
+        let config = ExecutorConfig {
+            catch_panics: false,
+            ..Default::default()
+        };
+        let ops: Vec<Box<dyn SchedulableOperator>> = vec![Box::new(PanickingOperator {
+            name: "boom".to_string(),
+            index: 0,
+            stage_id: crate::dataflow::stage::StageId::new(0),
+        })];
+        let mut executor = DataflowExecutor::<u64>::new_test(ops, config, 3);
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        match Pin::new(&mut executor).poll(&mut cx) {
+            Poll::Ready(Err(Error::OperatorPanic {
+                operator,
+                worker_index,
+                message,
+            })) => {
+                assert_eq!(operator, "boom");
+                assert_eq!(worker_index, Some(3));
+                assert!(
+                    message.contains("exploded"),
+                    "unexpected message: {message}"
+                );
+            }
+            other => panic!("expected OperatorPanic, got {other:?}"),
+        }
     }
 
     #[test]
@@ -4266,8 +5336,8 @@ mod tests {
             max_sweeps_per_poll: 0,
             catch_panics: false,
             collect_metrics: false,
-            channel_counters: false,
             drain_timeout: Some(std::time::Duration::from_secs(5)),
+            stopped_peer_grace: std::time::Duration::from_millis(500),
             channel_metrics_collectors: Vec::new(),
             activation_timeline: false,
             frontier_timeline: false,
@@ -4302,8 +5372,8 @@ mod tests {
             max_sweeps_per_poll: 0,
             catch_panics: false,
             collect_metrics: false,
-            channel_counters: false,
             drain_timeout: None,
+            stopped_peer_grace: std::time::Duration::from_millis(500),
             channel_metrics_collectors: Vec::new(),
             activation_timeline: false,
             frontier_timeline: false,
@@ -4340,7 +5410,6 @@ mod tests {
             fn stage_id(&self) -> crate::dataflow::stage::StageId {
                 crate::dataflow::stage::StageId(0)
             }
-            fn close_inputs(&mut self) {}
             fn is_done(&self) -> bool {
                 false
             }
@@ -4352,8 +5421,8 @@ mod tests {
             max_sweeps_per_poll: 0,
             catch_panics: false,
             collect_metrics: false,
-            channel_counters: false,
             drain_timeout: Some(std::time::Duration::from_millis(50)),
+            stopped_peer_grace: std::time::Duration::from_millis(500),
             channel_metrics_collectors: Vec::new(),
             activation_timeline: false,
             frontier_timeline: false,
@@ -4389,8 +5458,8 @@ mod tests {
             max_sweeps_per_poll: 0,
             catch_panics: false,
             collect_metrics: false,
-            channel_counters: false,
             drain_timeout: Some(std::time::Duration::from_secs(5)),
+            stopped_peer_grace: std::time::Duration::from_millis(500),
             channel_metrics_collectors: Vec::new(),
             activation_timeline: false,
             frontier_timeline: false,
@@ -4417,5 +5486,131 @@ mod tests {
                 .load(std::sync::atomic::Ordering::SeqCst),
             1
         );
+    }
+
+    #[test]
+    fn failure_cancellation_skips_drain() {
+        use crate::cancellation::CancellationReason;
+        for reason in [
+            CancellationReason::OperatorError {
+                detail: "boom".into(),
+            },
+            CancellationReason::WorkerFailed {
+                detail: "sibling".into(),
+            },
+            CancellationReason::PeerDown {
+                node_id: "b".into(),
+            },
+        ] {
+            let op = CountingOperator {
+                name: "work".into(),
+                index: 0,
+                stage_id: crate::dataflow::stage::StageId(0),
+                remaining: 3,
+            };
+            let config = ExecutorConfig {
+                max_sweeps_per_poll: 0,
+                drain_timeout: Some(std::time::Duration::from_secs(60)),
+                stopped_peer_grace: std::time::Duration::from_millis(500),
+                ..Default::default()
+            };
+            let mut executor = DataflowExecutor::new_test(vec![Box::new(op)], config, 0);
+            executor.cancel.cancel_with_reason(reason.clone());
+            match executor.run() {
+                Err(Error::Cancelled { reason: Some(r) }) => assert_eq!(r, reason),
+                other => panic!("{reason:?} must stop without draining, got {other:?}"),
+            }
+        }
+    }
+
+    /// A failure escalated after a requested stop ends a drain in progress
+    /// with that failure, long before its deadline.
+    #[test]
+    fn escalated_failure_aborts_an_active_drain() {
+        use crate::cancellation::CancellationReason;
+        let op = CountingOperator {
+            name: "work".into(),
+            index: 0,
+            stage_id: crate::dataflow::stage::StageId(0),
+            remaining: usize::MAX,
+        };
+        let config = ExecutorConfig {
+            max_sweeps_per_poll: 0,
+            drain_timeout: Some(std::time::Duration::from_secs(60)),
+            stopped_peer_grace: std::time::Duration::from_millis(500),
+            ..Default::default()
+        };
+        let mut executor = DataflowExecutor::new_test(vec![Box::new(op)], config, 0);
+        let parent = CancellationToken::new();
+        executor.cancel = parent.child_token();
+        parent.cancel_with_reason(CancellationReason::UserRequested);
+        let failure = CancellationReason::PeerCancelled {
+            peer_id: "b".into(),
+            detail: "worker failed: boom".into(),
+        };
+        let escalate = {
+            let parent = parent.clone();
+            let failure = failure.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                parent.escalate(failure);
+            })
+        };
+        let started = std::time::Instant::now();
+        match executor.run() {
+            Err(Error::Cancelled { reason: Some(r) }) => assert_eq!(r, failure),
+            other => panic!("the drain must stop with the escalated failure, got {other:?}"),
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        escalate.join().unwrap();
+    }
+
+    #[test]
+    fn sibling_worker_error_aborts_an_active_drain() {
+        let wakes = vec![WakeHandle::new(), WakeHandle::new()];
+        let df_cancel = CancellationToken::new();
+        let (senders, mut receivers) =
+            crate::dataflow::control::ControlBroadcast::new(2, &wakes, df_cancel.clone()).unwrap();
+
+        struct Forever;
+        impl SchedulableOperator for Forever {
+            fn activate(&mut self) -> Result<ActivationOutcome> {
+                Ok(ActivationOutcome::MadeProgress)
+            }
+            fn name(&self) -> &str {
+                "forever"
+            }
+            fn index(&self) -> usize {
+                0
+            }
+            fn stage_id(&self) -> crate::dataflow::stage::StageId {
+                crate::dataflow::stage::StageId(0)
+            }
+            fn is_done(&self) -> bool {
+                false
+            }
+        }
+
+        let config = ExecutorConfig {
+            max_sweeps_per_poll: 0,
+            drain_timeout: Some(std::time::Duration::from_secs(60)),
+            stopped_peer_grace: std::time::Duration::from_millis(500),
+            ..Default::default()
+        };
+        let mut executor = DataflowExecutor::new_test(vec![Box::new(Forever)], config, 0);
+        executor.cancel = df_cancel.child_token();
+        executor.set_control_broadcast(senders[0].clone(), receivers.remove(0));
+        // A graceful stop begins the drain ...
+        df_cancel.cancel();
+        assert!(matches!(
+            executor.run_one_sweep(),
+            Ok(SweepOutcome::MadeProgress)
+        ));
+        assert!(executor.draining);
+        // ... and a sibling's failure must end it without waiting for the deadline.
+        senders[1].broadcast_error("op".into(), "failed".into());
+        let started = Instant::now();
+        assert!(matches!(executor.run(), Err(Error::Cancelled { .. })));
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
     }
 }

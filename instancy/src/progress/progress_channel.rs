@@ -56,7 +56,7 @@ use crate::progress::timestamp::Timestamp;
 /// Whether a [`ProgressChange`] is a capability change at an operator output
 /// (a *source* pointstamp) or an in-flight message change at an operator input
 /// (a *target* pointstamp).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ProgressKind {
     /// Capability change at `(node, output_port)` — applied via `update_source`.
     Source,
@@ -85,6 +85,7 @@ pub struct ProgressChange<T> {
 
 impl<T> ProgressChange<T> {
     /// A capability change at an operator output port.
+    #[cfg(test)]
     pub fn source(node: usize, port: usize, time: T, diff: i64) -> Self {
         Self {
             kind: ProgressKind::Source,
@@ -96,6 +97,7 @@ impl<T> ProgressChange<T> {
     }
 
     /// An in-flight message change at an operator input port.
+    #[cfg(all(test, feature = "transport"))]
     pub fn target(node: usize, port: usize, time: T, diff: i64) -> Self {
         Self {
             kind: ProgressKind::Target,
@@ -107,9 +109,77 @@ impl<T> ProgressChange<T> {
     }
 }
 
-/// Shared buffer between a sender/receiver pair.
+/// One commit of one worker: the root scope's changes, plus one section per
+/// nested (loop) scope that changed, each a `Vec<ProgressChange<_>>` of that
+/// scope's time. A commit's sections always travel together, so a receiver
+/// applies all of them before any scope propagates (design §5.1.7).
+#[derive(Clone)]
+pub(crate) struct ProgressBatch<T> {
+    /// The root scope's changes.
+    pub(crate) root: Vec<ProgressChange<T>>,
+    /// `(scope id, Vec<ProgressChange<scope time>>)` per nested scope.
+    pub(crate) scopes: Vec<(usize, Arc<dyn std::any::Any + Send + Sync>)>,
+}
+
+impl<T> ProgressBatch<T> {
+    /// A batch of root-scope changes only.
+    #[cfg(test)]
+    pub(crate) fn flat(root: Vec<ProgressChange<T>>) -> Self {
+        Self {
+            root,
+            scopes: Vec::new(),
+        }
+    }
+
+    /// Whether the batch changes nothing.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.root.is_empty() && self.scopes.is_empty()
+    }
+}
+
+impl<T: std::fmt::Debug> std::fmt::Debug for ProgressBatch<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProgressBatch")
+            .field("root", &self.root)
+            .field(
+                "scopes",
+                &self.scopes.iter().map(|(s, _)| *s).collect::<Vec<_>>(),
+            )
+            .finish()
+    }
+}
+
+/// Shared buffer between a sender/receiver pair: the lane's queued batches
+/// and how the lane ended.
 pub(crate) struct SharedBuffer<T> {
-    pub(crate) queue: VecDeque<Vec<ProgressChange<T>>>,
+    pub(crate) queue: VecDeque<ProgressBatch<T>>,
+    /// The sender sealed its stream after the batches queued before it: it
+    /// will send nothing more (design §2.2, seal markers).
+    pub(crate) sealed: bool,
+    /// The lane closed: the sender is gone (in-process: dropped; network:
+    /// its end-of-stream arrived or the link ended). With `sealed`, a clean
+    /// end; without it, the peer stopped without finishing its part.
+    pub(crate) closed: bool,
+}
+
+impl<T> SharedBuffer<T> {
+    /// An empty, open lane.
+    pub(crate) fn new() -> Self {
+        Self {
+            queue: VecDeque::new(),
+            sealed: false,
+            closed: false,
+        }
+    }
+}
+
+/// How a peer's progress lane stands, after the batches drained with it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LaneState {
+    /// The peer sealed its stream: nothing follows the drained batches.
+    pub(crate) sealed: bool,
+    /// The lane closed (see [`SharedBuffer::closed`]).
+    pub(crate) closed: bool,
 }
 
 /// Sends progress updates to a single peer worker.
@@ -138,7 +208,14 @@ pub(crate) enum SenderInner<T: Timestamp> {
         /// Captures the codec, channel IDs, and unbounded sender at
         /// construction time so ProgressSender<T> doesn't require
         /// T: ExchangeData.
-        send_fn: Box<dyn Fn(Vec<ProgressChange<T>>) + Send + Sync>,
+        send_fn: Box<dyn Fn(ProgressBatch<T>) + Send + Sync>,
+        /// Sends the seal marker, in order behind every batch sent before.
+        seal_fn: Box<dyn Fn() + Send + Sync>,
+        /// Sends the abandon marker (the stream ends without a seal), in
+        /// order behind every batch sent before.
+        abandon_fn: Box<dyn Fn() + Send + Sync>,
+        /// The stream was sealed (so dropping the sender abandons nothing).
+        sealed: std::sync::atomic::AtomicBool,
     },
 }
 
@@ -187,7 +264,13 @@ impl<T: Timestamp> ProgressSender<T> {
     /// For network senders, the batch is serialized and enqueued into an
     /// unbounded channel for reliable delivery. The send never fails
     /// (unless the bridge task has exited, which indicates a fatal error).
+    #[cfg(test)]
     pub fn send(&self, changes: Vec<ProgressChange<T>>) {
+        self.send_batch(ProgressBatch::flat(changes));
+    }
+
+    /// Send one commit (every scope's section) to the peer.
+    pub(crate) fn send_batch(&self, changes: ProgressBatch<T>) {
         if changes.is_empty() {
             return;
         }
@@ -212,8 +295,63 @@ impl<T: Timestamp> ProgressSender<T> {
                 target_wake.notify();
             }
             #[cfg(feature = "transport")]
-            SenderInner::Network { send_fn } => {
+            SenderInner::Network { send_fn, .. } => {
                 send_fn(changes);
+            }
+        }
+    }
+}
+
+impl<T: Timestamp> ProgressSender<T> {
+    /// Seal this worker's progress stream to the peer: the marker travels in
+    /// order behind every batch sent before it, and nothing may follow it.
+    pub(crate) fn seal(&self) {
+        match &self.inner {
+            SenderInner::Local {
+                buffer,
+                target_wake,
+            } => {
+                if let Ok(mut buf) = buffer.lock().or_poison("progress channel") {
+                    debug_assert!(!buf.sealed, "a progress stream was sealed twice");
+                    buf.sealed = true;
+                }
+                target_wake.notify();
+            }
+            #[cfg(feature = "transport")]
+            SenderInner::Network {
+                seal_fn, sealed, ..
+            } => {
+                sealed.store(true, std::sync::atomic::Ordering::SeqCst);
+                seal_fn();
+            }
+        }
+    }
+}
+
+impl<T: Timestamp> Drop for ProgressSender<T> {
+    fn drop(&mut self) {
+        // A lane closes when its sender goes away (the worker finished or
+        // stopped). In-process, the shared buffer records it. On the network,
+        // a sender that never sealed sends the abandon marker behind its last
+        // batch; a sealed one's lane closes with its end-of-stream or the link
+        // (the receive bridge records both).
+        match &self.inner {
+            SenderInner::Local {
+                buffer,
+                target_wake,
+            } => {
+                if let Ok(mut buf) = buffer.lock().or_poison("progress channel") {
+                    buf.closed = true;
+                }
+                target_wake.notify();
+            }
+            #[cfg(feature = "transport")]
+            SenderInner::Network {
+                abandon_fn, sealed, ..
+            } => {
+                if !sealed.load(std::sync::atomic::Ordering::SeqCst) {
+                    abandon_fn();
+                }
             }
         }
     }
@@ -225,16 +363,29 @@ impl<T: Timestamp> ProgressReceiver<T> {
         Self { buffer }
     }
 
-    /// Drain all queued progress batches from this peer.
-    ///
-    /// Returns an iterator over batches in FIFO order.
-    /// Each batch is a `Vec<ProgressChange<T>>` as sent by the peer.
-    pub fn drain_all(&self) -> crate::Result<Vec<Vec<ProgressChange<T>>>> {
+    /// Drain all queued progress batches from this peer, in FIFO order.
+    #[cfg(test)]
+    pub(crate) fn drain_all(&self) -> crate::Result<Vec<ProgressBatch<T>>> {
+        Ok(self.drain_with_state()?.0)
+    }
+
+    /// Drain all queued progress batches from this peer, in FIFO order, with
+    /// the lane's state after them: a seal (or close) covers exactly the
+    /// batches drained with it, because the sender records it after them.
+    pub(crate) fn drain_with_state(&self) -> crate::Result<(Vec<ProgressBatch<T>>, LaneState)> {
         let mut buf = self.buffer.lock().or_poison("progress channel")?;
-        Ok(buf.queue.drain(..).collect())
+        let batches = buf.queue.drain(..).collect();
+        Ok((
+            batches,
+            LaneState {
+                sealed: buf.sealed,
+                closed: buf.closed,
+            },
+        ))
     }
 
     /// Returns `true` if there are queued progress updates.
+    #[cfg(test)]
     pub fn has_pending(&self) -> crate::Result<bool> {
         let buf = self.buffer.lock().or_poison("progress channel")?;
         Ok(!buf.queue.is_empty())
@@ -281,9 +432,7 @@ pub fn create_progress_channels<T: Timestamp>(
                 continue; // No self-channel.
             }
 
-            let shared = Arc::new(Mutex::new(SharedBuffer {
-                queue: VecDeque::new(),
-            }));
+            let shared = Arc::new(Mutex::new(SharedBuffer::new()));
 
             let sender = ProgressSender::local(Arc::clone(&shared), wake_handles[dst].clone());
             let receiver = ProgressReceiver::new(shared);
@@ -320,8 +469,14 @@ mod tests {
         let w1 = &channels[1];
         let batches = w1.receivers[0].as_ref().unwrap().drain_all().unwrap();
         assert_eq!(batches.len(), 2);
-        assert_eq!(batches[0], vec![ProgressChange::source(0, 0, 42u64, 1)]);
-        assert_eq!(batches[1], vec![ProgressChange::source(0, 0, 42u64, -1)]);
+        assert_eq!(
+            batches[0].root,
+            vec![ProgressChange::source(0, 0, 42u64, 1)]
+        );
+        assert_eq!(
+            batches[1].root,
+            vec![ProgressChange::source(0, 0, 42u64, -1)]
+        );
     }
 
     #[test]
@@ -357,7 +512,7 @@ mod tests {
             .unwrap();
         assert_eq!(batches.len(), 10);
         for (i, batch) in batches.iter().enumerate() {
-            assert_eq!(batch[0].time, i as u64);
+            assert_eq!(batch.root[0].time, i as u64);
         }
     }
 
