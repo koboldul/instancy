@@ -252,9 +252,11 @@ Real progress batches are capped below both reserved counts, so the markers
 are unambiguous. The acknowledgement travels on the sender's payload lane,
 not the priority control channel: the receiver of an ack has therefore
 already received (demultiplexed into its inbound queues) every data frame the
-acknowledging node sent before it. A data push that races with retirement
-re-checks the link after enqueueing and fails instead (see step 3), so no
-data frame can follow the ack unnoticed.
+acknowledging node sent before it. A data push and the link's retirement are
+ordered by a per-link admission lock: a record is enqueued before the link
+retires, and so ahead of the ack, or refused (see step 3), so no data frame
+can follow the ack. A record enqueued before retirement is not reported lost
+when the link retires before its push returns.
 
 **Protocol.**
 
@@ -284,8 +286,14 @@ data frame can follow the ack unnoticed.
    `handshake_timeout`): it waits for its outbox forwarders to hand their
    lanes to the transport and, in Shared mode, for a flush barrier on each
    manager's payload queue (`SharedPeerManager::flush`) before
-   unregistering, because the shared bridge drops queued frames of
-   unregistered dataflows. The lanes can still hold frames peers need: our
+   unregistering, so the frames are on their connections before per-job
+   managers are released. Past the bound nothing queued is lost while the
+   managers are kept: the forwarders drain on, and a Shared registration is
+   removed only once its session's payload senders, which hold its lane, are
+   gone and the bridge has handled the frames they queued (a per-job manager
+   closed after the bound drops what is still queued, but closes its
+   connections, which its peers see). The lanes can
+   still hold frames peers need: our
    goodbye and our acknowledgements of their goodbyes (a peer whose goodbye
    retired our link may still be waiting for our ack), or our final progress
    for a peer that cancelled and is still draining (`drain_on_cancel`). Once every local worker has finished, teardown also lets the
@@ -564,13 +572,19 @@ the ack. It then detects the link loss (EOF on its connection) and still
 reports its own local result.
 Frames still waiting in a shared manager's bridge queue (not yet on a
 connection's writer queue) are lost when an application drops the last
-reference to that manager outside a dataflow's teardown. A peer that is
+reference to that manager outside a dataflow's teardown. (A failed
+`spawn_cluster` holds the managers until its `Cancel` has passed their
+bridges, bounded by its handshake timeout and as long as its tokio runtime
+runs, so releasing per-job managers there does not lose the `Cancel`.) A peer that is
 partitioned but whose connection never fails is not detected: the dataflow
 waits until the connection fails or the application reports the node down
 (`report_node_leave`). If a `Cancel` broadcast times out (its control queue
 stayed full for `handshake_timeout`) and the local workers then still succeed,
-a Shared-mode peer that never received the `Cancel` may miss the goodbye too,
-because the goodbye is dropped when the dataflow unregisters. A frame that
+a Shared-mode peer that never received the `Cancel` gets the goodbye only
+once whatever blocked the `Cancel` clears, and only while the managers are
+kept: the goodbye stays queued behind it (the registration is removed only
+after its last frame), and a per-job manager released meanwhile closes its
+connections instead. A frame that
 arrives while the node tears down (after its last link resolved) may not be
 read at all; corruption in it is then not seen. Detection of protocol
 violations assumes a peer running this protocol: a peer that sends data on a
@@ -587,6 +601,129 @@ before it, so the reason may be `NetworkError` instead of `PeerCancelled`.
 Since protocol version 6 every frame is checksummed in both modes, and a
 Shared-mode frame out of sequence (lost or duplicated) or off its pinned
 connection is corrupt traffic, reported at once.
+
+#### 5.5.4 The coordinator, checked exhaustively
+
+The coordinator's decisions live in `Coordinator`, which awaits nothing and
+does no I/O but logging (which the check does not see): the
+`LifecycleMachine`, and what is decided around it (the text of each `Cancel`,
+the escalations, whether an announcement goes out, teardown's choices).
+`ClusterLifecycle::run` only waits for what comes next (its biased `select!`
+and the grace timers), asks the coordinator, and performs what it decides,
+reading the dataflow token through the coordinator in the same order as it did
+before the decisions moved.
+
+`runtime::cluster_lifecycle::exhaustive` (a test module) drives the real
+`Coordinator` through every order in which its events can reach it, for one
+peer, within small bounds. Written by hand: the producers that feed the
+coordinator's event channel and how they interleave (the io forwarder, the
+control dispatcher, the progress bridges, the data bridge, the outbox
+forwarder and the workers), the driver's scheduling around its decisions (its
+biased `select!`, its awaits, its grace timer, teardown's phases), the
+transport in each mode (Shared with our lane and the peer's frames on one
+connection or on two, Dedicated; in both, a `Cancel` can overtake lane frames
+queued before it, and only the one frame the transport was already taking can
+overtake a `Cancel` queued before it, either way; in Shared mode a write that
+is not ours, such as an RTT probe or another dataflow's frame, can fail our
+lane, and a notice the transport queues after the end of the read side can
+reach the coordinator first, as the transport hands that end on from a task
+of its own), the peer and our workers. Every configuration includes a local
+cancellation (a requested stop or a failure), the bridges cancelled from
+outside, workers that finish after teardown (with our frames still in the
+transport written, or lost to a write that fails, until they do), and at most
+one fault: a write error or a reset (transport faults), or records lost on
+their way in and corrupt frames (inbound faults). The dataflow token holds its
+reasons as values, and it can change between any two of the coordinator's
+reads of it. The driver awaits its `Cancel` broadcasts while the environment
+moves, its `select!` can take an expired grace deadline with an event queued
+since it found none, and teardown lets the inbound bridges drain (when every
+worker is done) and waits for them for a bound, then applies the lost records
+and corrupt traffic it finds queued. States are deduplicated exactly, and the
+search is breadth first, so every finding comes with a shortest trace.
+
+On every step, a copy of the decisions as the driver made them before
+`Coordinator` existed takes the same step, from the same state and with the
+token changing the same way, and must read the token in the same order, take
+the same effects, publish the same result and lead to the same state. With
+two peers, a test does the same on runs written out and on random ones (the
+token does not change between the reads of one decision there).
+
+The properties:
+
+1. *Termination*: once the peer has gone, the machine always finishes. No
+   state is a dead end: the machine has finished, or something is bound to
+   happen (faults, cancellations, the abort, the peer's goodbye, ack and
+   `Cancel`, and a write that is not ours may never happen).
+2. *NoLossWithoutCause*: a run reports a data loss only if a send to the
+   peer failed, a read of the connection that carries our frames failed (in
+   Dedicated mode a reset fails the reader at once, and the writer only at
+   its next write), records addressed to us were lost on their way in, or
+   corrupt traffic reached us.
+3. *NoFalseSettle*: a failed send is never settled as a failure while the
+   peer's `Cancel`, goodbye or ack is still on its way to the coordinator,
+   nor by the grace period with one already queued, or once the peer has
+   said goodbye and the link has closed fully.
+4. *NoOkAfterFailedSend*: a run whose send had already failed when its
+   workers succeeded (when the last one reported its success) ends `Ok` only
+   if the peer retired the link or cancelled.
+5. *NoOkOverKnownLoss*: a run whose records never reached the peer ends `Ok`
+   only if the peer cancelled, provided our side had already seen the
+   connection that carries them fail when the workers succeeded.
+6. *NoOkOverInboundLoss*: a run never ends `Ok` if records addressed to us
+   were lost on their way in, or corrupt traffic reached us, before teardown
+   began.
+
+(1) and (2) hold in every configuration. (3) to (6) do not:
+
+- (3), Shared: after a send fails (also on a write that is not ours), the
+  peer's end-of-stream can be applied after its `ControlClosed`; nothing
+  settles the send then (only `ControlClosed` or a link failure does), so
+  the grace period holds a loss although the peer said goodbye and its link
+  closed.
+- (3), Dedicated: while draining, the outbox forwarder's refusal of our
+  goodbye is a second `SendFailed`, which settles the first at once as a loss
+  although the peer's `Cancel` is on its way. The grace period also holds a
+  loss after the peer's goodbye, as in Shared mode.
+- (3), split Shared and Dedicated: `select!` finds no event, the peer's
+  `Cancel` is queued next, and it still takes the expired grace deadline,
+  which settles the failed send as a link failure with the `Cancel` waiting.
+- (4) and (5): a write fails before the last worker succeeds, but its
+  `SendFailed` is applied after that success. Draining takes it for the
+  failure of our goodbye, marks the link lost and ends `Ok`, although the
+  records queued before it never reached the peer. And when the bridges are
+  cancelled from outside while a worker still runs, teardown comes first and
+  applies no `SendFailed`: a write that failed just before, or one of what we
+  queued that the transport still writes and that fails after, is heard by
+  nobody, and the worker's later success ends `Ok`.
+- (6): teardown waits for the inbound data bridges only for a bound, and a
+  bridge that reports later is not heard; it cancels the progress bridges
+  first, and they never read a corrupt frame already queued for them; and
+  when the bridges are cancelled from outside before every worker has
+  finished, a loss held during a cancellation is dropped, and lost records
+  queued for teardown are ignored, so a worker's later success ends `Ok`.
+
+These are recorded (`KNOWN_FAILURES`, and a golden file for each
+configuration, like `tests/progress_conformance.golden`: for each property
+the number of violations, the set of their identities, the environment's
+side of each violating state, and a shortest trace), so any change to them
+fails the check until the golden files are updated, and a fix shows as
+identities removed and none added. The files only shrink: CI fails a pull
+request that adds an identity, unless it changes the model and bumps
+`MODEL_VERSION`. Not covered: several peers, a data
+channel that ends without its close sentinel, an oversize frame, an encoding
+failure, a corrupt control message or corrupt framing, a write reported
+failed although its frame went out whole (a stream whose flush fails after
+sending everything; TCP's flush does nothing), a `Cancel` broadcast that
+times out (a stalled connection; the driver then counts it as sent), a
+`Cancel` the peer sends after unregistering the dataflow in split Shared
+mode, once its registration is gone or its lane has failed (it may then take
+another connection), a write that is not ours failing,
+after the peer has gone, on the connection the peer's frames arrive on in
+split Shared mode (a reset of it, the run's one fault, has a similar effect,
+but not together with another fault or with inbound faults), data pushes
+(and the `SendFailed` a push reports of its own), the peer's own machine and
+a peer that never goes away. See the module's documentation for the details,
+and `docs/testing/nextest.md` for how to run it.
 
 ### 12.5 Dynamic Cluster Scaling
 
@@ -673,10 +810,10 @@ tx.send(MembershipEvent::NodeJoined { node_id: "node-2".into(), logical_workers:
 
 When the runtime receives a `MembershipEvent::NodeJoined` event:
 
-1. **Clear "down" state**: If the node was previously marked as down, the peer registry clears it. This allows future `spawn_cluster` calls to include the node.
+1. **Clear "down" state**: If the node was previously marked as down, the peer registry clears it, so a later `spawn_cluster` that includes the node is no longer cancelled at once.
 2. **Connection on demand**: New connections to the node are established lazily — the connection pool calls `ConnectionManager` the first time a dataflow needs to communicate with the node.
-3. **Topology update**: The live `ClusterTopology` is updated with the new node. Already-running dataflows are **not** affected.
-4. **Worker assignment**: New logical worker indices are allocated for the joining node's workers in subsequent `spawn_cluster` calls.
+3. **Topology update**: The live `ClusterTopology` (`RuntimeHandle::current_topology()`) gains the node; a rejoin with a different worker count updates the node's count. Already-running dataflows are **not** affected.
+4. **Spawning on the new topology**: `spawn_cluster` runs on the topology passed to it, not on the live one. To include the new node, pass a topology that contains it, for example `current_topology()`. Worker indices follow node-id order, so adding a node can renumber the workers of the nodes that sort after it; every node of one dataflow must use the same topology (the handshake checks this).
 
 **Important**: Existing in-flight data is NOT migrated. Only new dataflows (or re-spawned dataflows) take advantage of the expanded topology. This ensures progress tracking remains consistent — a timestamp that has already been produced cannot change its routing.
 
@@ -690,11 +827,11 @@ When the runtime receives a `MembershipEvent::NodeLeft` event:
 
 #### Consistency Guarantees
 
-- **Progress safety**: A departed node's outstanding capabilities are treated as "released" — the frontier advances past any timestamps that only the lost node could produce. This is safe because no more data at those timestamps will arrive.
-- **At-most-once by default**: If a node fails mid-computation, records being processed by that node may be lost. Applications requiring exactly-once semantics must use the checkpoint/recovery mechanism.
+- **Progress safety**: A dataflow that loses a node is cancelled; it never completes. instancy does not release a departed node's capabilities, because records only that node held would be lost.
+- **No silent loss**: A dataflow that loses a node fails; it never reports success with records missing. instancy has no checkpointing: an application that needs the result re-runs the dataflow, with a fresh `DataflowId`.
 - **No split-brain**: The application is the single source of truth for cluster membership. The runtime trusts the membership events and does not perform its own consensus or health probing.
-- **Zero-worker events ignored**: `NodeJoined` events with `logical_workers == 0` are silently dropped.
-- **Idempotent**: Duplicate join events for an existing node or leave events for an unknown node are handled gracefully.
+- **Zero-worker events ignored**: `NodeJoined` events with `logical_workers == 0` are dropped (with a warning).
+- **Idempotent**: Duplicate join events for an existing node or leave events for an unknown node are handled gracefully. A repeated join with a different worker count updates the node's count.
 
 #### Example: Kubernetes Integration
 
@@ -1025,7 +1162,7 @@ Process
 
 ## Cross-process integration testing model
 
-The former `CROSS_PROCESS_INTEGRATION.md` design has been merged here and updated to match the current required-connection-factory model.
+The `instancy-integration` crate runs clusters of real OS processes. For the Shared transport its aim is to show that a dataflow never reports `Ok` with lost or wrong data, and never hangs, under node kills, restarts, membership events and connection faults.
 
 ### Problem and goals
 
@@ -1034,44 +1171,78 @@ instancy's in-process cluster tests validate protocol behavior, but they do not 
 1. Start multiple node processes, each hosting its own `RuntimeHandle`.
 2. Coordinate cluster startup from a test-side coordinator.
 3. Feed data, collect outputs, and assert correctness across nodes.
-4. Clean up reliably on success, failure, or timeout.
+4. Inject faults: kill and restart processes, report membership changes, and slow or break single connections.
+5. Clean up reliably on success, failure, or timeout.
 
 ### Architecture
 
-- **Coordinator process**: starts child node processes, sends control commands, gathers progress/results, and tears everything down.
-- **Node process**: hosts a long-lived runtime plus a control-plane agent that can bind listeners, establish peer connections through the current connection-factory path, spawn a cluster dataflow, feed inputs, collect outputs, and cancel/shutdown.
+- **Coordinator** (`TestCoordinator`, in the test process): starts the `instancy-test-node` processes, sends them commands, records each node's completion events and its stdout and stderr (`node_log`), and kills every process it started when dropped.
+- **Node process**: hosts a long-lived runtime and an agent that serves commands concurrently, so a command is answered while another one's work (a spawn handshake, a blocked feed) runs.
 - **Two independent communication layers**:
-  - **Control plane**: coordinator ↔ node process, for orchestration messages.
-  - **Data plane**: node ↔ node, for instancy exchange/progress/control traffic carried by the runtime transport.
+  - **Control plane**: coordinator ↔ node, length-prefixed JSON with request IDs, plus unsolicited `DataflowCompleted` events.
+  - **Data plane**: node ↔ node, instancy's own transport.
 
 ### Control protocol
 
-The coordinator protocol remains length-prefixed JSON with request correlation:
+- Dedicated transport: `BindListener`, `ConnectPeers`, `SpawnDataflow`.
+- Shared transport: `BindPeerListener`, `ConfigurePeers`, `SpawnShared`; `SnapshotPools` reports each peer manager a node holds, with its connections' queued frames, pinned lanes and frames written (`SharedPeerManager::metrics_snapshot`).
+- Membership: `ReportNodeLeave`, `ReportNodeJoin`.
+- Every dataflow: `FeedData`, `CloseInputs`, `CollectOutput`, `CancelDataflow`; and `Shutdown`.
 
-- `BindListener` / `ListenerReady`
-- `ConnectPeers` / `PeersConnected`
-- `SpawnDataflow` / `DataflowSpawned`
-- `FeedData`, `CloseInputs`, `CollectOutput`, `CancelDataflow`, and `Shutdown`
-- unsolicited `DataflowCompleted` events
+### Shared transport, relay and membership
 
-### Coordinator and node responsibilities
+`TestCoordinator::start_shared` starts a Shared-transport cluster:
 
-- The coordinator decides which nodes participate and in what topology.
-- Each node owns its local `DataflowHandle`, input senders, and output receivers.
-- Cluster spawn is still synchronized by the runtime handshake and ready barrier; the coordinator's orchestration ensures every node reaches `spawn_cluster()` with the same topology and `DataflowId`.
-- Connection establishment in tests must use the same current application-facing connection factory path rather than bypassing the pool with ad-hoc pre-established sockets.
+- Each node binds one peer listener for its life and keeps one set of `SharedPeerManager`s per node set, created by the first `SpawnShared` on that node set. Connections are made through the application's `ConnectionFactory`: the node with the higher ID dials, and a short prefix names it, its incarnation and the node set (`src/peer_link.rs`).
+- Every node-to-node connection goes through a relay (`src/relay.rs`), with one route per pair of nodes, from dialer to acceptor. The relay forwards bytes unchanged until told to apply a fault to one connection: a delay, a throttle, a stall (until healed), a one-way stall, a close (FIN both ways) or a reset (RST both ways). A stall stops all I/O on the connection's two sockets, so it hides even one side's end (a FIN, a reset, a killed process) from the other until the heal: stalling every connection of a node partitions it. A one-way stall stops only the direction from one side: the relay stops reading that side's socket, so once the socket buffers fill its writes block (TCP backpressure), while the other direction flows. The relay counts the bytes it forwards from each side of a live connection. A close or reset drops the bytes the relay has read and not yet written, so a close can deliver a stream cut short and then a clean FIN, which real TCP never does. The relay also reads the node set each connection serves from the dialer's prefix as it forwards it, so a fault can be aimed at one node set's connection.
+- The coordinator is the membership layer. After `kill_node` it reports the node left to every survivor. `restart_node` starts a new process under the same ID as the next incarnation, points the relay's routes into it at its new listener, and `report_join` reports it back. A failed connection is not a departure, so it gets no membership event.
+- At the end of a test, `TestCoordinator::shutdown` sends `Shutdown` to every node the test left running. Each must answer within 20 s, once its runtime has shut down, and its process must then exit with success within 10 s: a hang or a crash at exit fails the test, with every node's log. A node exits once the coordinator has closed its end of the control connection, which it does once it has the answer: a process that exits with the connection open may reset it (Windows does), and the reset can overtake the answer. Nodes the test killed or already shut down are not held to it.
 
-### Recommended test scenarios
+### What every check requires
 
-- basic two-node pass-through
-- cross-process exchange routing
-- distributed word count over multiple timestamps
-- iterative/feedback computation across processes
-- three-node topologies
-- multiple workers per node
-- distributed cancellation
-- parallel dataflows sharing the same runtime
-- node crash / peer disconnect failure paths
+`check_run` (`tests/support/scenarios.rs`) checks one dataflow:
+
+- every node gives an outcome within 30 s (`OUTCOME_DEADLINE`): a hang is a failure. The outcomes of a scenario's dataflows share one such deadline;
+- each worker of a node that reports `Ok` output exactly what its workload's reference says (`src/workloads.rs`);
+- `Err`, or `Dead` from a process the test killed or shut down, is allowed only on a dataflow a fault touched;
+- no process exits on its own.
+
+The workloads (`src/workloads.rs`) cover exchange, multi-epoch sums, word count, join, iterate (`IterativeExchange`: values double round a loop that exchanges them, and leave it on the worker of their last round) and staged fan-out and fan-in (`StagedFanOutFanIn`: every result is gathered on worker 0; in a cluster the fan-out must be the total worker count).
+
+Tests run under nextest's `ci` profile (`docs/testing/nextest.md`): no retries, and at most 120 s per test.
+
+### Scenarios
+
+- `shared_cluster`: a healthy cluster, a killed node, a dataflow that leaves out the killed node, a restart, kills during spawn and teardown, and a node killed behind a partition: every connection to and from it stalled, so its death reaches the survivors only through the leave report, which must cancel every dataflow on each survivor, each then failing with "peer node down".
+- `shared_connection_faults`: one connection delayed, throttled or stalled (exact output), stalled for 15 s, longer than the spawn handshake timeout, from before the input or from as the dataflows finish (exact output after the heal), or reset or closed (only the dataflows between its two nodes fail). And R58 of the connection-liveness design: dataflow Y ends on a while a one-way stall of the connection carrying dataflow X from a has blocked a's manager bridge task (its writer queue full behind a full socket), holding Y's goodbye and acknowledgement to b, for longer than the handshake timeout; after the heal Y must end `Ok` and exact on b. a's bounded teardown flush gives up first, but a keeps Y's registration until those frames have been handled instead of dropping them, so they reach b after the heal (before, b's Y never ended). The stall itself, which delays Y on its healthy connection, remains until the shared bridge is gone (R57).
+- `shared_graceful_exit`: a node that exits after `Ok` while its peers still run the dataflow.
+- `fault_campaign`: the randomized campaign below.
+- `relay`, `harness_control`: the harness's own parts, including a shutdown that must fail when a node hangs or crashes at exit.
+- `cross_process`, `comprehensive`, `failure_and_scaling`: the Dedicated transport.
+
+### Randomized fault campaign
+
+`tests/fault_campaign.rs` runs seeded schedules (rules in `tests/support/campaign.rs`) on four nodes, a–d, with two workers each and two pooled connections per pair. A seed fixes:
+
+- three dataflows, each a random workload (one of the six kinds) on a random three or four nodes, fed five epochs of input, 300 records a feed, so data is in flight when a fault hits;
+- one to three faults, each fired after a random epoch: at most one kill (plain, or behind a partition), resets, closes, delays (1–100 ms), throttles (32–256 KiB/s) and stalls (0.5–2 s, or for a quarter of them 11–13 s, longer than the spawn handshake timeout; then healed). A link fault names a route within the node set of one of the dataflows, and which of that node set's connections on the route it hits.
+
+After a kill the node is reported left. A partition kill first stalls every connection to and from the node (but one an earlier close or reset ended, which a stall no longer holds), then kills it: the stalled connections must still be live when it is reported left, and the survivors' reports together must cancel at least every dataflow on it that no earlier fault touched (one survivor's count can be lower, since a survivor that cancels tells the others); then the partition heals. Half the kills of either kind restart the node: it is reported joined and one more dataflow runs on all four nodes, which must be exact. A kill touches the dataflows on the killed node, and a reset or close touches the dataflows of the node set whose connection it hit; slowing a connection touches nothing, and a fault that finds no live connection to hit did not happen. Every dataflow passes `check_run`. A feed or close a node refuses is allowed only on a touched dataflow; one it never answers (within 30 s) is a hang, a failure on any dataflow. A seed's run, its clean shutdown included, must finish within 90 s. A failing seed's panic message is its bug report: the seed, its schedule, what the run did, every dataflow's outcomes and every node's log.
+
+Seeds 1–6 run with the rest of the harness:
+
+```sh
+cargo nextest run -p instancy-integration --profile ci
+```
+
+The long campaign is an ignored test, run on purpose. Each seed must finish within 90 s, but many seeds in one test take far longer than nextest's 120 s limit under the `ci` profile, so run it without that profile:
+
+```sh
+INSTANCY_CAMPAIGN_SEEDS=50 INSTANCY_CAMPAIGN_FIRST_SEED=1000 \
+  cargo nextest run -p instancy-integration --run-ignored only -E 'test(=campaign_long)'
+```
+
+It runs `INSTANCY_CAMPAIGN_SEEDS` seeds (200 by default) from `INSTANCY_CAMPAIGN_FIRST_SEED` (1000 by default), in order, and stops at the first failing seed. To rerun one seed, set the first seed to it and the count to 1.
 
 ### Notes carried forward from the original design
 

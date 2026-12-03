@@ -120,8 +120,7 @@ invariant checker, `instancy::progress::check`. It watches progress tracking
 without changing how a dataflow runs, and records a violation when:
 
 - **V1**: an operator consumes data behind its input frontier;
-- **V4**: a worker force-closes or finishes while work is outstanding, or an
-  exhausted input never gets an empty frontier;
+- **V4**: a worker force-closes or finishes while work is outstanding;
 - **V6**: a progress frame breaks the wire rules (a split batch that is not
   positives-first, a batch after end-of-stream);
 - **V7**: a worker's frontier claims a location is done while records,
@@ -148,23 +147,18 @@ Two test suites build on it:
 
 - `tests/progress_conformance.rs` runs dataflow shapes on every execution
   path, transport, worker count and channel capacity, and checks exact
-  outputs plus the checker's findings. How each case fails today is
-  recorded in the golden file `tests/progress_conformance.golden`, with
-  violations located at an operator port: a case must fail exactly as
-  recorded, and a case the file does not list must pass. (Frontier
-  findings, V1 `late-data` and V7 `frontier-ahead-of-work`, depend on
-  scheduling: one may be missing, or sit at another port the same shape and
-  path showed; `CONFORMANCE_STRICT=1` judges them exactly too.) The
-  `EXPECTED_FAILURES` table explains every recorded failure by audit
-  finding. CI runs a bounded subset; run the whole matrix with
+  outputs plus the checker's findings, judged exactly. Every case must pass:
+  since port-counted progress the golden file
+  `tests/progress_conformance.golden` lists no failing case, and the
+  `EXPECTED_FAILURES` table that explains it is empty. CI runs a bounded
+  subset with the other tests and the whole matrix in its own job; run the
+  whole matrix with
   `cargo test -p instancy --all-features --test progress_conformance -- --ignored --test-threads=1 full_conformance_matrix`.
   The module docs say how to record runs and regenerate the golden file;
   every change to it must cite the audit finding behind it.
-- `tests/audit_repros.rs` holds the correctness audit's repro tests. They
-  are timing-sensitive races, so they run on demand:
-  `cargo test -p instancy --all-features --test audit_repros -- --ignored --exact audit_repros_match_table`
-  runs every repro and checks that the ones listed as failing today still
-  fail exactly as recorded and the rest pass.
+- `tests/audit_repros.rs` holds the correctness audit's repro tests, one
+  module per area. Each asserts correct behaviour for a bug the audit found;
+  they run with the rest of the suite.
 
 ## Related Examples
 

@@ -12,10 +12,38 @@
 //! 3. Parking (condvar) — near-zero CPU, woken by new tasks
 //! 4. Shutdown — threads above `min_threads` exit after idle timeout
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread::{self, JoinHandle};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
+
+// Schedule tests substitute modeled synchronization and threads for the
+// pool's park/wake protocol (Linux only): Loom's under `--cfg instancy_loom`
+// (see `pool_loom`), Shuttle's under `--cfg instancy_shuttle` (see
+// `pool_shuttle`).
+#[cfg(all(test, target_os = "linux", instancy_loom))]
+use loom::{
+    sync::{
+        Condvar, Mutex,
+        atomic::{AtomicBool, AtomicUsize},
+    },
+    thread::{self, JoinHandle},
+};
+#[cfg(all(test, target_os = "linux", instancy_shuttle))]
+use shuttle::{
+    sync::{
+        Condvar, Mutex,
+        atomic::{AtomicBool, AtomicUsize},
+    },
+    thread::{self, JoinHandle},
+};
+#[cfg(not(all(test, target_os = "linux", any(instancy_loom, instancy_shuttle))))]
+use std::{
+    sync::{
+        Condvar, Mutex,
+        atomic::{AtomicBool, AtomicUsize},
+    },
+    thread::{self, JoinHandle},
+};
 
 use crossbeam_deque::{Injector, Steal};
 
@@ -539,7 +567,195 @@ fn worker_thread_loop(state: &PoolState) {
     }
 }
 
-#[cfg(test)]
+/// One worker, never above the minimum: no thread is spawned on demand and
+/// none exits idle. Used by the schedule tests below.
+#[cfg(all(test, target_os = "linux", any(instancy_loom, instancy_shuttle)))]
+fn one_worker() -> WorkerPoolConfig {
+    WorkerPoolConfig {
+        min_threads: 1,
+        max_threads: 1,
+        idle_shutdown: Duration::from_secs(3600),
+        spin_limit: 1,
+        yield_limit: 2,
+    }
+}
+
+/// Model-checked tests of the park/wake protocol, under Loom (Linux,
+/// `RUSTFLAGS="--cfg instancy_loom"`; see `docs/testing/nextest.md`). One
+/// worker runs the real loop while the model thread registers an executor
+/// and then shuts the pool down; Loom explores every interleaving of the
+/// operations it sees, without a preemption bound. Loom's
+/// `Condvar::wait_timeout` never times out, so a missed notification
+/// deadlocks the model instead of waiting for the idle timeout. The Crossbeam
+/// injector is invisible to Loom, and stays empty here; submitted
+/// activations and an idle shutdown are tested under Shuttle (`pool_shuttle`).
+#[cfg(all(test, target_os = "linux", instancy_loom))]
+mod pool_loom {
+    use super::*;
+    use crate::dataflow::DataflowId;
+    use crate::runtime::DataflowCompletion;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::AtomicUsize as Count;
+    use std::task::{Context, Poll};
+
+    /// Run `body` in every interleaving Loom distinguishes; return how many
+    /// executions passed. The bounds are set here only.
+    fn explore(passed: &'static Count, body: impl Fn() + Sync + Send + 'static) -> usize {
+        for var in [
+            "LOOM_MAX_PREEMPTIONS",
+            "LOOM_MAX_BRANCHES",
+            "LOOM_MAX_PERMUTATIONS",
+            "LOOM_MAX_DURATION",
+            "LOOM_CHECKPOINT_FILE",
+        ] {
+            assert!(
+                std::env::var_os(var).is_none(),
+                "{var} would change the model's bounds"
+            );
+        }
+        passed.store(0, Ordering::Relaxed);
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = None;
+        builder.max_branches = 10_000;
+        builder.max_permutations = None;
+        builder.max_duration = None;
+        builder.check(move || {
+            body();
+            passed.fetch_add(1, Ordering::Relaxed);
+        });
+        let executions = passed.load(Ordering::Relaxed);
+        println!("{executions} executions, no preemption bound");
+        assert!(executions > 0, "no execution ran");
+        executions
+    }
+
+    /// Signals each poll, and completes.
+    struct SignalsPoll(loom::sync::mpsc::Sender<()>);
+
+    impl Future for SignalsPoll {
+        type Output = crate::Result<bool>;
+
+        fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+            let _ = self.0.send(());
+            Poll::Ready(Ok(true))
+        }
+    }
+
+    /// An executor registered while the worker heads for the park mutex is
+    /// polled, once, to completion without the idle timeout.
+    #[test]
+    fn registered_executor_wakes_the_worker() {
+        static PASSED: Count = Count::new(0);
+        explore(&PASSED, || {
+            let pool = WorkerPool::new(one_worker()).unwrap();
+            let registry = pool.create_registry(None).unwrap();
+            let (polled, polls) = loom::sync::mpsc::channel();
+            let (completion, notifier) = DataflowCompletion::new();
+            registry.register(
+                Box::pin(SignalsPoll(polled)),
+                notifier,
+                DataflowId::from_bytes([0x28; 16]),
+                0,
+            );
+            polls.recv().expect("the executor is polled");
+            pool.shutdown();
+            assert!(polls.try_recv().is_err(), "the executor is polled once");
+            assert!(completion.wait().is_ok(), "the executor completed");
+            assert_eq!(pool.thread_count(), 0);
+        });
+    }
+}
+
+/// Schedule tests of the park/wake protocol, under Shuttle (Linux,
+/// `RUSTFLAGS="--cfg instancy_shuttle"`; see `docs/testing/nextest.md`). One
+/// worker runs the real loop while the test thread submits an activation or
+/// shuts the pool down. The Crossbeam injector is opaque to both tools:
+/// Loom's pruning treats its push and steal as unrelated and misses the lost
+/// wakeup, and Shuttle's exhaustive search of a submission does not finish,
+/// so Shuttle samples a fixed set of its schedules with PCT. An idle
+/// shutdown is searched exhaustively. Shuttle's `Condvar::wait_timeout`
+/// never times out, so a missed notification deadlocks the test instead of
+/// waiting for the idle timeout.
+#[cfg(all(test, target_os = "linux", instancy_shuttle))]
+mod pool_shuttle {
+    use super::*;
+    use crate::worker::{OperatorActivation, WorkerId};
+    use std::sync::atomic::AtomicUsize as Count;
+
+    /// The only seed: `SHUTTLE_RANDOM_SEED` must be unset.
+    const SEED: u64 = 0x285;
+    /// Sampled executions, not distinct interleavings.
+    const EXECUTIONS: usize = 5_000;
+
+    /// An activation submitted while the worker heads for the park mutex
+    /// runs, once, without the idle timeout.
+    #[test]
+    fn submitted_activation_wakes_the_worker() {
+        static PASSED: Count = Count::new(0);
+        assert!(
+            std::env::var_os("SHUTTLE_RANDOM_SEED").is_none(),
+            "SHUTTLE_RANDOM_SEED would replace the test's seed"
+        );
+        PASSED.store(0, Ordering::Relaxed);
+        let mut config = shuttle::Config::new();
+        config.stack_size = 0x10_0000;
+        config.max_steps = shuttle::MaxSteps::FailAfter(10_000);
+        config.max_time = None;
+        let scheduler = shuttle::scheduler::PctScheduler::new_from_seed(SEED, 3, EXECUTIONS);
+        let executions = shuttle::Runner::new(scheduler, config).run(|| {
+            let pool = WorkerPool::new(one_worker()).unwrap();
+            let (ran, runs) = shuttle::sync::mpsc::channel();
+            pool.submit(OperatorActivation::new(
+                WorkerId(0),
+                "submitted",
+                0,
+                move || {
+                    let _ = ran.send(());
+                },
+            ));
+            runs.recv().expect("the activation runs");
+            pool.shutdown();
+            assert!(runs.try_recv().is_err(), "the activation runs once");
+            assert_eq!(pool.tasks_completed(), 1);
+            assert_eq!(pool.thread_count(), 0);
+            PASSED.fetch_add(1, Ordering::Relaxed);
+        });
+        println!("seed {SEED:#x}: {executions} sampled executions");
+        assert_eq!(executions, EXECUTIONS);
+        assert_eq!(PASSED.load(Ordering::Relaxed), EXECUTIONS);
+    }
+
+    /// Shutdown stops a worker anywhere on its way to the park mutex. Every
+    /// interleaving, depth first: Loom's handling of the worker's yield never
+    /// lets it reach the wait before the shutdown flag is set.
+    #[test]
+    fn shutdown_stops_an_idle_worker() {
+        static PASSED: Count = Count::new(0);
+        PASSED.store(0, Ordering::Relaxed);
+        let mut config = shuttle::Config::new();
+        config.stack_size = 0x10_0000;
+        config.max_steps = shuttle::MaxSteps::FailAfter(10_000);
+        config.max_time = None;
+        let scheduler = shuttle::scheduler::DfsScheduler::new(None, false);
+        let executions = shuttle::Runner::new(scheduler, config).run(|| {
+            let pool = WorkerPool::new(one_worker()).unwrap();
+            pool.shutdown();
+            assert_eq!(pool.thread_count(), 0);
+            PASSED.fetch_add(1, Ordering::Relaxed);
+        });
+        println!("{executions} interleavings");
+        assert!(executions > 0, "no interleaving ran");
+        assert_eq!(PASSED.load(Ordering::Relaxed), executions);
+    }
+}
+
+// Native tests: under `--cfg instancy_loom` or `--cfg instancy_shuttle` the
+// pool's primitives are modeled ones, which work only inside a model run.
+#[cfg(all(
+    test,
+    not(all(target_os = "linux", any(instancy_loom, instancy_shuttle)))
+))]
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicU32;
@@ -1105,5 +1321,302 @@ mod tests {
         assert!(comp1.wait().is_ok());
         assert!(comp2.wait().is_ok());
         pool.shutdown();
+    }
+
+    /// Bounds waits for expected progress; separate from the one-second
+    /// early-return observation. Each test shares one deadline across all its
+    /// waits, so the bound is per test, not per wait.
+    const LIVENESS: Duration = Duration::from_secs(30);
+
+    /// Time left before deadline (zero once it passed).
+    fn left(deadline: Instant) -> Duration {
+        deadline.saturating_duration_since(Instant::now())
+    }
+
+    fn one_thread() -> WorkerPoolConfig {
+        WorkerPoolConfig {
+            min_threads: 1,
+            max_threads: 1,
+            idle_shutdown: Duration::from_secs(30),
+            spin_limit: 5,
+            yield_limit: 10,
+        }
+    }
+
+    /// Whether `condition` held within `limit`.
+    fn within(limit: Duration, condition: impl Fn() -> bool) -> bool {
+        let deadline = Instant::now() + limit;
+        while !condition() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        true
+    }
+
+    /// Poll every completion until it resolves or `limit` passes; `None` for
+    /// one still unresolved.
+    fn resolve(
+        completions: Vec<crate::runtime::DataflowCompletion>,
+        limit: Duration,
+    ) -> Vec<Option<crate::error::Result<()>>> {
+        use std::future::Future;
+        let mut pending: Vec<_> = completions.into_iter().map(|c| Some(Box::pin(c))).collect();
+        let mut outcomes: Vec<_> = pending.iter().map(|_| None).collect();
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let deadline = Instant::now() + limit;
+        while outcomes.iter().any(Option::is_none) && Instant::now() < deadline {
+            for (slot, outcome) in pending.iter_mut().zip(outcomes.iter_mut()) {
+                if let Some(completion) = slot {
+                    if let std::task::Poll::Ready(result) = completion.as_mut().poll(&mut cx) {
+                        *outcome = Some(result);
+                        *slot = None;
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        outcomes
+    }
+
+    fn is_runtime_shutdown(outcome: &Option<crate::error::Result<()>>) -> bool {
+        matches!(
+            outcome,
+            Some(Err(crate::error::Error::Cancelled {
+                reason: Some(crate::cancellation::CancellationReason::RuntimeShutdown)
+            }))
+        )
+    }
+
+    /// Reports its first poll and stays Pending, never waking itself.
+    struct PendingAfterFirstPoll(Option<std::sync::mpsc::Sender<()>>);
+
+    impl std::future::Future for PendingAfterFirstPoll {
+        type Output = crate::error::Result<bool>;
+        fn poll(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Self::Output> {
+            if let Some(polled) = self.0.take() {
+                let _ = polled.send(());
+            }
+            std::task::Poll::Pending
+        }
+    }
+
+    /// The only worker survives a panicking activation: the activation
+    /// queued behind it runs once, and none is counted as running after
+    /// shutdown. Nothing is submitted after the panic that could start a
+    /// replacement worker.
+    #[test]
+    fn a_panicking_activation_does_not_stop_its_worker() {
+        let deadline = Instant::now() + LIVENESS;
+        let pool = WorkerPool::new(one_thread()).unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        pool.submit(OperatorActivation::new(
+            crate::worker::WorkerId::new(0),
+            "panics",
+            0,
+            move || {
+                let _ = entered_tx.send(());
+                // Until the driver releases it (or drops the sender).
+                let _ = release_rx.recv();
+                panic!("a deliberately panicking activation");
+            },
+        ));
+        let entered = entered_rx.recv_timeout(left(deadline));
+        let (ran_tx, ran_rx) = std::sync::mpsc::channel();
+        pool.submit(OperatorActivation::new(
+            crate::worker::WorkerId::new(0),
+            "after-the-panic",
+            1,
+            move || {
+                let _ = ran_tx.send(());
+            },
+        ));
+        let _ = release_tx.send(());
+        let ran = ran_rx.recv_timeout(left(deadline));
+        pool.shutdown();
+        let ran_again = ran_rx.try_recv();
+        assert!(entered.is_ok(), "the panicking activation started");
+        assert!(ran.is_ok(), "the worker kept serving after the panic");
+        assert!(ran_again.is_err(), "the queued activation ran once");
+        assert_eq!(
+            pool.active_threads(),
+            0,
+            "no activation counts as running after shutdown"
+        );
+    }
+
+    /// A pool takes one registry: a second is refused, and the first stays
+    /// installed and keeps driving its tasks.
+    #[test]
+    fn a_second_registry_is_refused() {
+        let deadline = Instant::now() + LIVENESS;
+        let pool = WorkerPool::new(one_thread()).unwrap();
+        let first = pool.create_registry(None).unwrap();
+        let second = pool.create_registry(None);
+        let installed = pool.registry();
+        let (completion, notifier) = crate::runtime::DataflowCompletion::new();
+        first.register(
+            Box::pin(async { Ok(true) }),
+            notifier,
+            crate::dataflow::DataflowId::new(),
+            0,
+        );
+        let outcome = resolve(vec![completion], left(deadline)).pop().unwrap();
+        pool.shutdown();
+        assert!(
+            matches!(
+                second,
+                Err(crate::Error::Runtime(RuntimeError::AlreadyConsumed { .. }))
+            ),
+            "a second registry is refused"
+        );
+        assert!(
+            installed.is_some_and(|installed| Arc::ptr_eq(&installed, &first)),
+            "the first registry stays installed"
+        );
+        assert!(
+            matches!(outcome, Some(Ok(()))),
+            "the first registry's task runs: {outcome:?}"
+        );
+    }
+
+    /// Shutdown completes every executor left Pending, including those
+    /// registered before the live-task list was first pruned (it prunes at
+    /// 32 entries). The tasks are held until the outcomes are captured, so
+    /// none completes by being dropped.
+    #[test]
+    fn shutdown_completes_every_pending_executor() {
+        let deadline = Instant::now() + LIVENESS;
+        const TASKS: usize = 40;
+        let pool = WorkerPool::new(one_thread()).unwrap();
+        let registry = pool.create_registry(None).unwrap();
+        let (polled_tx, polled_rx) = std::sync::mpsc::channel();
+        let mut tasks = Vec::new();
+        let mut completions = Vec::new();
+        for _ in 0..TASKS {
+            let (completion, notifier) = crate::runtime::DataflowCompletion::new();
+            tasks.push(registry.register(
+                Box::pin(PendingAfterFirstPoll(Some(polled_tx.clone()))),
+                notifier,
+                crate::dataflow::DataflowId::new(),
+                0,
+            ));
+            completions.push(completion);
+        }
+        let mut polled = 0;
+        while polled < TASKS && polled_rx.recv_timeout(left(deadline)).is_ok() {
+            polled += 1;
+        }
+        pool.shutdown();
+        let outcomes = resolve(completions, left(deadline));
+        drop(tasks);
+        assert_eq!(polled, TASKS, "every executor was polled once");
+        let unresolved = outcomes.iter().filter(|o| o.is_none()).count();
+        let shut_down = outcomes.iter().filter(|o| is_runtime_shutdown(o)).count();
+        assert_eq!(
+            (shut_down, unresolved),
+            (TASKS, 0),
+            "every pending executor completes with RuntimeShutdown"
+        );
+    }
+
+    /// Enters its first poll, reports it, and stays inside it until released;
+    /// then Pending.
+    struct GatedPoll {
+        entered: Option<std::sync::mpsc::SyncSender<()>>,
+        release: std::sync::mpsc::Receiver<()>,
+    }
+
+    impl std::future::Future for GatedPoll {
+        type Output = crate::error::Result<bool>;
+        fn poll(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Self::Output> {
+            if let Some(entered) = self.entered.take() {
+                let _ = entered.send(());
+                // Until the driver releases it (or drops the sender).
+                let _ = self.release.recv();
+            }
+            std::task::Poll::Pending
+        }
+    }
+
+    /// Shutdown waits for a worker inside a poll, then completes that
+    /// executor: an executor being polled cannot be aborted, so shutdown
+    /// must join the worker first. The poll is released only after shutdown
+    /// started and either returned or kept waiting for a second; a shutdown
+    /// that does not wait is caught only if it returns within that second.
+    #[test]
+    fn shutdown_waits_for_a_worker_inside_a_poll() {
+        let deadline = Instant::now() + LIVENESS;
+        let pool = Arc::new(WorkerPool::new(one_thread()).unwrap());
+        let registry = pool.create_registry(None).unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let (completion, notifier) = crate::runtime::DataflowCompletion::new();
+        let task = registry.register(
+            Box::pin(GatedPoll {
+                entered: Some(entered_tx),
+                release: release_rx,
+            }),
+            notifier,
+            crate::dataflow::DataflowId::new(),
+            0,
+        );
+        let entered = entered_rx.recv_timeout(left(deadline));
+        let shutting_down = Arc::clone(&pool);
+        let shutdown = thread::spawn(move || shutting_down.shutdown());
+        let started = within(left(deadline), || pool.is_shutdown());
+        let returned_early = within(Duration::from_secs(1), || shutdown.is_finished());
+        let _ = release_tx.send(());
+        let joined = shutdown.join();
+        let outcome = resolve(vec![completion], left(deadline)).pop().unwrap();
+        drop(task);
+        assert!(entered.is_ok(), "a worker entered the poll");
+        assert!(started, "shutdown started");
+        assert!(joined.is_ok(), "shutdown did not panic");
+        assert!(
+            !returned_early,
+            "shutdown returned while a worker was inside a poll"
+        );
+        assert!(
+            is_runtime_shutdown(&outcome),
+            "the executor completes with RuntimeShutdown: {outcome:?}"
+        );
+    }
+
+    /// `new` refuses an invalid configuration, with the reason `validate`
+    /// gives.
+    #[test]
+    fn new_refuses_an_invalid_config() {
+        let cases = [
+            (0, 1, 5, 10, "min_threads must be at least 1"),
+            (2, 1, 5, 10, "max_threads must be >= min_threads"),
+            (1, 4, 0, 10, "spin_limit must be at least 1"),
+            (1, 4, 5, 5, "yield_limit must be > spin_limit"),
+        ];
+        for (min_threads, max_threads, spin_limit, yield_limit, reason) in cases {
+            let result = WorkerPool::new(WorkerPoolConfig {
+                min_threads,
+                max_threads,
+                idle_shutdown: Duration::from_secs(30),
+                spin_limit,
+                yield_limit,
+            });
+            let refused = match &result {
+                Err(RuntimeError::InvalidConfig(message)) => message == reason,
+                _ => false,
+            };
+            if let Ok(pool) = &result {
+                pool.shutdown();
+            }
+            assert!(refused, "{reason}: got {:?}", result.as_ref().err());
+        }
     }
 }

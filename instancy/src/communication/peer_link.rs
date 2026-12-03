@@ -16,15 +16,34 @@
 //! other for this dataflow, so later transport failures on that link are
 //! benign. Data must never be sent on a retired link: the peer has finished
 //! (or we have), so the data could never be consumed. `NetworkPush` treats
-//! that as data loss and fails the dataflow.
+//! that as data loss and fails the dataflow. Record sends and retirement are
+//! ordered by the link's admission lock (see
+//! [`PeerLinkState::try_send_data`]): a record is either enqueued before the
+//! link retires, and so ahead of anything queued after retirement such as the
+//! acknowledgement, or refused.
 //!
 //! [`InboundBridges`] tracks the tasks that deliver data frames from peers to
 //! local operators. They report frames that can no longer be delivered (the
 //! receiving operator already finished) as [`LinkEvent::InboundDataLost`],
 //! and teardown lets them finish draining before the dataflow completes.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, PoisonError};
+
+// Schedule tests (`--cfg instancy_shuttle`, Linux) substitute Shuttle's
+// models for the link's flag and admission lock, and for the inbound bridge
+// count; see `send_retire_shuttle` in `dataflow::channels::network` and
+// `inbound_idle_shuttle` below.
+#[cfg(all(test, target_os = "linux", instancy_shuttle))]
+use shuttle::sync::{
+    RwLock,
+    atomic::{AtomicBool, AtomicUsize},
+};
+#[cfg(not(all(test, target_os = "linux", instancy_shuttle)))]
+use std::sync::{
+    RwLock,
+    atomic::{AtomicBool, AtomicUsize},
+};
 
 use tokio::sync::mpsc as tokio_mpsc;
 
@@ -127,6 +146,10 @@ pub(crate) fn report_link_event(events: &LifecycleEventSender, peer: &str, event
 #[derive(Debug, Default)]
 pub(crate) struct PeerLinkState {
     retired: AtomicBool,
+    /// Orders record sends with retirement: a record send holds it shared
+    /// while it checks the link and enqueues, [`retire`](Self::retire) holds
+    /// it exclusively while it marks the link retired.
+    admission: RwLock<()>,
     /// A data push to the peer found its queue closed: it backs off on a
     /// frame that can never leave.
     push_blocked: AtomicBool,
@@ -135,18 +158,33 @@ pub(crate) struct PeerLinkState {
     trace: std::sync::OnceLock<Arc<crate::progress::trace::Recorder>>,
 }
 
+// The schedule tests explore interleavings only if the flag and the lock
+// are Shuttle's models.
+#[cfg(all(test, target_os = "linux", instancy_shuttle))]
+const _: for<'a> fn(
+    &'a PeerLinkState,
+) -> (
+    &'a shuttle::sync::atomic::AtomicBool,
+    &'a shuttle::sync::RwLock<()>,
+) = |link| (&link.retired, &link.admission);
+
 impl PeerLinkState {
-    /// Whether the link no longer carries anything either side needs.
+    /// Whether the link no longer carries anything either side needs. Once
+    /// true, it stays true.
     ///
-    /// Sequentially consistent with [`retire`](Self::retire): a data push
-    /// that enqueues a frame and then still sees the link unretired knows
-    /// the frame was enqueued before anything the coordinator queues after
-    /// retiring the link (such as the acknowledgement).
+    /// Reading it before or after enqueueing a record says nothing about
+    /// where the record sits relative to the acknowledgement: records are
+    /// checked under the admission lock, by
+    /// [`try_send_data`](Self::try_send_data).
     pub(crate) fn is_retired(&self) -> bool {
         self.retired.load(Ordering::SeqCst)
     }
 
     /// Mark the link retired. Idempotent.
+    ///
+    /// Waits for record sends that are enqueueing to finish, so each record
+    /// is enqueued before anything the caller queues once this returns (such
+    /// as the acknowledgement), or refused.
     pub(crate) fn retire(&self) {
         traced! {
             if let Some(recorder) = self.recorder() {
@@ -156,7 +194,36 @@ impl PeerLinkState {
                 );
             }
         }
+        // The lock guards no data, only the order of sends and retirement,
+        // so a poisoned lock is still a valid one.
+        let _admission = self
+            .admission
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         self.retired.store(true, Ordering::SeqCst);
+    }
+
+    /// Enqueue a frame carrying records on `sender`, the transport queue to
+    /// this link's peer, unless the link is retired.
+    ///
+    /// The check and the enqueue happen under the admission lock, so
+    /// [`retire`](Self::retire) falls wholly before or after them: an
+    /// enqueued record is ahead of anything queued after retirement, and a
+    /// record for a retired link is returned as `Closed`, never enqueued.
+    /// The lock is held only for the nonblocking `try_send`.
+    pub(crate) fn try_send_data(
+        &self,
+        sender: &FrameSender,
+        frame: Frame,
+    ) -> Result<(), tokio_mpsc::error::TrySendError<Frame>> {
+        let _admission = self
+            .admission
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.is_retired() {
+            return Err(tokio_mpsc::error::TrySendError::Closed(frame));
+        }
+        sender.try_send(frame)
     }
 
     /// Record this link's events into `recorder` (the flight recorder).
@@ -278,15 +345,12 @@ impl PeerMonitor {
     }
 
     /// Records from this peer were lost (`detail`): note it in the link's
-    /// ring and dump at once (the coordinator reports it too).
+    /// ring. Only an observation: the coordinator dumps a loss once its
+    /// lifecycle accepts it (a failure or a cancellation may explain it).
     #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
-    pub(crate) fn trace_lost(&self, detail: &str) {
+    pub(crate) fn note_lost(&self, detail: &str) {
         if let Some(recorder) = self.recorder() {
             recorder.note(crate::progress::trace::Note::Loss, detail);
-            recorder.trigger(
-                crate::progress::trace::Trigger::InboundDataLost,
-                &format!("records from peer {} were lost: {detail}", self.peer),
-            );
         }
     }
 
@@ -319,6 +383,11 @@ struct InboundInner {
     active: AtomicUsize,
     idle: tokio::sync::Notify,
 }
+
+// The schedule test explores interleavings only if the count is Shuttle's
+// model.
+#[cfg(all(test, target_os = "linux", instancy_shuttle))]
+const _: fn(&InboundInner) -> &shuttle::sync::atomic::AtomicUsize = |inner| &inner.active;
 
 /// Held by one inbound bridge while it runs.
 pub(crate) struct InboundBridgeGuard {
@@ -418,6 +487,64 @@ async fn run_forwarder(
     }
 }
 
+/// Schedule test of the inbound bridges' idle wait, under Shuttle (Linux,
+/// `RUSTFLAGS="--cfg instancy_shuttle"`; see `docs/testing/nextest.md`). Two
+/// bridges exit on their own threads while teardown waits in Shuttle's
+/// `block_on`; the depth-first scheduler runs every interleaving of the
+/// bridge count. Tokio's `Notify` is opaque to it: the waiter's `notified()`
+/// and `enable()` are one step, and the exits may run between them and its
+/// count check. A count check moved before that setup would have no
+/// scheduling point between the two, so that order is not explored.
+#[cfg(all(test, target_os = "linux", instancy_shuttle))]
+mod inbound_idle_shuttle {
+    use super::*;
+    use std::sync::atomic::AtomicUsize as Count;
+
+    /// The wait returns only after the last bridge started to exit, and it
+    /// is never left waiting after the last one exited.
+    #[test]
+    fn wait_idle_returns_after_the_last_bridge_exits() {
+        static PASSED: Count = Count::new(0);
+        PASSED.store(0, Ordering::Relaxed);
+        let mut config = shuttle::Config::new();
+        config.stack_size = 0x10_0000;
+        config.max_steps = shuttle::MaxSteps::FailAfter(10_000);
+        config.max_time = None;
+        let scheduler = shuttle::scheduler::DfsScheduler::new(None, false);
+        let executions = shuttle::Runner::new(scheduler, config).run(|| {
+            let bridges = InboundBridges::default();
+            let guards = [bridges.register(), bridges.register()];
+            // Bridges that started to exit, counted just before each drops
+            // its guard.
+            let exiting = Arc::new(AtomicUsize::new(0));
+            let exits = guards.map(|guard| {
+                let exiting = Arc::clone(&exiting);
+                shuttle::thread::spawn(move || {
+                    exiting.fetch_add(1, Ordering::SeqCst);
+                    drop(guard);
+                })
+            });
+            shuttle::future::block_on(bridges.wait_idle());
+            assert_eq!(
+                exiting.load(Ordering::SeqCst),
+                2,
+                "the wait returned before the last bridge started to exit"
+            );
+            for exit in exits {
+                exit.join().unwrap();
+            }
+            PASSED.fetch_add(1, Ordering::Relaxed);
+        });
+        println!("{executions} interleavings");
+        assert!(executions > 0, "nothing ran");
+        assert_eq!(
+            PASSED.load(Ordering::Relaxed),
+            executions,
+            "every interleaving passed"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -509,5 +636,160 @@ mod tests {
         }
         handle.await.unwrap();
         assert_eq!(seen, (0..10).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn record_sends_release_the_admission_lock_and_stop_at_retirement() {
+        use tokio_mpsc::error::TrySendError;
+        let link = PeerLinkState::default();
+        let (tx, mut rx) = tokio_mpsc::channel::<Frame>(1);
+        let sender = FrameSender::Direct(tx);
+        link.try_send_data(&sender, frame(1)).unwrap();
+        assert!(link.admission.try_write().is_ok(), "released after a send");
+        assert!(matches!(
+            link.try_send_data(&sender, frame(2)),
+            Err(TrySendError::Full(f)) if f.channel_id == 2
+        ));
+        assert!(link.admission.try_write().is_ok(), "released when full");
+        assert_eq!(rx.try_recv().unwrap().channel_id, 1);
+
+        link.retire();
+        // Room in the queue, but the link is retired.
+        assert!(matches!(
+            link.try_send_data(&sender, frame(3)),
+            Err(TrySendError::Closed(f)) if f.channel_id == 3
+        ));
+        assert!(link.admission.try_write().is_ok(), "released when refused");
+        assert!(rx.try_recv().is_err(), "nothing enqueued after retirement");
+    }
+
+    #[cfg(not(all(test, target_os = "linux", instancy_shuttle)))]
+    #[test]
+    fn a_poisoned_admission_lock_still_retires_the_link() {
+        let link = Arc::new(PeerLinkState::default());
+        let poisoner = Arc::clone(&link);
+        let _ = std::thread::spawn(move || {
+            let _admission = poisoner.admission.write().unwrap();
+            panic!("panic while holding the admission lock");
+        })
+        .join();
+        assert!(link.admission.is_poisoned());
+
+        let (tx, mut rx) = tokio_mpsc::channel::<Frame>(4);
+        let sender = FrameSender::Direct(tx);
+        link.try_send_data(&sender, frame(1)).unwrap();
+        link.retire();
+        assert!(link.is_retired());
+        assert!(matches!(
+            link.try_send_data(&sender, frame(2)),
+            Err(tokio_mpsc::error::TrySendError::Closed(_))
+        ));
+        assert_eq!(rx.try_recv().unwrap().channel_id, 1);
+        assert!(rx.try_recv().is_err(), "nothing enqueued after retirement");
+    }
+
+    // Under `--cfg instancy_shuttle` the bridge count is Shuttle's model,
+    // which works only inside a model run.
+    #[cfg(not(all(target_os = "linux", instancy_shuttle)))]
+    mod inbound_idle {
+        use super::*;
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::task::{Context, Poll, Wake, Waker};
+
+        /// A waker that counts its wakes.
+        #[derive(Default)]
+        struct Wakes(std::sync::atomic::AtomicUsize);
+
+        impl Wake for Wakes {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        /// A `wait_idle` polled by hand, with the wakes it received.
+        struct Waiter<'a> {
+            wait: Pin<Box<dyn Future<Output = ()> + 'a>>,
+            wakes: Arc<Wakes>,
+        }
+
+        impl<'a> Waiter<'a> {
+            fn new(bridges: &'a InboundBridges) -> Self {
+                Self {
+                    wait: Box::pin(bridges.wait_idle()),
+                    wakes: Arc::default(),
+                }
+            }
+
+            fn poll(&mut self) -> Poll<()> {
+                let waker = Waker::from(Arc::clone(&self.wakes));
+                self.wait.as_mut().poll(&mut Context::from_waker(&waker))
+            }
+
+            fn wakes(&self) -> usize {
+                self.wakes.0.load(Ordering::SeqCst)
+            }
+        }
+
+        #[test]
+        fn idle_without_bridges() {
+            let bridges = InboundBridges::default();
+            assert_eq!(Waiter::new(&bridges).poll(), Poll::Ready(()));
+            drop(bridges.register());
+            assert_eq!(
+                Waiter::new(&bridges).poll(),
+                Poll::Ready(()),
+                "the only bridge exited"
+            );
+        }
+
+        #[test]
+        fn waits_for_the_only_bridge() {
+            let bridges = InboundBridges::default();
+            let guard = bridges.register();
+            let mut waiter = Waiter::new(&bridges);
+            assert_eq!(waiter.poll(), Poll::Pending, "a bridge is running");
+            assert_eq!(waiter.wakes(), 0);
+            drop(guard);
+            assert_eq!(waiter.wakes(), 1, "the last exit wakes the waiter once");
+            assert_eq!(waiter.poll(), Poll::Ready(()));
+        }
+
+        /// Only the last exit wakes waiters; an earlier one leaves them be.
+        #[test]
+        fn waits_for_the_last_of_two_bridges() {
+            let bridges = InboundBridges::default();
+            let (first, last) = (bridges.register(), bridges.register());
+            let mut waiter = Waiter::new(&bridges);
+            assert_eq!(waiter.poll(), Poll::Pending);
+            drop(first);
+            assert_eq!(waiter.wakes(), 0, "only the last exit wakes waiters");
+            assert_eq!(waiter.poll(), Poll::Pending, "a bridge is still running");
+            let mut late = Waiter::new(&bridges);
+            assert_eq!(late.poll(), Poll::Pending, "a bridge is still running");
+            drop(last);
+            assert_eq!(waiter.wakes(), 1, "the last exit wakes the waiter once");
+            assert_eq!(late.wakes(), 1, "the last exit wakes the later waiter once");
+            assert_eq!(waiter.poll(), Poll::Ready(()));
+            assert_eq!(late.poll(), Poll::Ready(()));
+        }
+
+        #[test]
+        fn the_last_exit_wakes_every_waiter() {
+            let bridges = InboundBridges::default();
+            let guard = bridges.register();
+            let mut waiters = [Waiter::new(&bridges), Waiter::new(&bridges)];
+            for waiter in &mut waiters {
+                assert_eq!(waiter.poll(), Poll::Pending);
+                assert_eq!(waiter.wakes(), 0);
+            }
+            drop(guard);
+            for waiter in &waiters {
+                assert_eq!(waiter.wakes(), 1, "every waiter is woken once");
+            }
+            for waiter in &mut waiters {
+                assert_eq!(waiter.poll(), Poll::Ready(()));
+            }
+        }
     }
 }

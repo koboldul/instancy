@@ -7,6 +7,283 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Lifecycle check: stable identities, and a failed read as a cause of loss
+
+- **Tests:** in the cluster lifecycle check, a counterexample's identity now
+  has an encoding of its own: the environment's side of the state, field by
+  field, each in a slot of fixed width, with the dataflow token's
+  cancellation reasons by their text rather than by the order the search
+  first meets them. Changing the driver's or the machine's state, or how the
+  search packs a state, no longer changes any identity, so a fix to the
+  coordinator shows in the golden files as the counterexamples it removes.
+  `MODEL_VERSION` is now 2, and every golden file is rewritten: the same
+  violations, under new identities. The model's driver may now hold four
+  actions while it awaits a `Cancel` broadcast, up from three; no state holds
+  more than three yet.
+- **Tests:** the check's NoLossWithoutCause property also takes a failed read
+  of the connection that carries our frames as a cause of a reported data
+  loss, as NoOkOverKnownLoss already takes it for that connection seen
+  failing. In Dedicated mode a reset fails the reader at once, and the writer
+  only at its next write, which may never come, so in some runs any result
+  broke one of the two properties. The property accepts more causes, and
+  held before, so no violation is added or removed.
+
+### Lifecycle check: golden files only shrink
+
+- **Tests:** the golden files of the cluster lifecycle check only shrink.
+  `INSTANCY_EXHAUSTIVE_GOLDEN=1` now takes out of a file the counterexamples
+  a test no longer finds, and the test still fails on a new one;
+  `INSTANCY_EXHAUSTIVE_GOLDEN=reset` rewrites a file whole, for a change to
+  the model, which also bumps `MODEL_VERSION` in `exhaustive.rs`. A new CI
+  job, `golden-files`, fails a pull request that adds a counterexample without
+  that bump (`docs/testing/nextest.md`).
+
+### Shared transport at scale
+
+- **Fixed: a Shared-mode dataflow whose teardown stopped waiting for its last
+  frames no longer leaves its peers waiting forever (an interim fix).**
+  Graceful teardown waits for a dataflow's goodbye and acknowledgements to
+  reach the connections for at most the spawn's handshake timeout, then
+  unregisters it; the manager's bridge then dropped its frames still queued
+  or still coming, and a peer waiting for them in its drain waited forever,
+  with no error (R58 in `docs/design/progress-accounting-decisions.md`). The
+  runtime's registration now stays, closing, until its session's payload
+  senders, which hold its lane, are gone and the bridge has handled the
+  frames they queued, so those frames still go out while the managers are
+  kept; a per-job manager released meanwhile still drops what is queued on
+  it, but closes its connections, which its peers see.
+  `SharedPeerManager::unregister_dataflow` still removes a registration at
+  once, and a sender from `SharedPeerManager::dataflow_sender` holds nothing:
+  what it sends after the dataflow was unregistered is dropped, as before.
+  Teardown's flush keeps its fixed deadline, and the shared bridge,
+  where one stalled connection holds up the frames of the others, stays: R57
+  and R58's flush without a deadline are not implemented.
+  `instancy-integration`'s
+  `finished_dataflow_survives_a_one_way_stall_longer_than_handshake`
+  reproduced the hang and is no longer ignored. Any delay of those frames past
+  the timeout could cause it: a stalled or slow connection, or heavy load.
+- **Faster: a frame is written with one `write_all` instead of one per part,
+  and a pooled connection writes its queued frames together.**
+  `FramedWriter` wrote each frame's header, header checksum, payload and frame
+  checksum with a `write_all` each: on a plain socket, at least one system
+  call for each part that is not empty. It now encodes a frame into one
+  buffer and hands it over with one `write_all` (a payload over 16 KiB is
+  written from the frame, in three), and `write_frames` hands a batch over
+  about 64 KiB at a time. A pooled connection's writer takes every frame
+  queued on it (up to 64) and writes them with one flush. With 3 nodes in one
+  process on one machine, the CPU a dataflow costs fell about 7-fold in
+  Shared mode (10,000 dataflows) and 3-fold in Dedicated mode (1,000).
+- **Fixed: a node that registers late no longer loses handshakes once more
+  than 16,384 dataflows wait for it.** Control frames that arrive before their
+  dataflow registers here were buffered for at most 16,384 dataflows; past
+  that the oldest were dropped silently, and those spawns failed with
+  "expected Handshake, got Ready". The buffer now holds 262,144 dataflows and
+  64 MiB of frame payload (its bookkeeping comes on top), drops a frame that
+  alone exceeds the byte bound, and logs a warning when it evicts frames to
+  make room or rejects one (frames that wait past 120 s still expire without
+  one).
+
+
+### Cluster lifecycle coordinator, checked as it runs
+
+- **Internal:** the decisions the cluster lifecycle coordinator's driver
+  made around its state machine (the text of each `Cancel` it broadcasts,
+  its escalations of the dataflow token, whether an announcement goes out,
+  and teardown's choices) move into `Coordinator`, which awaits nothing and
+  does no I/O but logging.
+  `ClusterLifecycle::run` waits for what comes next, asks it, and performs
+  what it decides, in the same order as before. No behaviour change: the
+  exhaustive check now drives `Coordinator` itself, and on every step a copy
+  of the decisions as they were takes the same step and must decide the
+  same; with two peers, a test does the same on runs written out and on
+  random ones (design: §5.5.4 of `docs/design/cluster.md`). Since every
+  step of the coordinator now runs twice, CI's `lifecycle` job runs its
+  eleven configurations in three parts instead of two.
+
+### Cluster lifecycle check, extended to its driver
+
+- **Tests:** the exhaustive check of the cluster lifecycle coordinator
+  (`runtime::cluster_lifecycle::exhaustive`) now covers a copy of the
+  decisions its driver makes around the machine, and how the driver
+  schedules them: the dataflow token's reasons as values, which can change
+  between any two of its reads; the text of every `Cancel` it broadcasts, and
+  an `AnnounceUnfinished` that sends nothing; the driver awaiting a broadcast
+  while other tasks move; the timer race in its `select!`; and teardown's
+  phases, with the reports it hears before its bounded waits are over. The
+  peer can also announce that its part is unfinished, with a second
+  `Cancel`. In Shared mode a write that is not ours (an RTT probe, another
+  dataflow's frame) can fail our lane, with nothing of ours queued, and the
+  end of the read side can reach the coordinator after a notice queued
+  behind it. After a teardown that comes while a worker still runs (the
+  bridges cancelled from outside), our frames still in the transport may be
+  written, or lost to a write that fails, before the worker succeeds, or
+  still be on their way when it does. Nine configurations add records lost
+  on their way in and corrupt frames from the peer, and a new property,
+  NoOkOverInboundLoss, does not hold: teardown waits for the inbound bridges
+  only for a bound, cancels the progress bridges before they read what is
+  queued for them, and drops a loss held during a cancellation when the
+  bridges are cancelled from outside. The timer race breaks NoFalseSettle
+  further, and in Shared mode a write that is not ours breaks it and
+  NoOkAfterFailedSend with no fault at all. The check's golden file is now
+  one per configuration, listing the counterexamples' identities, so that a
+  fix shows it only removes counterexamples. Three tests drive the real
+  driver's teardown with controlled timing. CI runs eleven configurations in
+  a job of their own, in two parts that run at the same time
+  (`docs/testing/nextest.md`; design: §5.5.4 of `docs/design/cluster.md`).
+
+### Pinned Rust toolchain
+
+- **CI and local builds use Rust 1.99.1**, named in `rust-toolchain.toml`
+  (rustup installs it on first use), instead of the latest stable release.
+  A new release can bring lints that fail CI on code that passed the day
+  before, as Rust 1.100.0 did; moving to a new release is now a change of
+  its own, which bumps the file and fixes what the release reports.
+
+### Cluster lifecycle, checked exhaustively
+
+- **Tests:** `runtime::cluster_lifecycle::exhaustive` drives the real
+  `LifecycleMachine` through every order in which its events can reach it,
+  for one peer, in twelve configurations (Shared mode on one connection or
+  two, Dedicated mode; one or two workers; one or two progress channels),
+  with a local cancellation, an abort from outside, workers that finish after
+  teardown and at most one fault. Termination and no data loss without a
+  failed send hold. Three properties do not: a failed send can be settled as
+  a failure too early, and a run can end `Ok` although a send had failed
+  before its workers succeeded. Each of these is pinned with its
+  counterexamples, so that a fix shows. The conformance job runs eight
+  configurations in release (`docs/testing/nextest.md`; design: §5.5.4 of
+  `docs/design/cluster.md`).
+
+### SPSC wake
+
+- **Fixed: an SPSC consumer with a wake handle wakes a producer it unblocks.**
+  `SpscPull::pull` decided whether the ring had been full from a stale view
+  of the tail, so a pull that freed a full ring could skip the wake; a pull
+  or `drain_into` racing the push that filled the ring could skip it too.
+  With a wake handle set (`set_wake`, `spsc_channel_with_wake`), every pull
+  and nonempty drain now notifies; some of these wakes are spurious.
+  Channels without a wake handle are unchanged.
+
+### Schedule tests and cancellation
+
+- **Fixed: a cancellation reason no longer changes once read.** When a
+  child token and one of its ancestors were cancelled at the same time,
+  `CancellationToken::reason()` on the child could report the ancestor's
+  reason and later the child's own. The child now keeps the reason first
+  reported for it, as the first-cancel-wins contract says.
+
+### Test suite, docs and small fixes
+
+- **Fixed: `progress::check::oracles_since` no longer misses an oracle
+  being dropped.** An oracle whose last reference was dropped on a worker
+  thread while the call ran was in neither the live nor the finished list,
+  so a test could intermittently see no oracle for a dataflow that was
+  checked (`progress_conformance`'s
+  `staged_and_simple_workers_have_one_global_view_each`). The call now
+  waits for such an oracle to finish. An oracle whose drop panics (on a
+  violation it applies in panic mode) is finished all the same, so the call
+  never waits for it forever.
+- **Fixed: a `unary_async` operator whose Tokio runtime shuts down fails its
+  dataflow.** The operator runs its tasks on the Tokio runtime that is
+  current when `unary_async` is called. If that runtime shut down before or
+  while a task ran, the dataflow used to wait for the task's result until it
+  was cancelled; it now fails with `Error::Operator` naming the operator. A
+  task that ended without a result is no longer reported as a panic:
+  `Error::OperatorPanic` is for tasks that panicked. Tasks that are still
+  running are not aborted when the dataflow is cancelled or fails, as
+  before. The docs now say which runtime runs the tasks and that it must
+  stay alive and running.
+- **Fixed: a `source_async` producer error fails the dataflow.** A
+  producer that returns `Err` now fails its dataflow with the error in the
+  source's operator context (`Error::Operator`, naming the source, with the
+  original cause), unless the dataflow's cancellation had already been
+  observed when the result was classified: then it counts as the
+  cancellation and does not by itself fail a graceful drain. A producer
+  that panics fails the dataflow too, and fails a drain even when it
+  panics while being stopped. Completion waits for the producer's result,
+  not just for its sender to close. It used to log the error and end the
+  input as if the producer had finished, so the dataflow could succeed with
+  only part of its input. **Migration:** a producer that returned `Err` as
+  a normal end of input must return `Ok(())` instead.
+- **Fixed: a refused Shared spawn no longer cancels another run.** A
+  Shared `spawn_cluster` now claims its `DataflowId` with every peer
+  manager before anything else can fail, and a spawn refused because
+  another run holds the id (registered, claimed by another spawn, or
+  already ran there) drops only its own claims and sends nothing under the
+  id. It used to broadcast `Cancel` under it, failing the run that owns the
+  id: a running duplicate on every node, a concurrent spawn of the same
+  id, or a peer still finishing the run whose id a retry reused. A spawn
+  that held its claims and then fails still tells every peer, and the id
+  is retired: it cannot be spawned again.
+- **Fixed: a failed spawn with per-job Shared managers no longer loses its
+  `Cancel`.** When nothing else held the managers, releasing them could
+  stop their bridges before the `Cancel` queued on them was written, so the
+  peer waited out its handshake timeout. The spawn now holds the managers
+  until the `Cancel` has passed their bridges (bounded by the handshake
+  timeout), and closes them, bounded, if it releases the last reference, as
+  a dataflow's teardown does.
+- **Fixed: `SimpleRuntime` reports an operator panic as
+  `Error::OperatorPanic`**, naming the operator, on `spawn` and
+  `spawn_multi`, as `RuntimeHandle` does. It used to report
+  `RuntimeError::InvalidConfig("dataflow executor terminated unexpectedly
+  (possible panic)")`.
+- **Fixed: `TokioMode::Create { worker_threads: 0 }`** makes
+  `RuntimeHandle::new` return `RuntimeError::InvalidConfig` instead of
+  panicking inside tokio.
+- **Tests:** the correctness audit's 105 repro tests and the 6 stress tests
+  are no longer ignored. They run with the rest of the suite under nextest;
+  the audit repros join the `tcp-cluster` group, so they still run two at
+  a time. The separate CI step and the table that ran them are gone. New
+  tests cover a record reaching an operator that has shut down (an error,
+  never a silent drop), `unary_async` waiting without a busy loop at its
+  concurrency limit, both fixes above, and a node's completion resolving
+  while its runtime is dropped (a test no longer holds it back).
+- **CI:** the nextest `ci` profile runs every test after a failure
+  (`fail-fast = false`), so one run reports all failing tests.
+- **Docs:** `MembershipEvent::NodeJoined` and the cluster design's
+  membership section now say that `spawn_cluster` runs on the topology
+  passed to it (pass `current_topology()` to include a new node), and that
+  a departed node's dataflows are cancelled, not released. The
+  `delay_batch` windowing example rounds up (rounding down fails at run
+  time). Notes on connection pooling, the conformance golden file, the
+  test commands and several test comments are brought up to date.
+
+### CI
+
+- **Unit and integration tests run under cargo-nextest 0.9.150**, each
+  test once and in its own process: no retries, and a test still running
+  after 120 s is terminated and fails (one test has 180 s), as does a run
+  that selects no tests. The Test job no longer runs the library's unit
+  tests twice. Doc tests, the full conformance matrix and the release
+  flight-recorder check keep their own commands. See
+  `docs/testing/nextest.md`.
+
+### Tests
+
+- **Probes over TCP stay exact while inputs are open.** On two-node
+  clusters over Dedicated and Shared TCP, rounds of records routed by
+  value (sent from every worker, or from one worker while the others only
+  advance their inputs) and timed requests through a filter that drops
+  everything are checked round by round: each wait ends only with every
+  probe exactly at the time the inputs were advanced to and every earlier
+  record already delivered, and no probe moves back
+  (`tests/probe_cluster.rs`).
+- **Empty batches and owed records on the exchange.** Unit tests drive the
+  real exchange pusher with empty and skewed batches into bounded targets
+  (an empty share is never sent, never wakes a target and is never refused
+  by a full one), and a real counted output into a full exchange between
+  two real progress trackers (the frontier holds at the owed record's time
+  after its produced count is drained, and the next flush delivers it).
+  The second is checked on the output port and the trackers; the full
+  runtime path is a documented limit.
+- **Complete outputs and new coverage across the suite.** Existing tests
+  now assert their complete timestamped output, exact multiplicities and
+  frontiers where they checked only part of it, and new tests cover what
+  nothing checked before, without duplicate tests. `Pipe::exchange`'s
+  documentation shows, as a `compile_fail` doc test, that a record type
+  without a codec cannot be exchanged with the `transport` feature, and
+  `ExchangeData`'s documentation shows how to give a type a codec.
+
 ### Progress trace recorder
 
 - **A flight recorder for progress failures.** In debug builds and
@@ -79,9 +356,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `SharedPeerManager` now refuses to register an id it remembers as
   finished (the most recent 16,384), with
   `TransportError::InvalidRegistration`, and drops the late frames of such
-  an id. Payload frames queued before a dataflow unregistered are dropped,
-  never numbered into another registration's lane, and a cleanup removes
-  only its own registration (so a reused id's late cleanup cannot
+  an id. Payload frames still queued when a registration is removed are
+  dropped, never numbered into another registration's lane, and a cleanup
+  removes only its own registration (so a reused id's late cleanup cannot
   unregister the new run). The manager's per-dataflow bookkeeping is
   bounded: control frames of dataflows that never register expire, the set
   of finished dataflow ids is bounded, and the handles of finished
@@ -329,6 +606,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `CommunicationError::DataLoss` variant (downstream exhaustive matches must
   handle it). A premature completion elsewhere in the cluster now makes some
   node fail instead of every node returning `Ok` with missing output.
+- A push whose records were enqueued before the peer finished no longer
+  fails with `DataLoss` when the peer finishes before the push returns. The
+  push used to check the link again after enqueueing, but the peer could
+  already have read the records. Record sends and the link's retirement are
+  now ordered by a per-link lock: a record is either enqueued ahead of the
+  peer's acknowledgement or refused with `DataLoss`.
 - A link that fails while a node's workers are still running (EOF, corrupt
   frame or control message, send failure, transport error) now cancels the
   dataflow on that node and on every reachable peer, instead of silently

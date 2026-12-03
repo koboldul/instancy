@@ -264,16 +264,38 @@ pub(crate) type AsyncSourceWiring = Box<
 /// source does not finish as if its input had ended.
 struct UnstartedPumpInput<T: Timestamp, D: Send + 'static> {
     sender: Option<crate::dataflow::channel_operators::AsyncInputSender<T, D>>,
-    abandoned: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    outcome: std::sync::Arc<crate::dataflow::channel_operators::ProducerOutcome>,
 }
 
 impl<T: Timestamp, D: Send + 'static> Drop for UnstartedPumpInput<T, D> {
     fn drop(&mut self) {
         if self.sender.is_some() {
-            self.abandoned
-                .store(true, std::sync::atomic::Ordering::SeqCst);
+            self.outcome.abandon();
         }
         // `sender` (if still here) is dropped after this, closing the channel.
+    }
+}
+
+/// A producer that ended without returning a result (it panicked).
+#[derive(Debug, thiserror::Error)]
+#[error("the async source's producer ended without returning a result")]
+struct ProducerEndedWithoutResult;
+
+/// Held by a running pump: if the producer ends without a result (its pump
+/// unwinds), publishes a failure naming the source and wakes the worker, so
+/// a panic neither passes as the end of input nor leaves the source waiting.
+struct UnresolvedProducer {
+    outcome: std::sync::Arc<crate::dataflow::channel_operators::ProducerOutcome>,
+    wake: WakeHandle,
+    source: String,
+}
+
+impl Drop for UnresolvedProducer {
+    fn drop(&mut self) {
+        let error = Error::operator(self.source.clone(), ProducerEndedWithoutResult);
+        if self.outcome.fail(error) {
+            self.wake.notify();
+        }
     }
 }
 
@@ -819,14 +841,43 @@ impl<T: Timestamp> DataflowBuilder<T> {
     ///
     /// # Cancellation
     ///
-    /// When the dataflow is cancelled, the producer's `sender.send()` will
-    /// return an error (channel closed). The producer should handle this by
-    /// returning from the async block.
+    /// When the dataflow is cancelled, the producer is stopped (its future is
+    /// dropped), and a pending or later `sender.send()` fails with
+    /// [`crate::Error::ChannelClosed`]. A producer that observes that error
+    /// may return it with `?`: an error the producer returns counts as the
+    /// cancellation, not as a failure, when the cancellation has already
+    /// been observed as the error is classified (when its pump receives the
+    /// result, not when the producer created it), even an error of its own.
+    /// With [`drain_on_cancel`](crate::SpawnOptions::drain_on_cancel) the
+    /// source then ends once every record it accepted is processed; without
+    /// a drain the dataflow stops as cancelled. A producer that panics fails
+    /// a drain, even when it panics while being stopped (for example, a
+    /// value it holds panics when dropped).
     ///
     /// # Errors
     ///
-    /// If the producer returns `Err`, the pump task logs the error and
-    /// closes the channel, causing the source operator to finish gracefully.
+    /// If the producer returns `Err` and no cancellation has been observed
+    /// when its result is classified, the dataflow fails with that error in
+    /// the source's operator context ([`crate::Error::Operator`]), even
+    /// while a clone of the sender keeps the channel open; a producer that
+    /// panics fails it too. Records it sent before failing may already have
+    /// reached the outputs: check the dataflow's result before accepting
+    /// them.
+    ///
+    /// The input ends only once the producer returns `Ok(())` and the
+    /// channel is closed: dropping or closing the sender alone does not end
+    /// it, and a producer that does so and keeps running keeps the source
+    /// open until it returns or the dataflow is cancelled. To end the input
+    /// on a condition you expect (the end of a file, an exhausted cursor),
+    /// return `Ok(())`.
+    ///
+    /// # Tokio runtime
+    ///
+    /// The producer runs on a private current-thread Tokio runtime, which
+    /// shuts down once the producer returns: a task the producer spawned is
+    /// dropped then, even one holding a clone of the sender, and whatever it
+    /// had not sent is never sent. Await such a task, and check both its
+    /// `JoinHandle` and its own result, before returning `Ok(())`.
     ///
     /// The producer closure must be `Clone` so repeated materializations can
     /// spawn one independent pump per worker.
@@ -881,14 +932,14 @@ impl<T: Timestamp> DataflowBuilder<T> {
             let wiring: AsyncSourceWiring = Box::new(
                 move |external_inputs_open, wake_handle, cancel, drains_on_cancel| {
                     use crate::dataflow::channel_operators::{
-                        AsyncInputSender, InputGate, InputRecv,
+                        AsyncInputSender, InputGate, InputRecv, ProducerOutcome,
                     };
 
-                    // Set when the channel closes without the producer having
-                    // ended the input: the pump never ran it, or (without a
-                    // drain) a cancellation cut it off. The source then does
-                    // not finish (and close its output) as if the input ended.
-                    let abandoned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    // How the producer ended: the source finishes only once
+                    // the producer returned Ok (or stopped for a drain), fails
+                    // with its error, and stays unfinished if the pump never
+                    // ran it or (without a drain) a cancellation cut it off.
+                    let outcome = std::sync::Arc::new(ProducerOutcome::default());
                     let producer = producer.clone();
                     let (tx, rx) = tokio::sync::mpsc::channel::<InputEvent<T, D>>(channel_cap);
                     let gate = std::sync::Arc::new(InputGate::default());
@@ -897,7 +948,7 @@ impl<T: Timestamp> DataflowBuilder<T> {
                             AsyncInputSender::with_wake_handle(tx, wake_handle.clone())
                                 .with_input_gate(std::sync::Arc::clone(&gate)),
                         ),
-                        abandoned: std::sync::Arc::clone(&abandoned),
+                        outcome: std::sync::Arc::clone(&outcome),
                     };
 
                     let factory = channel_source_factory::<T, D>(
@@ -905,7 +956,7 @@ impl<T: Timestamp> DataflowBuilder<T> {
                         op_idx,
                         InputRecv::Tokio(rx),
                         Some(std::sync::Arc::clone(&gate)),
-                        Some(abandoned.clone()),
+                        Some(outcome),
                         std::sync::Arc::clone(&external_inputs_open),
                         source_reporter.clone(),
                         "async source channel",
@@ -948,39 +999,49 @@ impl<T: Timestamp> DataflowBuilder<T> {
                         let Some(sender) = pump_input.sender.take() else {
                             return;
                         };
-                        let pump_abandoned = std::sync::Arc::clone(&pump_input.abandoned);
+                        let outcome = std::sync::Arc::clone(&pump_input.outcome);
                         rt.block_on(async move {
-                            // Run producer with cancellation support.
+                            // Dropped unresolved only if the producer, or its
+                            // destruction, unwinds.
+                            let unresolved = UnresolvedProducer {
+                                outcome,
+                                wake: pump_wake.clone(),
+                                source: pump_name.clone(),
+                            };
+                            // Run producer with cancellation support. Each
+                            // outcome is published by a handler, which runs
+                            // once both branch futures are dropped: if the
+                            // producer unwinds while being dropped, the
+                            // unresolved guard still publishes its failure.
+                            // Until then the closed channel does not end the
+                            // input (the outcome is pending).
                             tokio::select! {
                                 biased;
-                                _ = async {
-                                    cancel.cancelled_async().await;
-                                    // Without a drain, flag the cut before the
-                                    // sender is dropped. With a drain the source
-                                    // finishes so the drain can complete.
-                                    if !drains_on_cancel {
-                                        pump_abandoned
-                                            .store(true, std::sync::atomic::Ordering::SeqCst);
-                                    }
-                                } => {
-                                    // Dataflow cancelled — drop sender to close channel.
+                                _ = cancel.cancelled_async() => {
+                                    // With a drain the input ends here;
+                                    // without one it was cut off.
+                                    unresolved.outcome.cancelled(drains_on_cancel);
                                 }
-                                result = producer(sender) => {
-                                    if let Err(e) = result {
-                                        // Producer returned an error. Log it and close the
-                                        // channel by dropping sender, causing the
-                                        // ChannelSourceOperator to finish gracefully.
+                                result = producer(sender) => match result {
+                                    Ok(()) => {
+                                        unresolved.outcome.complete();
+                                    }
+                                    // A cancellation observed by now decides,
+                                    // whatever the error: a drain closing the
+                                    // input fails a pending send.
+                                    Err(_) if cancel.is_cancelled() => {
+                                        unresolved.outcome.cancelled(drains_on_cancel);
+                                    }
+                                    Err(error) => {
                                         #[cfg(feature = "tracing")]
                                         tracing::warn!(
                                             source = %pump_name,
-                                            error = %e,
+                                            error = %error,
                                             "async source producer failed"
                                         );
-                                        let _ = e; // suppress unused warning when tracing is off
+                                        unresolved.outcome.fail(error);
                                     }
-                                    // On success, sender is dropped here too, which
-                                    // closes the channel and signals completion.
-                                }
+                                },
                             }
                             // Notify executor that the source has finished/changed.
                             pump_wake.notify();
@@ -1703,7 +1764,7 @@ impl<T: Timestamp, D: Clone + Send + 'static> Pipe<T, D> {
     ///
     /// # Example
     /// ```ignore
-    /// // Delay each item to the next 10-second window based on its value
+    /// // High-priority items keep their time; the rest move 10 units later
     /// let windowed = stream.delay("window", |t, item| {
     ///     if item.priority > 5 { *t } else { *t + 10 }
     /// });
@@ -1748,7 +1809,8 @@ impl<T: Timestamp, D: Clone + Send + 'static> Pipe<T, D> {
     /// this fails the operator with an error.
     ///
     /// # Use cases
-    /// - **Fixed windowing**: `delay_batch("window", |t| t / 10 * 10)` groups into 10-unit windows
+    /// - **Fixed windowing**: `delay_batch("window", |t| (t / 10 + 1) * 10)` groups data
+    ///   into 10-unit windows, each emitted at its window's end
     /// - **Ordering guarantee**: `delay_batch("order", |t| *t)` (identity) buffers until frontier
     ///   confirms no more data at `t` will arrive
     /// - **Time shifting**: `delay_batch("shift", |t| t + 5)` shifts all data forward by 5 units
@@ -2088,6 +2150,30 @@ impl<T: Timestamp, D: Clone + Send + 'static> Pipe<T, D> {
     /// Output order matches **completion order**, not input order. If strict
     /// ordering is required, include sequence information in the data and sort
     /// downstream.
+    ///
+    /// # Tokio runtime
+    ///
+    /// The tasks run on the Tokio runtime that is current when `unary_async`
+    /// is called (it is captured then), which need not be the runtime of the
+    /// [`RuntimeHandle`](crate::RuntimeHandle) that runs the dataflow. Keep
+    /// that runtime alive, and running its tasks, while the dataflow runs:
+    /// for example, do not block the only thread of a current-thread runtime
+    /// in `join_blocking()`. If the runtime shuts down before or while a task
+    /// runs, the dataflow fails with [`Error::Operator`] naming this
+    /// operator. A task that never ends (its runtime is not driven, or the
+    /// task blocks) keeps the dataflow waiting until it is cancelled or a
+    /// drain's deadline passes.
+    ///
+    /// # Errors
+    ///
+    /// A task that returns `Err` fails the dataflow with that error; a task
+    /// that panics fails it with [`Error::OperatorPanic`].
+    ///
+    /// # Cancellation
+    ///
+    /// Cancelling the dataflow, or its failure, does not abort tasks that
+    /// are already running: they run to their end on their runtime, and
+    /// their results are discarded. A graceful drain waits for them.
     ///
     /// # Example
     ///
@@ -3600,6 +3686,30 @@ impl<
     /// ```ignore
     /// let partitioned = stream.exchange("by_key", |record: &(u64, String)| record.0);
     /// ```
+    ///
+    /// # Records need a codec
+    ///
+    /// With the `transport` feature, exchanged records must implement
+    /// [`ExchangeData`](crate::communication::codec::ExchangeData), so a
+    /// record type without a codec can't be exchanged:
+    ///
+    /// ```compile_fail,E0599
+    /// use instancy::DataflowBuilder;
+    ///
+    /// #[derive(Clone, Debug)]
+    /// struct Point {
+    ///     x: u64,
+    ///     y: u64,
+    /// }
+    ///
+    /// let builder = DataflowBuilder::<u64>::new("points");
+    /// builder
+    ///     .source("points", vec![(0u64, vec![Point { x: 1, y: 2 }])])
+    ///     .exchange("by-x", |p: &Point| p.x);
+    /// ```
+    ///
+    /// Implementing `ExchangeData` for the type makes it exchangeable; its
+    /// documentation has an example.
     pub fn exchange<K: std::hash::Hash + 'static>(
         mut self,
         name: impl Into<String>,
@@ -3872,7 +3982,7 @@ impl<T: Timestamp, D: Clone + Send + 'static> Pipe<T, D> {
         key_fn: impl Fn(&D) -> K + Send + Sync + 'static,
     ) -> Pipe<T, D> {
         let capacity = self.resolve_capacity();
-        let exchange_fn = crate::dataflow::channels::pact::ExchangeFn::by_key(&name.into(), key_fn);
+        let exchange_fn = crate::dataflow::channels::pact::ExchangeFn::by_key(name.into(), key_fn);
         self.add_exchange_internal(exchange_fn, capacity)
     }
 
@@ -3903,7 +4013,7 @@ impl<T: Timestamp, D: Clone + Send + 'static> Pipe<T, D> {
             )));
         }
         let capacity = self.resolve_capacity();
-        let exchange_fn = crate::dataflow::channels::pact::ExchangeFn::by_key(&name.into(), key_fn);
+        let exchange_fn = crate::dataflow::channels::pact::ExchangeFn::by_key(name.into(), key_fn);
         let pipe = self.add_exchange_internal(exchange_fn, capacity);
         let exchange_op_idx = pipe.op_idx;
         pipe.state
@@ -5324,7 +5434,7 @@ fn channel_source_factory<T: Timestamp, D: Clone + Send + 'static>(
     op_idx: usize,
     receiver: crate::dataflow::channel_operators::InputRecv<InputEvent<T, D>>,
     gate: Option<Arc<crate::dataflow::channel_operators::InputGate>>,
-    abandoned: Option<Arc<std::sync::atomic::AtomicBool>>,
+    producer: Option<Arc<crate::dataflow::channel_operators::ProducerOutcome>>,
     external_inputs_open: Arc<std::sync::atomic::AtomicUsize>,
     fallback_reporter: ProgressReporter<T>,
     resource: &'static str,
@@ -5343,7 +5453,7 @@ fn channel_source_factory<T: Timestamp, D: Clone + Send + 'static>(
         }
         let mut logic =
             ChannelSourceLogic::new(receiver, &output, Arc::clone(&external_inputs_open))
-                .with_abandon_flag(abandoned.clone());
+                .with_producer(producer.clone());
         if let Some(gate) = &gate {
             logic = logic.with_input_gate(Arc::clone(gate));
         }
@@ -5366,12 +5476,13 @@ mod tests {
 
     /// A pump dropped before it starts its producer marks the source
     /// abandoned before the receiver can observe the closed channel; a
-    /// started pump does not.
+    /// started pump does not (its producer's outcome is still to come).
     #[test]
     fn unstarted_pump_input_marks_the_source_abandoned_before_closing() {
         for started in [false, true] {
             let (tx, mut rx) = tokio::sync::mpsc::channel::<InputEvent<u64, u64>>(1);
-            let abandoned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let outcome =
+                std::sync::Arc::new(crate::dataflow::channel_operators::ProducerOutcome::default());
             let mut input = UnstartedPumpInput {
                 sender: Some(
                     crate::dataflow::channel_operators::AsyncInputSender::with_wake_handle(
@@ -5379,7 +5490,7 @@ mod tests {
                         WakeHandle::new(),
                     ),
                 ),
-                abandoned: std::sync::Arc::clone(&abandoned),
+                outcome: std::sync::Arc::clone(&outcome),
             };
             let producer_sender = if started { input.sender.take() } else { None };
             drop(input);
@@ -5388,11 +5499,8 @@ mod tests {
                 rx.try_recv(),
                 Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
             ));
-            assert_eq!(
-                abandoned.load(std::sync::atomic::Ordering::SeqCst),
-                !started,
-                "started={started}"
-            );
+            // Only a still pending outcome can be published now.
+            assert_eq!(outcome.complete(), started, "started={started}");
         }
     }
 
@@ -5417,6 +5525,46 @@ mod tests {
         let results = collector.lock().unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0], (0, vec![1, 2, 3]));
+    }
+
+    /// Without the `transport` feature, exchanged data needs no codec. A
+    /// codec-less record type, which must not compile with `transport` (see
+    /// `Pipe::exchange`'s documentation), is exchanged and every record is
+    /// delivered once at time 0.
+    #[cfg(not(feature = "transport"))]
+    #[test]
+    fn codec_less_records_are_exchanged_without_transport() {
+        #[derive(Clone, Debug)]
+        struct TreeNode {
+            data: u64,
+            children: Vec<TreeNode>,
+        }
+
+        let builder = DataflowBuilder::<u64>::new("types");
+        let port = builder
+            .source("nums", vec![(0u64, (0..10u64).collect::<Vec<_>>())])
+            .map("tree", |_t, data| TreeNode {
+                data,
+                children: Vec::new(),
+            })
+            .exchange("by-data", |node: &TreeNode| node.data)
+            .output("seen")
+            .unwrap();
+        rt().run(builder.build().unwrap()).unwrap();
+
+        let collector = port.collector();
+        let mut seen: Vec<(u64, u64, usize)> = collector
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|(t, nodes)| {
+                nodes
+                    .iter()
+                    .map(move |node| (*t, node.data, node.children.len()))
+            })
+            .collect();
+        seen.sort();
+        assert_eq!(seen, (0..10).map(|x| (0, x, 0)).collect::<Vec<_>>());
     }
 
     #[test]
@@ -5446,6 +5594,13 @@ mod tests {
         let collector = port.collector();
         let results = collector.lock().unwrap();
         assert_eq!(results[0].1, vec![2, 4, 6]);
+
+        // The whole output is the kept records, each at its input time.
+        let all: Vec<(u64, i32)> = results
+            .iter()
+            .flat_map(|(t, v)| v.iter().map(move |x| (*t, *x)))
+            .collect();
+        assert_eq!(all, vec![(0, 2), (0, 4), (0, 6)]);
     }
 
     #[test]
@@ -5492,6 +5647,33 @@ mod tests {
                 .map(String::from)
                 .collect::<Vec<_>>()
         );
+    }
+
+    /// Four chained increments, each its own operator, then a `Some` wrapping
+    /// flattened by `flat_map`: every record comes out once, four higher, at
+    /// its time.
+    #[test]
+    fn test_composed_increments_then_option_flatten() {
+        let builder = DataflowBuilder::<u64>::new("composed_increments");
+        let port = builder
+            .source("nums", vec![(0u64, (0..10i32).collect::<Vec<_>>())])
+            .flat_map("plus_one", |_t, x| vec![x + 1])
+            .map("plus_two", |_t, x| x + 1)
+            .map("plus_three", |_t, x| x + 1)
+            .map("plus_four", |_t, x| x + 1)
+            .map("some", |_t, x| Some(x))
+            .flat_map("flatten", |_t, x: Option<i32>| x.into_iter().collect())
+            .output("results")
+            .unwrap();
+        rt().run(builder.build().unwrap()).unwrap();
+
+        let c = port.collector();
+        let r = c.lock().unwrap();
+        let all: Vec<(u64, i32)> = r
+            .iter()
+            .flat_map(|(t, v)| v.iter().map(move |x| (*t, *x)))
+            .collect();
+        assert_eq!(all, (4..14).map(|x| (0, x)).collect::<Vec<_>>());
     }
 
     #[test]
@@ -5970,6 +6152,53 @@ mod tests {
         let mut all: Vec<i32> = r.iter().flat_map(|(_, v)| v.iter().copied()).collect();
         all.sort();
         assert_eq!(all, vec![1, 2, 3]);
+
+        // Three independent sources of the same values keep every copy.
+        let builder = DataflowBuilder::<u64>::new("concat3_identical");
+        let sources = (0..3)
+            .map(|i| {
+                builder.source(
+                    format!("nums{i}"),
+                    vec![(0u64, (0..10).collect::<Vec<i32>>())],
+                )
+            })
+            .collect();
+        let port = Pipe::concat(sources).unwrap().output("merged").unwrap();
+        rt().run(builder.build().unwrap()).unwrap();
+
+        let col = port.collector();
+        let r = col.lock().unwrap();
+        let mut all: Vec<(u64, i32)> = r
+            .iter()
+            .flat_map(|(t, v)| v.iter().map(move |x| (*t, *x)))
+            .collect();
+        all.sort();
+        assert_eq!(all, (0..10).flat_map(|x| [(0, x); 3]).collect::<Vec<_>>());
+    }
+
+    /// A stream connected to both inputs of one operator reaches it along
+    /// each edge: merged with itself, it carries every record twice, at its
+    /// time.
+    #[test]
+    fn test_merge_stream_with_itself_emits_every_record_twice() {
+        let builder = DataflowBuilder::<u64>::new("merge_self");
+        let stream = builder.source("nums", vec![(0u64, (0..10).collect::<Vec<i32>>())]);
+        let port = stream
+            .clone()
+            .merge(stream)
+            .unwrap()
+            .output("merged")
+            .unwrap();
+        rt().run(builder.build().unwrap()).unwrap();
+
+        let c = port.collector();
+        let r = c.lock().unwrap();
+        let mut all: Vec<(u64, i32)> = r
+            .iter()
+            .flat_map(|(t, v)| v.iter().map(move |x| (*t, *x)))
+            .collect();
+        all.sort();
+        assert_eq!(all, (0..10).flat_map(|x| [(0, x); 2]).collect::<Vec<_>>());
     }
 
     #[test]
@@ -6037,6 +6266,51 @@ mod tests {
         t1.sort();
         assert_eq!(t0, vec![1, 2]);
         assert_eq!(t1, vec![10, 20]);
+    }
+
+    /// A concat's output waits for every input: once one input has moved past
+    /// a time and closed, and that has propagated, while another is still
+    /// open at the time, the time is not complete downstream. Each time then
+    /// completes once, with every input's records.
+    #[test]
+    fn test_concat_output_waits_for_every_input() {
+        let builder = DataflowBuilder::<u64>::new("concat_frontier");
+        let a = builder.input::<i32>("a").unwrap();
+        let b = builder.input::<i32>("b").unwrap();
+        let a_view = a.clone();
+        let (merged, merged_probe) = Pipe::concat(vec![a, b]).unwrap().probe();
+        // Probes are updated in the order they were added, all from the same
+        // propagation: once this one (the concat's input from `a`) has passed
+        // a time, the concat's probe shows that propagation's frontier too.
+        let (_, a_probe) = a_view.probe();
+        merged.reduce("sum", |x, y| x + y).output("sums").unwrap();
+        let mut handle = rt().spawn(builder.build().unwrap()).unwrap();
+        let a = handle.take_input::<i32>("a").unwrap();
+        let b = handle.take_input::<i32>("b").unwrap();
+        let sums = handle.take_output::<i32>("sums").unwrap();
+
+        // Input `a` moves past 0 and closes; `b` stays open at 0.
+        a.send(1, vec![1, 2]).unwrap();
+        a.close();
+        let waited = std::time::Instant::now();
+        while !a_probe.done_with(&0) {
+            assert!(
+                waited.elapsed() < std::time::Duration::from_secs(10),
+                "input a never passed 0"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(
+            !merged_probe.done_with(&0),
+            "the concat passed 0 while input b is still open at 0"
+        );
+        b.send(0, vec![3]).unwrap();
+        b.close();
+        let mut sums = sums.collect_data();
+        sums.sort();
+        assert_eq!(sums, vec![(0, vec![3]), (1, vec![3])]);
+        handle.join_blocking().unwrap();
+        assert!(merged_probe.is_done());
     }
 
     // --- Iterate tests ---
@@ -6531,6 +6805,54 @@ mod tests {
         let c = port.collector();
         let r = c.lock().unwrap();
         assert_eq!(r[0].1, vec![Ok(2), Err("bad".into()), Ok(6)]);
+
+        // The whole output is these three records at time 0.
+        let all: Vec<(u64, std::result::Result<i32, String>)> = r
+            .iter()
+            .flat_map(|(t, v)| v.iter().map(move |x| (*t, x.clone())))
+            .collect();
+        assert_eq!(all, vec![(0, Ok(2)), (0, Err("bad".into())), (0, Ok(6))]);
+    }
+
+    /// A native `map` over `Result::map_err`: only errors are rewritten.
+    #[test]
+    fn test_map_err_via_map_rewrites_only_errors() {
+        let builder = DataflowBuilder::<u64>::new("map_err");
+        let port = builder
+            .source::<std::result::Result<i32, ()>>("data", vec![(0u64, vec![Ok(0), Err(())])])
+            .map("map_err", |_t, x| x.map_err(|()| 10))
+            .output("results")
+            .unwrap();
+        rt().run(builder.build().unwrap()).unwrap();
+
+        let c = port.collector();
+        let r = c.lock().unwrap();
+        let all: Vec<(u64, std::result::Result<i32, i32>)> = r
+            .iter()
+            .flat_map(|(t, v)| v.iter().map(move |x| (*t, *x)))
+            .collect();
+        assert_eq!(all, vec![(0, Ok(0)), (0, Err(10))]);
+    }
+
+    /// A native `map` over `Result::unwrap_or_else`: an `Ok` unwraps and an
+    /// `Err` becomes the fallback, computed from the error (5 * 2).
+    #[test]
+    fn test_unwrap_or_else_via_map_replaces_errors_with_fallback() {
+        let builder = DataflowBuilder::<u64>::new("unwrap_or_else");
+        let port = builder
+            .source::<std::result::Result<i32, i32>>("data", vec![(0u64, vec![Ok(0), Err(5)])])
+            .map("unwrap_or_else", |_t, x| x.unwrap_or_else(|e| e * 2))
+            .output("results")
+            .unwrap();
+        rt().run(builder.build().unwrap()).unwrap();
+
+        let c = port.collector();
+        let r = c.lock().unwrap();
+        let all: Vec<(u64, i32)> = r
+            .iter()
+            .flat_map(|(t, v)| v.iter().map(move |x| (*t, *x)))
+            .collect();
+        assert_eq!(all, vec![(0, 0), (0, 10)]);
     }
 
     #[test]
@@ -6581,6 +6903,22 @@ mod tests {
         assert_eq!(r[0].1[0], Ok(42));
         assert_eq!(r[0].1[1], Err("upstream_err".into()));
         assert!(r[0].1[2].is_err()); // parse error
+
+        // The whole output is these three records at time 0, with no further
+        // batches.
+        let parse_error = "not_a_number".parse::<i32>().unwrap_err().to_string();
+        let all: Vec<(u64, std::result::Result<i32, String>)> = r
+            .iter()
+            .flat_map(|(t, v)| v.iter().map(move |x| (*t, x.clone())))
+            .collect();
+        assert_eq!(
+            all,
+            vec![
+                (0, Ok(42)),
+                (0, Err("upstream_err".into())),
+                (0, Err(parse_error)),
+            ]
+        );
     }
 
     #[test]
@@ -6607,6 +6945,20 @@ mod tests {
         let mut err_vals: Vec<String> = er.iter().flat_map(|(_, v)| v.iter().cloned()).collect();
         err_vals.sort();
         assert_eq!(err_vals, vec!["a", "b"]);
+
+        // Each output carries exactly its unwrapped variant, at the input time.
+        let mut ok_records: Vec<(u64, i32)> = or
+            .iter()
+            .flat_map(|(t, v)| v.iter().map(move |x| (*t, *x)))
+            .collect();
+        ok_records.sort();
+        assert_eq!(ok_records, vec![(0, 1), (0, 2)]);
+        let mut err_records: Vec<(u64, String)> = er
+            .iter()
+            .flat_map(|(t, v)| v.iter().map(move |x| (*t, x.clone())))
+            .collect();
+        err_records.sort();
+        assert_eq!(err_records, vec![(0, "a".to_owned()), (0, "b".to_owned())]);
     }
 
     #[test]
@@ -6894,25 +7246,79 @@ mod tests {
         let c = port.collector();
         let r = c.lock().unwrap();
         assert_eq!(r[0].1, vec![10, 20, 30]);
+
+        // The complete output of the inspected source is every record at its
+        // time.
+        let forwarded: Vec<(u64, i32)> = r
+            .iter()
+            .flat_map(|(t, v)| v.iter().map(move |x| (*t, *x)))
+            .collect();
+        assert_eq!(forwarded, vec![(0, 10), (0, 20), (0, 30)]);
+
+        // A prime-testing inspect: the callback sees every record but selects
+        // only the primes, and the stream is forwarded unchanged.
+        let all_seen = Arc::new(Mutex::new(Vec::new()));
+        let primes = Arc::new(Mutex::new(Vec::new()));
+        let all_seen_in_inspect = all_seen.clone();
+        let primes_in_inspect = primes.clone();
+        let builder = DataflowBuilder::<u64>::new("inspect_primes");
+        let prime_port = builder
+            .source("nums", vec![(0u64, (0u64..10).collect::<Vec<_>>())])
+            .inspect("primes", move |_t, x| {
+                all_seen_in_inspect.lock().unwrap().push(*x);
+                let limit = (*x as f64).sqrt() as u64;
+                if *x > 1 && (2..=limit).all(|i| x % i > 0) {
+                    primes_in_inspect.lock().unwrap().push(*x);
+                }
+            })
+            .output("results")
+            .unwrap();
+        rt().run(builder.build().unwrap()).unwrap();
+
+        assert_eq!(*all_seen.lock().unwrap(), (0..10).collect::<Vec<u64>>());
+        assert_eq!(*primes.lock().unwrap(), vec![2, 3, 5, 7]);
+        let c = prime_port.collector();
+        let r = c.lock().unwrap();
+        let forwarded: Vec<(u64, u64)> = r
+            .iter()
+            .flat_map(|(t, v)| v.iter().map(move |x| (*t, *x)))
+            .collect();
+        assert_eq!(forwarded, (0..10).map(|x| (0, x)).collect::<Vec<_>>());
     }
 
     #[test]
     fn test_inspect_batch_sees_whole_batch() {
         let batch_sizes = Arc::new(Mutex::new(Vec::new()));
         let batch_sizes_clone = batch_sizes.clone();
+        // Each callback's time and batch, and whether the probe had already
+        // passed that time when the callback ran.
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let observed_clone = observed.clone();
 
         let builder = DataflowBuilder::<u64>::new("inspect_batch_test");
-        let port = builder
+        let (nums, probe) = builder
             .source(
                 "nums",
                 vec![(0u64, vec![1i32, 2, 3]), (1u64, vec![4i32, 5])],
             )
-            .inspect_batch("batch-spy", move |_t, batch| {
+            .probe();
+        let probe_in_callback = probe.clone();
+        let port = nums
+            .inspect_batch("batch-spy", move |t, batch| {
                 batch_sizes_clone.lock().unwrap().push(batch.len());
+                observed_clone.lock().unwrap().push((
+                    *t,
+                    batch.to_vec(),
+                    probe_in_callback.done_with(t),
+                ));
             })
             .output("results")
             .unwrap();
         let dataflow = builder.build().unwrap();
+        // Subscribed before execution. The minimum is the probe's logical
+        // starting state, not a reported frontier change.
+        let frontier_updates = probe.subscribe();
+        assert_eq!(probe.frontier(), Antichain::from_elem(0));
         rt().run(dataflow).unwrap();
 
         // Two batches observed
@@ -6926,6 +7332,18 @@ mod tests {
         let r = c.lock().unwrap();
         assert_eq!(r[0], (0, vec![1, 2, 3]));
         assert_eq!(r[1], (1, vec![4, 5]));
+
+        // Data events go to `inspect_batch` and frontier events to a probe:
+        // each batch callback gets its time and records while the probe still
+        // holds that time, the frontier then advances to empty, and no other
+        // batch is forwarded.
+        assert_eq!(
+            *observed.lock().unwrap(),
+            vec![(0, vec![1, 2, 3], false), (1, vec![4, 5], false)]
+        );
+        assert!(probe.is_done());
+        assert!(frontier_updates.borrow().is_empty());
+        assert_eq!(*r, vec![(0, vec![1, 2, 3]), (1, vec![4, 5])]);
     }
 
     #[test]
@@ -6952,12 +7370,15 @@ mod tests {
     fn test_inspect_receives_timestamp() {
         let timestamps = Arc::new(Mutex::new(Vec::new()));
         let ts_clone = timestamps.clone();
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let observed_clone = observed.clone();
 
         let builder = DataflowBuilder::<u64>::new("inspect_ts");
         let port = builder
             .source("nums", vec![(10u64, vec![1i32]), (20u64, vec![2i32])])
-            .inspect("ts-spy", move |t, _x| {
+            .inspect("ts-spy", move |t, x| {
                 ts_clone.lock().unwrap().push(*t);
+                observed_clone.lock().unwrap().push((*t, *x));
             })
             .output("results")
             .unwrap();
@@ -6970,6 +7391,61 @@ mod tests {
         let c = port.collector();
         let r = c.lock().unwrap();
         assert_eq!(r.len(), 2);
+
+        // The callback gets each record with its time, and the forwarded
+        // output is exactly those records at those times.
+        let expected = vec![(10, 1), (20, 2)];
+        assert_eq!(*observed.lock().unwrap(), expected);
+        let forwarded: Vec<(u64, i32)> = r
+            .iter()
+            .flat_map(|(t, v)| v.iter().map(move |x| (*t, *x)))
+            .collect();
+        assert_eq!(forwarded, expected);
+    }
+
+    /// An inspect that panics if called sits on a typed source with no data,
+    /// is never called, and the dataflow completes. The control injects one
+    /// record into the same graph and shows the guard does fire.
+    #[test]
+    fn test_empty_source_never_calls_inspect_guard_and_completes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let run_guarded = |records: Vec<(u64, Vec<()>)>| {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let calls_in_guard = calls.clone();
+            let builder = DataflowBuilder::<u64>::new("empty_source");
+            builder.catch_panics(true);
+            let (stream, probe) = builder
+                .source::<()>("empty", records)
+                .inspect("never", move |_t, _x| {
+                    calls_in_guard.fetch_add(1, Ordering::SeqCst);
+                    panic!("never called");
+                })
+                .probe();
+            let port = stream.output("results").unwrap();
+            let result = rt().run(builder.build().unwrap());
+            let output = port.collector().lock().unwrap().clone();
+            (result, calls.load(Ordering::SeqCst), probe, output)
+        };
+
+        let (result, calls, probe, output) = run_guarded(vec![]);
+        result.unwrap();
+        assert_eq!(calls, 0);
+        assert!(probe.is_done());
+        assert!(output.is_empty());
+
+        let (result, calls, _probe, output) = run_guarded(vec![(0, vec![()])]);
+        match result {
+            Err(Error::OperatorPanic {
+                operator, message, ..
+            }) => {
+                assert_eq!(operator, "never");
+                assert_eq!(message, "never called");
+            }
+            other => panic!("expected the guard's OperatorPanic, got {other:?}"),
+        }
+        assert_eq!(calls, 1);
+        assert!(output.is_empty());
     }
 
     #[test]
@@ -7600,6 +8076,99 @@ mod tests {
         let or_ = oc.lock().unwrap();
         let odd_results: Vec<i32> = or_.iter().flat_map(|(_, d)| d.clone()).collect();
         assert_eq!(odd_results, vec![1, 3, 5]);
+
+        // Each output is its records, at the input time.
+        let even_records: Vec<(u64, i32)> = er
+            .iter()
+            .flat_map(|(t, d)| d.iter().map(move |x| (*t, *x)))
+            .collect();
+        assert_eq!(even_records, vec![(0, 2), (0, 4), (0, 6)]);
+        let odd_records: Vec<(u64, i32)> = or_
+            .iter()
+            .flat_map(|(t, d)| d.iter().map(move |x| (*t, *x)))
+            .collect();
+        assert_eq!(odd_records, vec![(0, 1), (0, 3), (0, 5)]);
+    }
+
+    /// A branch's outputs are ordinary streams: its second output can be
+    /// branched again, and the resulting outputs, connected directly, can be
+    /// concatenated or merged. Each record reaches exactly one leg, at its
+    /// time, and recombining the legs gives back exactly the input.
+    #[test]
+    fn test_branch_outputs_can_be_branched_again_and_recombined() {
+        let builder = DataflowBuilder::<u64>::new("branch_again");
+        let input: Vec<(u64, Vec<u64>)> = vec![(0, (0..6).collect()), (1, (6..10).collect())];
+        let (zero, rest) = builder
+            .source("nums", input.clone())
+            .branch("is-zero-mod-3", |_t, x| x % 3 == 0);
+        let (one, two) = rest.branch("is-one-mod-3", |_t, x| x % 3 == 1);
+        let zero_port = zero.clone().output("zero").unwrap();
+        let one_port = one.clone().output("one").unwrap();
+        let two_port = two.clone().output("two").unwrap();
+        let all_port = Pipe::concat(vec![zero, one.clone(), two.clone()])
+            .unwrap()
+            .output("all")
+            .unwrap();
+        let one_or_two_port = one.merge(two).unwrap().output("one-or-two").unwrap();
+        rt().run(builder.build().unwrap()).unwrap();
+
+        let records = |port: &OutputPort<u64, u64>| {
+            let collector = port.collector();
+            let mut records: Vec<(u64, u64)> = collector
+                .lock()
+                .unwrap()
+                .iter()
+                .flat_map(|(t, v)| v.iter().map(move |x| (*t, *x)))
+                .collect();
+            records.sort();
+            records
+        };
+        let expected = |residues: &[u64]| -> Vec<(u64, u64)> {
+            input
+                .iter()
+                .flat_map(|(t, v)| v.iter().map(move |x| (*t, *x)))
+                .filter(|(_, x)| residues.contains(&(x % 3)))
+                .collect()
+        };
+        assert_eq!(records(&zero_port), expected(&[0]), "first branch, slot 0");
+        assert_eq!(records(&one_port), expected(&[1]), "second branch, slot 0");
+        assert_eq!(records(&two_port), expected(&[2]), "second branch, slot 1");
+        assert_eq!(
+            records(&all_port),
+            expected(&[0, 1, 2]),
+            "concat of all three"
+        );
+        assert_eq!(
+            records(&one_or_two_port),
+            expected(&[1, 2]),
+            "merge of the second branch"
+        );
+    }
+
+    /// `branch` gives its predicate each record's time, so a stream can be
+    /// split by time: records delayed to times `0..10` split into `< 5` and
+    /// `>= 5`, each keeping its time.
+    #[test]
+    fn test_branch_predicate_receives_each_records_time() {
+        let builder = DataflowBuilder::<u64>::new("branch_by_time");
+        let (after_five, before_five) = builder
+            .source("nums", vec![(0u64, (0..10u64).collect::<Vec<_>>())])
+            .delay("to_value", |_t, x| *x)
+            .branch("at_least_five", |t, _x| *t >= 5);
+        let before_port = before_five.output("before_five").unwrap();
+        let after_port = after_five.output("after_five").unwrap();
+        rt().run(builder.build().unwrap()).unwrap();
+
+        for (port, times) in [(before_port, 0..5u64), (after_port, 5..10)] {
+            let c = port.collector();
+            let r = c.lock().unwrap();
+            let mut all: Vec<(u64, u64)> = r
+                .iter()
+                .flat_map(|(t, d)| d.iter().map(move |x| (*t, *x)))
+                .collect();
+            all.sort();
+            assert_eq!(all, times.map(|x| (x, x)).collect::<Vec<_>>());
+        }
     }
 
     #[test]

@@ -39,7 +39,8 @@ fn make_topology(node_ids: &[&str], workers_per_node: usize) -> SerializableTopo
 /// 6. Shut down cleanly
 #[tokio::test]
 async fn test_two_node_pass_through() {
-    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 1).await;
+    let mut coord =
+        TestCoordinator::start_with_binary(node_binary(), &["node-a", "node-b"], 1).await;
 
     let topology = make_topology(&["node-a", "node-b"], 1);
 
@@ -69,7 +70,8 @@ async fn test_two_node_pass_through() {
 /// which may be on a different node.
 #[tokio::test]
 async fn test_two_node_exchange() {
-    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 1).await;
+    let mut coord =
+        TestCoordinator::start_with_binary(node_binary(), &["node-a", "node-b"], 1).await;
 
     let topology = make_topology(&["node-a", "node-b"], 1);
 
@@ -102,7 +104,8 @@ async fn test_two_node_exchange() {
 /// identifies its peers regardless of arrival order.
 #[tokio::test]
 async fn test_three_node_exchange() {
-    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b", "node-c"], 1).await;
+    let mut coord =
+        TestCoordinator::start_with_binary(node_binary(), &["node-a", "node-b", "node-c"], 1).await;
 
     let topology = make_topology(&["node-a", "node-b", "node-c"], 1);
 
@@ -128,7 +131,8 @@ async fn test_three_node_exchange() {
 /// tracking works correctly with multiple timestamps.
 #[tokio::test]
 async fn test_two_node_multi_epoch_exchange() {
-    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 1).await;
+    let mut coord =
+        TestCoordinator::start_with_binary(node_binary(), &["node-a", "node-b"], 1).await;
 
     let topology = make_topology(&["node-a", "node-b"], 1);
 
@@ -153,7 +157,8 @@ async fn test_two_node_multi_epoch_exchange() {
 /// aggregation pipeline across processes.
 #[tokio::test]
 async fn test_two_node_word_count() {
-    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 1).await;
+    let mut coord =
+        TestCoordinator::start_with_binary(node_binary(), &["node-a", "node-b"], 1).await;
 
     let topology = make_topology(&["node-a", "node-b"], 1);
 
@@ -178,7 +183,8 @@ async fn test_two_node_word_count() {
 /// nested timestamp scopes (Product<u64, u64>).
 #[tokio::test]
 async fn test_two_node_iterative_filter() {
-    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 1).await;
+    let mut coord =
+        TestCoordinator::start_with_binary(node_binary(), &["node-a", "node-b"], 1).await;
 
     let topology = make_topology(&["node-a", "node-b"], 1);
 
@@ -202,7 +208,8 @@ async fn test_two_node_iterative_filter() {
 /// 2 processes, and that all workers complete successfully.
 #[tokio::test]
 async fn test_two_node_multi_worker() {
-    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 2).await;
+    let mut coord =
+        TestCoordinator::start_with_binary(node_binary(), &["node-a", "node-b"], 2).await;
 
     let topology = make_topology(&["node-a", "node-b"], 2);
 
@@ -224,10 +231,11 @@ async fn test_two_node_multi_worker() {
 ///
 /// Verifies that cancelling a cross-process dataflow works correctly:
 /// the CancelDataflow command causes both nodes to cancel their local
-/// workers, and WaitForCompletion returns indicating cancellation.
+/// workers, and both report the cancellation as the dataflow's completion.
 #[tokio::test]
 async fn test_two_node_cancellation() {
-    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 1).await;
+    let mut coord =
+        TestCoordinator::start_with_binary(node_binary(), &["node-a", "node-b"], 1).await;
 
     let topology = make_topology(&["node-a", "node-b"], 1);
 
@@ -254,7 +262,8 @@ async fn test_two_node_cancellation() {
 /// dataflow doesn't interfere with the second.
 #[tokio::test]
 async fn test_sequential_dataflows() {
-    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 1).await;
+    let mut coord =
+        TestCoordinator::start_with_binary(node_binary(), &["node-a", "node-b"], 1).await;
 
     // First dataflow: PassThrough
     let topology = make_topology(&["node-a", "node-b"], 1);
@@ -291,7 +300,8 @@ async fn test_sequential_dataflows() {
 /// More than 256 timestamped batches exercise continuous bounded-output draining.
 #[tokio::test]
 async fn test_pass_through_with_data() {
-    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 1).await;
+    let mut coord =
+        TestCoordinator::start_with_binary(node_binary(), &["node-a", "node-b"], 1).await;
     let topology = make_topology(&["node-a", "node-b"], 1);
 
     let worker_counts = coord
@@ -347,7 +357,8 @@ async fn test_pass_through_with_data() {
 /// All input records should appear exactly once in the combined output.
 #[tokio::test]
 async fn test_exchange_with_data() {
-    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 1).await;
+    let mut coord =
+        TestCoordinator::start_with_binary(node_binary(), &["node-a", "node-b"], 1).await;
     let topology = make_topology(&["node-a", "node-b"], 1);
 
     let worker_counts = coord
@@ -389,7 +400,8 @@ async fn test_exchange_with_data() {
 /// that all words are counted correctly across the cluster.
 #[tokio::test]
 async fn test_word_count_with_data() {
-    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 1).await;
+    let mut coord =
+        TestCoordinator::start_with_binary(node_binary(), &["node-a", "node-b"], 1).await;
     let topology = make_topology(&["node-a", "node-b"], 1);
 
     let worker_counts = coord
@@ -438,7 +450,8 @@ async fn test_word_count_with_data() {
 /// This exercises frontier propagation with real data across processes.
 #[tokio::test]
 async fn test_multi_epoch_with_data() {
-    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 1).await;
+    let mut coord =
+        TestCoordinator::start_with_binary(node_binary(), &["node-a", "node-b"], 1).await;
     let topology = make_topology(&["node-a", "node-b"], 1);
 
     let worker_counts = coord
@@ -509,7 +522,8 @@ async fn test_multi_epoch_with_data() {
 /// in the output with decremented values.
 #[tokio::test]
 async fn test_iterative_filter_with_data() {
-    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 1).await;
+    let mut coord =
+        TestCoordinator::start_with_binary(node_binary(), &["node-a", "node-b"], 1).await;
     let topology = make_topology(&["node-a", "node-b"], 1);
 
     let worker_counts = coord
@@ -556,7 +570,8 @@ async fn test_iterative_filter_with_data() {
 /// the u64 key, producing (key, left_value, right_value) tuples.
 #[tokio::test]
 async fn test_distributed_join_with_data() {
-    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 1).await;
+    let mut coord =
+        TestCoordinator::start_with_binary(node_binary(), &["node-a", "node-b"], 1).await;
     let topology = make_topology(&["node-a", "node-b"], 1);
 
     let worker_counts = coord
@@ -618,7 +633,8 @@ async fn test_distributed_join_with_data() {
 /// to verify the binary join operator doesn't emit duplicates.
 #[tokio::test]
 async fn test_distributed_join_cross_node() {
-    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 1).await;
+    let mut coord =
+        TestCoordinator::start_with_binary(node_binary(), &["node-a", "node-b"], 1).await;
     let topology = make_topology(&["node-a", "node-b"], 1);
 
     let worker_counts = coord

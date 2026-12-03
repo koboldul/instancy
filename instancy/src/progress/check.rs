@@ -12,7 +12,7 @@
 //! |---|---|
 //! | [`Check::V1`] | Every batch a worker consumes at input `(op, port)` and time `t` is at or after that worker's input frontier: data never arrives behind the frontier. |
 //! | [`Check::V3`] | Recorded, never panics: a logic call emitted output, retained a capability or asked for a notification at a time it does not justify. Production code enforces this and fails the operator (`ProgressError::Unjustified`). |
-//! | [`Check::V4`] | A worker never force-closes, seals, or reports completion while work it holds is outstanding; an exhausted, physically empty input has an empty frontier once the view has applied every worker's final progress seal. |
+//! | [`Check::V4`] | A worker never force-closes, seals, or reports completion while work it holds is outstanding. |
 //! | [`Check::V5`] | The non-zero counts left in a worker's view once they are final: it succeeded, or every worker's seal is applied (a proven residual). A negative count means a missing `+n`, a positive one a leak. |
 //! | [`Check::V6`] | Wire rules: split progress batches are positives-first, and nothing follows a progress end-of-stream. (Frames carry no per-sender sequence number to check order with.) |
 //! | [`Check::V7`] | The oracle. It measures where work physically is, independently of the accounting under test, and asserts that no worker's view claims a location is done while work is still there. At successful completion every store must be empty. |
@@ -91,7 +91,13 @@
 //! Known limits: the `OutputHandle` buffer and data inside a user closure are
 //! transient within one activation and are not measured. An oracle checks
 //! one process: a cluster whose nodes run in different processes is checked
-//! by none (see `REGISTRATION_GRACE`).
+//! by none (see `REGISTRATION_GRACE`). A frontier that never empties is not
+//! a finding. Once every channel into an input is exhausted and no record is
+//! left there, a view may still have a non-empty frontier there until it has
+//! applied every worker's last commits, however long a busy worker takes to
+//! send them; a count that never cancels keeps it there for good, and the
+//! dataflow hangs. Timeouts report hangs; the flight recorder's dumps list
+//! such inputs, to show where a hang is stuck (see `settled_inputs`).
 
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -118,8 +124,7 @@ pub enum Check {
     /// time the logic call does not justify. Production code enforces it
     /// (`ProgressError::Unjustified`); the checker records it.
     V3,
-    /// Termination: completion or force-close with work outstanding, or an
-    /// exhausted input whose frontier never empties.
+    /// Termination: completion or force-close with work outstanding.
     V4,
     /// Residual: non-zero counts in a worker's view once they are final (it
     /// succeeded, or every worker's seal is applied).
@@ -202,7 +207,8 @@ pub enum Mode {
     Report,
     /// Like [`Mode::Report`], and also print each violation to stderr.
     Verbose,
-    /// Record, then panic on any violation except V5 reports.
+    /// Record, then panic on any violation except V3 records (see
+    /// [`Check::is_report`]).
     Panic,
 }
 
@@ -567,10 +573,16 @@ pub(crate) fn record(
         Some(id) if crate::progress::trace::enabled() => Some((id, violation.to_string())),
         _ => None,
     };
-    // The flight recorder's dump: under an oracle's lock, deferred until it
-    // is released (see `DeferDumps`); otherwise written here, before a
-    // panic can end the process, holding `dumps_in_flight` from before the
-    // violation is logged, as a `DeferDumps` would.
+    // The flight recorder's dump waits for this thread's outermost
+    // `DeferDumps`: under an oracle's lock, until it is released; otherwise
+    // `own`, which writes it below, before a panic can end the process.
+    // Writing a dump reads oracles and may drop the last handle on one,
+    // which applies its queue: the dumps that triggers must be deferred too,
+    // not take `dumps_in_flight` again. A thread that can no longer defer
+    // (its thread-locals are gone) writes it directly, holding
+    // `dumps_in_flight` from before the violation is logged, as a
+    // `DeferDumps` would.
+    let own = dump.is_some().then(DeferDumps::new);
     let _ = DEFERRED_DUMPS.try_with(|d| {
         if let Some(deferred) = d.borrow_mut().as_mut() {
             deferred.extend(dump.take());
@@ -592,6 +604,7 @@ pub(crate) fn record(
     if let Some((id, text)) = dump {
         crate::progress::trace::trigger(id, crate::progress::trace::Trigger::Checker, &text);
     }
+    drop(own);
     if let Some(message) = message {
         panic!("instancy progress check failed: {message}");
     }
@@ -659,26 +672,50 @@ fn finished_stats() -> MutexGuard<'static, std::collections::VecDeque<OracleStat
         .unwrap_or_else(|e| e.into_inner())
 }
 
+/// Oracles created and not yet in [`finished_stats`]: an oracle being
+/// dropped (on a worker thread, say) can no longer be upgraded from the
+/// registry, and is not finished until its drop has drained it.
+fn unfinished() -> MutexGuard<'static, std::collections::BTreeSet<u64>> {
+    static UNFINISHED: OnceLock<Mutex<std::collections::BTreeSet<u64>>> = OnceLock::new();
+    UNFINISHED
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
 /// Statistics of every oracle created at or after `mark`, live or finished.
+/// An oracle being dropped meanwhile is waited for.
 pub fn oracles_since(mark: u64) -> Vec<OracleStats> {
-    let _settled = settle();
-    let mut stats: Vec<OracleStats> = finished_stats()
-        .iter()
-        .filter(|s| s.seq >= mark)
-        .cloned()
-        .collect();
-    let live: Vec<Arc<dyn Sink>> = registry()
-        .values()
-        .filter_map(|w| w.sink.upgrade())
-        .collect();
-    for sink in live {
-        let s = sink.stats();
-        if s.seq >= mark && !stats.iter().any(|f| f.seq == s.seq) {
-            stats.push(s);
+    loop {
+        // Read before the finished list: an oracle leaves this set only
+        // after it is in that list.
+        let unfinished: Vec<u64> = unfinished().range(mark..).copied().collect();
+        let settled = settle();
+        let mut stats: Vec<OracleStats> = finished_stats()
+            .iter()
+            .filter(|s| s.seq >= mark)
+            .cloned()
+            .collect();
+        // Every oracle is watched, including one kept apart from the
+        // registry (same id, different shape).
+        let live: Vec<Arc<dyn Sink>> = live().iter().filter_map(|(_, w)| w.upgrade()).collect();
+        for sink in live {
+            let s = sink.stats();
+            if s.seq >= mark && !stats.iter().any(|f| f.seq == s.seq) {
+                stats.push(s);
+            }
         }
+        if unfinished
+            .iter()
+            .all(|seq| stats.iter().any(|s| s.seq == *seq))
+        {
+            stats.sort_by_key(|s| s.seq);
+            return stats;
+        }
+        // Being dropped: let its drop finish (it may need the pass).
+        drop(settled);
+        std::thread::sleep(std::time::Duration::from_millis(1));
     }
-    stats.sort_by_key(|s| s.seq);
-    stats
 }
 
 // ---------------------------------------------------------------------------
@@ -885,6 +922,8 @@ pub(crate) trait Sink: Send + Sync + 'static {
     fn failed(&self, what: String);
     /// Name the dataflow's operators (see [`Oracle::register_names`]).
     fn register_names_vec(&self, operators: Vec<(usize, String)>);
+    /// This oracle's lines of [`settled_inputs`], appended to `out`.
+    fn settled_inputs(&self, out: &mut Vec<String>);
 }
 
 /// Creates (or finds) the oracle of one nested scope of a dataflow, in the
@@ -1026,7 +1065,7 @@ pub(crate) fn oracle_scoped<T: Timestamp>(
                 // Same id, different dataflow shape: keep them apart.
                 let oracle = Arc::new(Oracle::<T>::new(Some(id), total_workers));
                 let sink: Arc<dyn Sink> = oracle.clone();
-                watch(&sink);
+                watch(id, &sink);
                 oracle.coverage_gap(
                     None,
                     "another dataflow with this id and a different shape is running; \
@@ -1039,7 +1078,7 @@ pub(crate) fn oracle_scoped<T: Timestamp>(
     }
     let oracle = Arc::new(Oracle::<T>::new(Some(id), total_workers));
     let sink: Arc<dyn Sink> = oracle.clone();
-    watch(&sink);
+    watch(id, &sink);
     let typed: Arc<dyn Any + Send + Sync> = oracle.clone();
     registry.insert(
         id_key,
@@ -1077,8 +1116,6 @@ struct View<T: Timestamp> {
     label: &'static str,
     targets: LocMap<Antichain<T>>,
     sources: LocMap<Antichain<T>>,
-    final_progress: bool,
-    exhausted_reported: BTreeSet<Loc>,
     /// Whether all counted work has been checked against this view's
     /// frontiers. After that, new work is checked as it is counted, and a
     /// publication rescans only the work its changed frontiers constrain.
@@ -1294,7 +1331,6 @@ enum Event<T: Timestamp> {
         targets: Vec<(Loc, Antichain<T>)>,
         sources: Vec<(Loc, Antichain<T>)>,
     },
-    ViewFinal(u64),
     Exhausted(Loc),
     WorkerFinished {
         worker: usize,
@@ -1317,9 +1353,10 @@ const MAX_QUEUED: usize = 1 << 16;
 /// How often the background thread applies the live oracles' queues.
 const POLL_EVERY: std::time::Duration = std::time::Duration::from_millis(1);
 
-/// The oracles the background thread applies queues for.
-fn live() -> MutexGuard<'static, Vec<Weak<dyn Sink>>> {
-    static LIVE: Mutex<Vec<Weak<dyn Sink>>> = Mutex::new(Vec::new());
+/// The oracles the background thread applies queues for, with their
+/// dataflows.
+fn live() -> MutexGuard<'static, Vec<(DataflowId, Weak<dyn Sink>)>> {
+    static LIVE: Mutex<Vec<(DataflowId, Weak<dyn Sink>)>> = Mutex::new(Vec::new());
     LIVE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -1327,8 +1364,8 @@ fn live() -> MutexGuard<'static, Vec<Weak<dyn Sink>>> {
 const CHECK_THREAD: &str = "instancy-progress-check";
 
 /// Have the background thread apply `sink`'s queue (starting the thread on
-/// first use).
-fn watch(sink: &Arc<dyn Sink>) {
+/// first use); `sink` is an oracle of dataflow `id`.
+fn watch(id: DataflowId, sink: &Arc<dyn Sink>) {
     static POLLER: OnceLock<()> = OnceLock::new();
     POLLER.get_or_init(|| {
         std::thread::Builder::new()
@@ -1336,7 +1373,7 @@ fn watch(sink: &Arc<dyn Sink>) {
             .spawn(poll)
             .expect("spawn the progress checker thread");
     });
-    live().push(Arc::downgrade(sink));
+    live().push((id, Arc::downgrade(sink)));
 }
 
 /// The background thread: apply every live oracle's queue, then sleep.
@@ -1353,8 +1390,8 @@ fn poll() {
             let dumps = DeferDumps::new();
             let sinks: Vec<Arc<dyn Sink>> = {
                 let mut live = live();
-                live.retain(|sink| sink.strong_count() > 0);
-                live.iter().filter_map(Weak::upgrade).collect()
+                live.retain(|(_, sink)| sink.strong_count() > 0);
+                live.iter().filter_map(|(_, sink)| sink.upgrade()).collect()
             };
             for sink in sinks {
                 // A bug in the checker must not stop it checking other
@@ -1380,10 +1417,33 @@ fn poll() {
 /// Apply the queues of every live oracle (before reading the log). The
 /// caller holds [`pass`].
 fn drain_all() {
-    let sinks: Vec<Arc<dyn Sink>> = live().iter().filter_map(Weak::upgrade).collect();
+    let sinks: Vec<Arc<dyn Sink>> = live()
+        .iter()
+        .filter_map(|(_, sink)| sink.upgrade())
+        .collect();
     for sink in sinks {
         sink.drain();
     }
+}
+
+/// The inputs of dataflow `id` that are settled, every channel into them
+/// exhausted and no record left there, while some worker's view still has a
+/// non-empty frontier there: one line per input and view, for the flight
+/// recorder's dumps. That is not a violation: a view keeps such a frontier
+/// until it has applied every worker's last commits. If it never empties,
+/// the dataflow hangs, and this list shows where. It reads each oracle's
+/// state as last applied and records nothing.
+pub(crate) fn settled_inputs(id: DataflowId) -> Vec<String> {
+    let sinks: Vec<Arc<dyn Sink>> = live()
+        .iter()
+        .filter(|(of, _)| *of == id)
+        .filter_map(|(_, sink)| sink.upgrade())
+        .collect();
+    let mut out = Vec::new();
+    for sink in sinks {
+        sink.settled_inputs(&mut out);
+    }
+    out
 }
 
 /// Excludes the background thread's passes (see [`poll`]).
@@ -1421,6 +1481,7 @@ impl<T: Timestamp> Oracle<T> {
             total_workers,
             ..OracleStats::default()
         };
+        unfinished().insert(stats.seq);
         Self {
             id,
             total_workers,
@@ -1525,11 +1586,6 @@ impl<T: Timestamp> Oracle<T> {
                 targets,
                 sources,
             } => self.publish_locked(state, view, targets, sources, found),
-            Event::ViewFinal(view) => {
-                if let Some(view) = state.views.get_mut(&view) {
-                    view.final_progress = true;
-                }
-            }
             Event::Exhausted(loc) => *state.exhausted.entry(loc).or_insert(0) += 1,
             Event::WorkerFinished { worker, ok } => {
                 self.worker_finished_locked(state, worker, ok, found)
@@ -1665,8 +1721,6 @@ impl<T: Timestamp> Oracle<T> {
                 label,
                 targets: LocMap::default(),
                 sources: LocMap::default(),
-                final_progress: false,
-                exhausted_reported: BTreeSet::new(),
                 scanned: false,
             },
         );
@@ -1679,17 +1733,13 @@ impl<T: Timestamp> Oracle<T> {
         self.enqueue(Event::RetireView(view));
     }
 
-    fn mark_view_final(&self, view: u64) {
-        self.enqueue(Event::ViewFinal(view));
-    }
-
     /// Stop checking this dataflow (it was cancelled or failed).
     pub(crate) fn halt(&self, reason: &str) {
         self.enqueue(Event::Halt(reason.to_string()));
     }
 
     /// Publish a view's frontiers (those that changed) and check the view
-    /// against all counted work (V7) and exhausted inputs (V4).
+    /// against all counted work (V7).
     pub(crate) fn publish(
         &self,
         view: u64,
@@ -1703,7 +1753,7 @@ impl<T: Timestamp> Oracle<T> {
         });
     }
 
-    /// `publish`, applied after any preceding finality marker.
+    /// `publish`, applied.
     fn publish_locked(
         &self,
         state: &mut State<T>,
@@ -1712,7 +1762,6 @@ impl<T: Timestamp> Oracle<T> {
         sources: Vec<(Loc, Antichain<T>)>,
         found: &mut Vec<Found>,
     ) {
-        let total_workers = self.total_workers;
         let Some(v) = state.views.get_mut(&view) else {
             return;
         };
@@ -1778,70 +1827,6 @@ impl<T: Timestamp> Oracle<T> {
             }
             if let Some(v) = state.views.get_mut(&view) {
                 v.scanned = true;
-            }
-        }
-        // A physically empty input can still have consumption updates in
-        // transit. Applied seals, not elapsed time, make this view final.
-        if state.registered.len() == total_workers && state.views[&view].final_progress {
-            let exhausted: Vec<Loc> = state
-                .exhausted
-                .iter()
-                .filter(|(loc, n)| {
-                    state
-                        .consumers
-                        .get(*loc)
-                        .is_some_and(|c| *c > 0 && **n >= *c)
-                })
-                .map(|(loc, _)| *loc)
-                .collect();
-            // Records still at the input (in a channel or an input buffer, of
-            // any worker: the location is shared) legitimately hold its
-            // frontier.
-            let occupied: BTreeSet<Loc> = state
-                .counts
-                .iter()
-                .filter(|((store, loc, _), times)| {
-                    !store.at_output() && exhausted.contains(loc) && times.values().any(|n| *n != 0)
-                })
-                .map(|((_, loc, _), _)| *loc)
-                .collect();
-            for loc in exhausted {
-                let v = state.views.get_mut(&view).expect("view exists");
-                let Some(frontier) = v.targets.get(&loc) else {
-                    continue;
-                };
-                if frontier.is_empty() || occupied.contains(&loc) {
-                    v.exhausted_reported.remove(&loc);
-                    continue;
-                }
-                if !v.exhausted_reported.insert(loc) {
-                    continue;
-                }
-                let worker = v.worker;
-                let label = v.label;
-                let frontier = frontier.elements().to_vec();
-                let views: Vec<_> = state
-                    .views
-                    .values()
-                    .map(|view| (view.worker, view.targets.get(&loc)))
-                    .collect();
-                let work: Vec<_> = state
-                    .counts
-                    .iter()
-                    .filter(|(_, times)| times.values().any(|count| *count != 0))
-                    .collect();
-                found.push(Found {
-                    check: Check::V4,
-                    kind: "exhausted-input-frontier",
-                    worker: Some(worker),
-                    site: Some((loc, false)),
-                    detail: format!(
-                        "every channel into input {loc:?} is exhausted and no record \
-                         is left there, but the {label} view still has frontier {frontier:?} \
-                         after applying every worker's final progress seal; views: {views:?}; \
-                         physical work: {work:?}"
-                    ),
-                });
             }
         }
     }
@@ -2279,19 +2264,79 @@ impl<T: Timestamp> Sink for Oracle<T> {
     fn register_names_vec(&self, operators: Vec<(usize, String)>) {
         self.register_names(operators);
     }
+
+    fn settled_inputs(&self, out: &mut Vec<String>) {
+        let state = self.lock();
+        if let Some(reason) = &state.halted {
+            out.push(format!("none listed: checking stopped ({reason})"));
+            return;
+        }
+        if state.registered.len() < self.total_workers {
+            out.push(format!(
+                "none listed: {} of {} workers registered",
+                state.registered.len(),
+                self.total_workers
+            ));
+            return;
+        }
+        // Records still at an input (in a channel or an input buffer, of any
+        // worker) hold its frontier.
+        let occupied: BTreeSet<Loc> = state
+            .counts
+            .iter()
+            .filter(|((store, _, _), times)| !store.at_output() && times.values().any(|n| *n != 0))
+            .map(|((_, loc, _), _)| *loc)
+            .collect();
+        let mut settled: Vec<Loc> = state
+            .exhausted
+            .iter()
+            .filter(|(loc, n)| {
+                !occupied.contains(*loc)
+                    && state
+                        .consumers
+                        .get(*loc)
+                        .is_some_and(|c| *c > 0 && **n >= *c)
+            })
+            .map(|(loc, _)| *loc)
+            .collect();
+        settled.sort_unstable();
+        for loc in settled {
+            for v in state.views.values() {
+                if let Some(frontier) = v.targets.get(&loc).filter(|f| !f.is_empty()) {
+                    out.push(format!(
+                        "{}: frontier {:?} in worker {}'s view",
+                        site_name(&state.names, (loc, false)),
+                        frontier.elements(),
+                        v.worker
+                    ));
+                }
+            }
+        }
+    }
 }
 
 impl<T: Timestamp> Drop for Oracle<T> {
     fn drop(&mut self) {
-        if !std::thread::panicking() {
-            self.drain();
-        }
+        // Finished even if applying the queue panics (a violation in panic
+        // mode): `oracles_since` waits for every unfinished oracle.
+        let drained = if std::thread::panicking() {
+            Ok(())
+        } else {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.drain()))
+        };
         let stats = self.lock().stats.clone();
-        let mut finished = finished_stats();
-        if finished.len() >= LOG_CAPACITY {
-            finished.pop_front();
+        let seq = stats.seq;
+        {
+            let mut finished = finished_stats();
+            if finished.len() >= LOG_CAPACITY {
+                finished.pop_front();
+            }
+            finished.push_back(stats);
         }
-        finished.push_back(stats);
+        unfinished().remove(&seq);
+        if let Err(panic) = drained {
+            std::panic::resume_unwind(panic);
+        }
     }
 }
 
@@ -2305,7 +2350,6 @@ pub(crate) struct TrackerCheck<T: Timestamp> {
     view: u64,
     worker: usize,
     finished: bool,
-    final_enqueued: bool,
 }
 
 impl<T: Timestamp> TrackerCheck<T> {
@@ -2317,7 +2361,6 @@ impl<T: Timestamp> TrackerCheck<T> {
             view,
             worker,
             finished: false,
-            final_enqueued: false,
         }
     }
 
@@ -2327,13 +2370,6 @@ impl<T: Timestamp> TrackerCheck<T> {
         sources: impl IntoIterator<Item = (Loc, Antichain<T>)>,
     ) {
         self.oracle.publish(self.view, targets, sources);
-    }
-
-    pub(crate) fn mark_view_final(&mut self) {
-        if !self.finished && !self.final_enqueued {
-            self.final_enqueued = true;
-            self.oracle.mark_view_final(self.view);
-        }
     }
 
     pub(crate) fn halt(&self, reason: &str) {
@@ -2832,100 +2868,6 @@ mod expectation_tests {
 }
 
 #[cfg(test)]
-mod finality_tests {
-    use super::{Antichain, Check, Event, Oracle};
-
-    fn exhausted_oracle(workers: usize) -> Oracle<u64> {
-        let oracle = Oracle::new(None, workers);
-        {
-            let mut state = oracle.lock();
-            state.registered.extend(0..workers);
-            state.consumers.insert((1, 0), 1);
-            state.exhausted.insert((1, 0), 1);
-        }
-        oracle
-    }
-
-    #[test]
-    fn finality_marker_waits_for_the_propagated_publication() {
-        let oracle = exhausted_oracle(1);
-        let view = oracle.attach_view(0, "test");
-        let mut state = oracle.lock();
-        let mut found = Vec::new();
-        oracle.publish_locked(
-            &mut state,
-            view,
-            vec![((1, 0), Antichain::from_elem(0))],
-            Vec::new(),
-            &mut found,
-        );
-
-        oracle.apply(&mut state, Event::ViewFinal(view), &mut found);
-        assert!(found.is_empty());
-
-        oracle.publish_locked(
-            &mut state,
-            view,
-            vec![((1, 0), Antichain::new())],
-            Vec::new(),
-            &mut found,
-        );
-        assert!(found.is_empty());
-    }
-
-    #[test]
-    fn final_publication_checks_cached_frontiers_without_new_deltas() {
-        let oracle = exhausted_oracle(1);
-        let view = oracle.attach_view(0, "test");
-        let mut state = oracle.lock();
-        let mut found = Vec::new();
-        oracle.publish_locked(
-            &mut state,
-            view,
-            vec![((1, 0), Antichain::from_elem(0))],
-            Vec::new(),
-            &mut found,
-        );
-        assert!(found.is_empty());
-
-        oracle.apply(&mut state, Event::ViewFinal(view), &mut found);
-        oracle.publish_locked(&mut state, view, Vec::new(), Vec::new(), &mut found);
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].check, Check::V4);
-        assert_eq!(found[0].kind, "exhausted-input-frontier");
-
-        oracle.publish_locked(&mut state, view, Vec::new(), Vec::new(), &mut found);
-        assert_eq!(found.len(), 1);
-    }
-
-    #[test]
-    fn finality_is_per_view_not_every_workers_sent_seal() {
-        let oracle = exhausted_oracle(2);
-        let final_view = oracle.attach_view(0, "test");
-        let pending_view = oracle.attach_view(1, "test");
-        let mut state = oracle.lock();
-        let mut found = Vec::new();
-        for view in [final_view, pending_view] {
-            oracle.publish_locked(
-                &mut state,
-                view,
-                vec![((1, 0), Antichain::from_elem(0))],
-                Vec::new(),
-                &mut found,
-            );
-        }
-        state.stats.sealed_workers.extend([0, 1]);
-        oracle.apply(&mut state, Event::ViewFinal(final_view), &mut found);
-        for view in [final_view, pending_view] {
-            oracle.publish_locked(&mut state, view, Vec::new(), Vec::new(), &mut found);
-        }
-
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].worker, Some(0));
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2973,28 +2915,83 @@ mod tests {
         assert!(kinds.contains(&"frontier-ahead-of-work"), "{kinds:?}");
     }
 
-    /// An exhausted input with a nonempty final frontier is reported once.
+    /// A worker slow to send its last commit leaves another worker's view
+    /// with a non-empty frontier at an input whose every channel is exhausted
+    /// and that holds no record, for as long as it takes (here over a second,
+    /// and hundreds of publications). That is no finding: once the commit
+    /// arrives, the frontier empties and the run completes cleanly.
     #[test]
-    fn exhausted_input_is_reported_once() {
-        // Provokes violations on purpose.
-        let _expect = expect_violations();
+    fn a_slow_last_commit_at_a_settled_input_is_no_finding() {
+        let id = DataflowId::new();
+        let oracle = oracle::<u64>(id, 2).expect("checking is on in tests");
+        for worker in 0..2 {
+            oracle.register_worker(worker);
+            oracle.register_channel((1, 0), (2, 0));
+        }
+        let views = [
+            oracle.attach_view(0, "worker tracker"),
+            oracle.attach_view(1, "worker tracker"),
+        ];
+        // Worker 0 consumes the records at the input, and both channels
+        // into it end.
+        oracle.count(Store::Channel, (2, 0), Some(0), &1, 3, 0);
+        oracle.consumed((2, 0), Some(0), &1, 3, 0);
+        oracle.exhausted((2, 0), 0);
+        oracle.exhausted((2, 0), 1);
+        // Worker 0 has not sent the commit with that consumption yet:
+        // worker 1's view still waits at the input.
+        let started = std::time::Instant::now();
+        let mut publications = 0;
+        while publications < 300 || started.elapsed() < std::time::Duration::from_millis(1200) {
+            oracle.publish(views[1], [((2, 0), frontier(1))], []);
+            publications += 1;
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        // The commit arrives.
+        for view in views {
+            oracle.publish(view, [((2, 0), Antichain::new())], []);
+        }
+        oracle.worker_finished(0, true);
+        oracle.worker_finished(1, true);
+        assert!(violations_for(id).is_empty(), "{:?}", violations_for(id));
+        assert!(oracle.stats().end_state_checked);
+    }
+
+    /// The flight recorder's dumps list an input whose every channel is
+    /// exhausted and that holds no record, while a view's frontier there is
+    /// not empty: where a hang would be stuck.
+    #[test]
+    fn a_dump_lists_settled_inputs_with_a_frontier() {
+        use crate::progress::trace;
         let id = DataflowId::new();
         let oracle = oracle::<u64>(id, 1).expect("checking is on in tests");
         oracle.register_worker(0);
         oracle.register_channel((1, 0), (2, 0));
-        oracle.exhausted((2, 0), 0);
+        oracle.register_names([(1, "a".into()), (2, "b".into())]);
         let view = oracle.attach_view(0, "worker tracker");
+        oracle.count(Store::Channel, (2, 0), None, &0, 1, 0);
+        oracle.exhausted((2, 0), 0);
         oracle.publish(view, [((2, 0), frontier(0))], []);
-        oracle.mark_view_final(view);
-        for _ in 0..10 {
-            oracle.publish(view, [((2, 0), frontier(0))], []);
-        }
-        let reported = violations_for(id)
-            .iter()
-            .filter(|v| v.kind == "exhausted-input-frontier")
-            .count();
-        assert_eq!(reported, 1);
+        oracle.drain();
+        assert!(settled_inputs(id).is_empty(), "a record is still there");
+        oracle.consumed((2, 0), None, &0, 1, 0);
+        oracle.drain();
+        let dir = std::env::temp_dir().join(format!("instancy-settled-{}", id.as_uuid()));
+        let recorder = trace::recorder_for_test(id, "n", Some(0), "", 1, &dir);
+        let root = recorder
+            .trigger(trace::Trigger::Explicit, "the test asked")
+            .expect("a dump");
+        let listed = "b[in 0]: frontier [0] in worker 0's view";
+        let reason = std::fs::read_to_string(root.join("reason.txt")).unwrap();
+        assert!(reason.contains(listed), "{reason}");
+        let header: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("header.json")).unwrap())
+                .unwrap();
+        assert_eq!(header["settled_inputs"], serde_json::json!([listed]));
+        drop(recorder);
+        let _ = std::fs::remove_dir_all(&dir);
     }
+
     /// A location whose violations stop being described (it broke an
     /// invariant on every record) does not hide another location's.
     #[test]
@@ -3156,5 +3153,438 @@ mod tests {
         assert_eq!(held(&oracle), 1, "released, but not committed yet");
         let _ = reporter.drain();
         assert_eq!(held(&oracle), 0);
+    }
+
+    /// A fresh oracle of two registered logical workers, with operators
+    /// `a`, `b` and `c` (indices 1, 2 and 3).
+    fn two_workers() -> (DataflowId, Arc<Oracle<u64>>) {
+        let id = DataflowId::new();
+        let oracle = oracle::<u64>(id, 2).expect("checking is on in tests");
+        oracle.register_worker(0);
+        oracle.register_worker(1);
+        oracle.register_names([(1, "a".into()), (2, "b".into()), (3, "c".into())]);
+        (id, oracle)
+    }
+
+    /// `id`'s violations of one of `kinds`, by location.
+    fn findings(id: DataflowId, kinds: &[&str]) -> Vec<Violation> {
+        let mut found: Vec<Violation> = violations_for(id)
+            .into_iter()
+            .filter(|v| kinds.contains(&v.kind))
+            .collect();
+        found.sort_by(|a, b| a.location.cmp(&b.location));
+        found
+    }
+
+    /// A violation's check, kind, worker and location.
+    fn who(v: &Violation) -> (Check, &'static str, Option<usize>, Option<&str>) {
+        (v.check, v.kind, v.worker, v.location.as_deref())
+    }
+
+    /// Set in a child process that runs one test in panic mode (see
+    /// [`run_in_panic_mode`]).
+    const PANIC_CHILD: &str = "INSTANCY_CHECK_TEST_PANIC_CHILD";
+
+    /// In panic mode a violation panics the thread whose hook finds it, once
+    /// it is recorded: here worker 1 sealing while it holds work (V4).
+    /// Worker 0 sealing first is no finding: that work is not its own.
+    #[test]
+    fn panic_mode_panics_on_sealed_work() {
+        run_in_panic_mode(
+            "progress::check::tests::panic_mode_panics_on_sealed_work",
+            sealing_with_work_held_panics,
+        );
+    }
+
+    /// Run `test` (this test's full name) alone in a child in panic mode,
+    /// where it runs `body`: `set_mode` is process-global and plain
+    /// `cargo test` runs tests on threads.
+    fn run_in_panic_mode(test: &str, body: fn()) {
+        if std::env::var_os(PANIC_CHILD).is_some() {
+            body();
+            println!("{PANIC_CHILD}: every assertion passed");
+            return;
+        }
+        use std::io::Read;
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture", "--test-threads=1"])
+            .env(PANIC_CHILD, "1")
+            .env("INSTANCY_PROGRESS_CHECK", "panic")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("start the child");
+        // From here every failure is collected, and the child is reaped and
+        // its pipes read before the test fails.
+        let mut problems: Vec<String> = Vec::new();
+        let read = |mut pipe: Box<dyn Read + Send>| {
+            std::thread::spawn(move || {
+                let mut text = String::new();
+                let error = pipe.read_to_string(&mut text).err();
+                (text, error)
+            })
+        };
+        let stdout = child.stdout.take().map(|pipe| read(Box::new(pipe)));
+        let stderr = child.stderr.take().map(|pipe| read(Box::new(pipe)));
+        // A liveness bound only.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                waited => {
+                    problems.push(match waited {
+                        Err(error) => format!("waiting for the child: {error}"),
+                        _ => "the child did not finish within 60 s".into(),
+                    });
+                    if let Err(error) = child.kill() {
+                        problems.push(format!("killing the child: {error}"));
+                    }
+                    break match child.wait() {
+                        Ok(status) => Some(status),
+                        Err(error) => {
+                            problems.push(format!("reaping the child: {error}"));
+                            None
+                        }
+                    };
+                }
+            }
+        };
+        let mut output = |reader: Option<std::thread::JoinHandle<_>>, name: &str| -> String {
+            match reader.map(|reader| reader.join()) {
+                Some(Ok((text, None))) => text,
+                Some(Ok((text, Some(error)))) => {
+                    problems.push(format!("reading the child's {name}: {error}"));
+                    text
+                }
+                Some(Err(_)) => {
+                    problems.push(format!("the child's {name} reader panicked"));
+                    String::new()
+                }
+                None => {
+                    problems.push(format!("no pipe for the child's {name}"));
+                    String::new()
+                }
+            }
+        };
+        let (stdout, stderr) = (output(stdout, "stdout"), output(stderr, "stderr"));
+        assert!(
+            problems.is_empty()
+                && status.is_some_and(|s| s.success())
+                && stdout.contains(&format!("{PANIC_CHILD}: every assertion passed")),
+            "child {status:?}, problems {problems:?}\n--- stdout\n{stdout}\n--- stderr\n{stderr}"
+        );
+    }
+
+    /// The body of `panic_mode_panics_on_sealed_work`, in its child.
+    fn sealing_with_work_held_panics() {
+        assert_eq!(mode(), Mode::Panic, "the child checks in panic mode");
+        let (id, oracle) = two_workers();
+        oracle.count(Store::OutputSession, (1, 0), Some(1), &0, 1, 1);
+        oracle.worker_sealed(0);
+        assert!(violations_for(id).is_empty(), "{:?}", violations_for(id));
+        let sealed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            oracle.worker_sealed(1);
+        }));
+        let payload = sealed.expect_err("sealing with work held panics in panic mode");
+        let message = payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied())
+            .unwrap_or_default();
+        assert!(
+            message
+                .starts_with("instancy progress check failed: [V4 sealed-holding-work @ a[out 0]]"),
+            "{message}"
+        );
+        let found = violations_for(id);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].dataflow, Some(id));
+        assert_eq!(
+            who(&found[0]),
+            (Check::V4, "sealed-holding-work", Some(1), Some("a[out 0]"))
+        );
+        assert!(
+            found[0]
+                .detail
+                .contains("1 unit(s) of OutputSession at (1, 0)@0"),
+            "{}",
+            found[0].detail
+        );
+    }
+
+    /// An oracle whose last reference is being dropped can no longer be
+    /// upgraded, and is not finished until its drop has applied its queue:
+    /// `oracles_since` waits for it, then lists it once. An oracle that is
+    /// never watched looks the same to it, for as long as the test holds it.
+    #[test]
+    fn oracles_since_waits_for_an_oracle_being_dropped() {
+        let mark = mark();
+        let oracle = Oracle::<u64>::new(None, 1);
+        let seq = oracle.lock().stats.seq;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let _ = tx.send(oracles_since(mark));
+        });
+        let early = rx.recv_timeout(std::time::Duration::from_millis(100));
+        assert!(
+            matches!(early, Err(std::sync::mpsc::RecvTimeoutError::Timeout)),
+            "returned before the oracle was finished: {early:?}"
+        );
+        drop(oracle);
+        // A liveness bound only.
+        let oracles = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("oracles_since returns once the oracle is finished");
+        assert_eq!(
+            oracles.iter().filter(|s| s.seq == seq).count(),
+            1,
+            "{oracles:?}"
+        );
+        reader.join().expect("the reader");
+    }
+
+    /// An oracle whose drop panics, on a violation it applies in panic mode,
+    /// is finished all the same: `oracles_since` lists it rather than wait
+    /// for it forever.
+    #[test]
+    fn an_oracle_whose_drop_panics_is_finished() {
+        run_in_panic_mode(
+            "progress::check::tests::an_oracle_whose_drop_panics_is_finished",
+            a_drop_that_panics_finishes_its_oracle,
+        );
+    }
+
+    /// The body of `an_oracle_whose_drop_panics_is_finished`, in its child.
+    fn a_drop_that_panics_finishes_its_oracle() {
+        assert_eq!(mode(), Mode::Panic, "the child checks in panic mode");
+        let mark = mark();
+        // Never watched: only its drop applies its queue.
+        let oracle = Oracle::<u64>::new(None, 1);
+        oracle.register_worker(0);
+        let seq = oracle.lock().stats.seq;
+        // Queued as in report mode, and left for the drop: a record leaving
+        // a store it never entered.
+        oracle.queue.lock().unwrap().push(QueuedEvent {
+            event: Event::Count {
+                store: Store::Channel,
+                loc: (2, 0),
+                owner: None,
+                time: 0,
+                diff: -1,
+                worker: 0,
+            },
+            expected: false,
+        });
+        let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(oracle)));
+        let payload = dropped.expect_err("the drop panics on the violation");
+        let message = payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied())
+            .unwrap_or_default();
+        assert!(
+            message.starts_with("instancy progress check failed: [V7 negative-occupancy"),
+            "{message}"
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(oracles_since(mark));
+        });
+        // A liveness bound only.
+        let oracles = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("oracles_since returns: the oracle is finished");
+        assert_eq!(
+            oracles.iter().filter(|s| s.seq == seq).count(),
+            1,
+            "{oracles:?}"
+        );
+    }
+
+    /// A worker that reports success with work in its own stores: a held
+    /// capability is V4, records left (or a store that ended negative) V7,
+    /// each attributed to that worker at the store's port. Another worker's
+    /// success does not report that work, a failed worker is not reported,
+    /// and work that balanced out is no finding.
+    #[test]
+    fn successful_worker_reports_its_owned_residuals() {
+        // Provokes violations on purpose.
+        let _expect = expect_violations();
+        const FINISH: [&str; 3] = [
+            "finished-holding-capability",
+            "end-state-residual",
+            "end-state-negative",
+        ];
+        let (id, oracle) = two_workers();
+        // Worker 1's own stores: a capability at a's output, two records in
+        // b's input buffer, one more taken out of c's than entered, and a
+        // record that entered and left a's pending output.
+        oracle.count(Store::Capability, (1, 0), Some(1), &0, 1, 1);
+        oracle.count(Store::InputBuffer, (2, 0), Some(1), &0, 2, 1);
+        oracle.count(Store::InputBuffer, (3, 0), Some(1), &0, -1, 1);
+        oracle.count(Store::PendingOutput, (1, 0), Some(1), &0, 1, 1);
+        oracle.count(Store::PendingOutput, (1, 0), Some(1), &0, -1, 1);
+        // Going below zero is a finding when counted, not a finish finding.
+        let counted: Vec<_> = violations_for(id).iter().map(|v| v.kind).collect();
+        assert_eq!(counted, ["negative-occupancy"]);
+        oracle.worker_finished(0, true);
+        assert!(
+            findings(id, &FINISH).is_empty(),
+            "worker 0 reported worker 1's work"
+        );
+        oracle.worker_finished(1, true);
+        let found = findings(id, &FINISH);
+        assert_eq!(
+            found.iter().map(who).collect::<Vec<_>>(),
+            [
+                (
+                    Check::V4,
+                    "finished-holding-capability",
+                    Some(1),
+                    Some("a[out 0]")
+                ),
+                (Check::V7, "end-state-residual", Some(1), Some("b[in 0]")),
+                (Check::V7, "end-state-negative", Some(1), Some("c[in 0]")),
+            ],
+            "{found:?}"
+        );
+        for (v, left) in found.iter().zip([
+            "1 unit(s) left in Capability at (1, 0)@0 (worker 1)",
+            "2 unit(s) left in InputBuffer at (2, 0)@0 (worker 1)",
+            "-1 unit(s) left in InputBuffer at (3, 0)@0 (worker 1)",
+        ]) {
+            assert!(v.detail.contains(left), "{}", v.detail);
+        }
+        assert!(oracle.stats().end_state_checked);
+
+        // Work that balanced out: no finding.
+        let (id, oracle) = two_workers();
+        oracle.count(Store::InputBuffer, (2, 0), Some(1), &0, 1, 1);
+        oracle.count(Store::InputBuffer, (2, 0), Some(1), &0, -1, 1);
+        oracle.worker_finished(1, true);
+        oracle.worker_finished(0, true);
+        assert!(violations_for(id).is_empty(), "{:?}", violations_for(id));
+        assert!(oracle.stats().end_state_checked);
+
+        // A failed worker is not reported: checking stops.
+        let (id, oracle) = two_workers();
+        oracle.count(Store::Capability, (1, 0), Some(1), &0, 1, 1);
+        oracle.worker_finished(1, false);
+        oracle.worker_finished(0, true);
+        assert!(violations_for(id).is_empty(), "{:?}", violations_for(id));
+        assert!(!oracle.stats().end_state_checked);
+
+        // The owner succeeding first: its work is reported at once, while
+        // worker 0 is unfinished (not by the end-state check), and not again
+        // when worker 0 succeeds.
+        let (id, oracle) = two_workers();
+        oracle.count(Store::Capability, (1, 0), Some(1), &0, 1, 1);
+        oracle.count(Store::InputBuffer, (2, 0), Some(1), &0, 2, 1);
+        oracle.count(Store::InputBuffer, (3, 0), Some(1), &0, -1, 1);
+        let counted: Vec<_> = violations_for(id).iter().map(|v| v.kind).collect();
+        assert_eq!(counted, ["negative-occupancy"]);
+        oracle.worker_finished(1, true);
+        let expected = [
+            (
+                Check::V4,
+                "finished-holding-capability",
+                Some(1),
+                Some("a[out 0]"),
+            ),
+            (Check::V7, "end-state-residual", Some(1), Some("b[in 0]")),
+            (Check::V7, "end-state-negative", Some(1), Some("c[in 0]")),
+        ];
+        let found = findings(id, &FINISH);
+        assert_eq!(
+            found.iter().map(who).collect::<Vec<_>>(),
+            expected,
+            "reported when worker 1 succeeds: {found:?}"
+        );
+        assert!(!oracle.stats().end_state_checked);
+        oracle.worker_finished(0, true);
+        let found = findings(id, &FINISH);
+        assert_eq!(
+            found.iter().map(who).collect::<Vec<_>>(),
+            expected,
+            "no finding reported twice: {found:?}"
+        );
+        assert!(oracle.stats().end_state_checked);
+    }
+
+    /// Records left between workers (in a channel that crosses them) are
+    /// checked only once every worker succeeded: V7, attributed to no
+    /// worker, at the channel's input. A channel that balanced out is no
+    /// finding, and neither is one left when a worker failed.
+    #[test]
+    fn all_workers_success_reports_between_worker_residuals() {
+        // Provokes violations on purpose.
+        let _expect = expect_violations();
+        const END: [&str; 2] = ["end-state-residual", "end-state-negative"];
+        for (diff, kind) in [(3, "end-state-residual"), (-2, "end-state-negative")] {
+            let (id, oracle) = two_workers();
+            oracle.count(Store::Channel, (2, 0), None, &0, diff, 0);
+            oracle.worker_finished(1, true);
+            assert!(findings(id, &END).is_empty(), "{kind}: one worker left");
+            assert!(!oracle.stats().end_state_checked, "{kind}");
+            oracle.worker_finished(0, true);
+            let found = findings(id, &END);
+            assert_eq!(
+                found.iter().map(who).collect::<Vec<_>>(),
+                [(Check::V7, kind, None, Some("b[in 0]"))],
+                "{found:?}"
+            );
+            let left = format!("{diff} unit(s) left in Channel at (2, 0)@0 (between workers)");
+            assert!(found[0].detail.contains(&left), "{}", found[0].detail);
+            assert!(oracle.stats().end_state_checked, "{kind}");
+        }
+
+        // A channel that balanced out: no finding.
+        let (id, oracle) = two_workers();
+        oracle.count(Store::Channel, (2, 0), None, &0, 1, 0);
+        oracle.count(Store::Channel, (2, 0), None, &0, -1, 1);
+        oracle.worker_finished(1, true);
+        oracle.worker_finished(0, true);
+        assert!(violations_for(id).is_empty(), "{:?}", violations_for(id));
+        assert!(oracle.stats().end_state_checked);
+
+        // Either worker failing: no end-state check.
+        for failed in [0, 1] {
+            let (id, oracle) = two_workers();
+            oracle.count(Store::Channel, (2, 0), None, &0, 1, 0);
+            oracle.worker_finished(1 - failed, true);
+            oracle.worker_finished(failed, false);
+            assert!(violations_for(id).is_empty(), "{:?}", violations_for(id));
+            assert!(!oracle.stats().end_state_checked, "worker {failed} failed");
+        }
+    }
+
+    /// A count that takes a store below zero is V7 negative-occupancy, when
+    /// it is counted, attributed to the worker that counted it, at the
+    /// store's port. Work that entered and then left is no finding.
+    #[test]
+    fn negative_occupancy_identifies_the_reporting_worker() {
+        // Provokes a violation on purpose.
+        let _expect = expect_violations();
+        let (id, oracle) = two_workers();
+        oracle.count(Store::InputBuffer, (2, 0), Some(1), &0, 1, 1);
+        oracle.count(Store::InputBuffer, (2, 0), Some(1), &0, -1, 1);
+        assert!(violations_for(id).is_empty(), "{:?}", violations_for(id));
+        oracle.count(Store::InputBuffer, (2, 0), Some(1), &0, -1, 1);
+        let found = violations_for(id);
+        assert_eq!(
+            found.iter().map(who).collect::<Vec<_>>(),
+            [(Check::V7, "negative-occupancy", Some(1), Some("b[in 0]"))],
+            "{found:?}"
+        );
+        assert!(
+            found[0]
+                .detail
+                .contains("InputBuffer at (2, 0)@0 (worker 1) went to -1"),
+            "{}",
+            found[0].detail
+        );
     }
 }

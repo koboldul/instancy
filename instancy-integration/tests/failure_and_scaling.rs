@@ -5,7 +5,7 @@
 
 use std::path::Path;
 
-use instancy_integration::coordinator::TestCoordinator;
+use instancy_integration::coordinator::{Outcome, TestCoordinator, OUTCOME_DEADLINE};
 use instancy_integration::protocol::*;
 use instancy_integration::test_helpers::{
     assert_peer_transport_failure, assert_records_match, assert_records_subset,
@@ -31,7 +31,8 @@ fn make_topology(node_ids: &[&str], workers_per_node: usize) -> SerializableTopo
 /// Simulates a node crashing after data has been fed into a multi-node exchange dataflow.
 #[tokio::test]
 async fn test_node_crash_mid_dataflow() {
-    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b", "node-c"], 1).await;
+    let mut coord =
+        TestCoordinator::start_with_binary(node_binary(), &["node-a", "node-b", "node-c"], 1).await;
     let topology = make_topology(&["node-a", "node-b", "node-c"], 1);
 
     coord
@@ -80,12 +81,21 @@ async fn test_node_crash_mid_dataflow() {
     coord.kill_node("node-c").await;
     coord.close_all_inputs("df-node-crash-mid").await;
 
-    // Inputs remained open when the peer died: the dedicated execution was active.
-    let error = coord
-        .wait_for_completion_tolerant("df-node-crash-mid")
+    // Node-c's inputs never closed, so both active survivors must fail.
+    let outcomes = coord
+        .wait_for_outcomes("df-node-crash-mid", &["node-a", "node-b"], OUTCOME_DEADLINE)
         .await
-        .expect_err("a dedicated cluster execution must fail when an active peer dies");
-    assert_peer_transport_failure(&error, &["node-a", "node-b"], "node-c");
+        .unwrap_or_else(|hang| panic!("survivors hung after node-c was killed: {hang:?}"));
+    for node in ["node-a", "node-b"] {
+        let Outcome::Err(error) = &outcomes[node] else {
+            panic!("{node} should fail after node-c was killed: {outcomes:?}");
+        };
+        assert_peer_transport_failure(
+            &format!("Dataflow failed on {node}: {error}"),
+            &[node],
+            "node-c",
+        );
+    }
 
     coord.shutdown().await;
 }
@@ -93,7 +103,8 @@ async fn test_node_crash_mid_dataflow() {
 /// A lost active peer fails even a cluster dataflow with no exchange records.
 #[tokio::test]
 async fn test_node_crash_before_data() {
-    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 1).await;
+    let mut coord =
+        TestCoordinator::start_with_binary(node_binary(), &["node-a", "node-b"], 1).await;
     let topology = make_topology(&["node-a", "node-b"], 1);
 
     coord
@@ -106,14 +117,27 @@ async fn test_node_crash_before_data() {
 
     coord.kill_node("node-b").await;
     coord.close_all_inputs("df-node-crash-before-data").await;
-    let error = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        coord.wait_for_completion_tolerant("df-node-crash-before-data"),
-    )
-    .await
-    .expect("surviving node must report peer failure without hanging")
-    .expect_err("dedicated peer loss must fail even a no-exchange cluster execution");
-    assert_peer_transport_failure(&error, &["node-a"], "node-b");
+
+    // Decision R47 (docs/design/progress-accounting-decisions.md): on a cluster,
+    // no node finishes while another node's input is open. Node-b's input never
+    // closed, so node-a can't finish `Ok`, even though PassThrough has no exchange.
+    let outcomes = coord
+        .wait_for_outcomes(
+            "df-node-crash-before-data",
+            &["node-a", "node-b"],
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        .unwrap_or_else(|hang| panic!("node-a hung after node-b was killed: {hang:?}"));
+    let Outcome::Err(error) = &outcomes["node-a"] else {
+        panic!("node-a should fail after node-b was killed: {outcomes:?}");
+    };
+    assert_peer_transport_failure(
+        &format!("Dataflow failed on node-a: {error}"),
+        &["node-a"],
+        "node-b",
+    );
+    assert_eq!(outcomes["node-b"], Outcome::Dead, "{outcomes:?}");
 
     coord.shutdown().await;
 }
@@ -121,7 +145,8 @@ async fn test_node_crash_before_data() {
 /// Verifies that cancelling one dataflow does not prevent a second dataflow from running on the same nodes.
 #[tokio::test]
 async fn test_cancellation_then_new_dataflow() {
-    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 1).await;
+    let mut coord =
+        TestCoordinator::start_with_binary(node_binary(), &["node-a", "node-b"], 1).await;
     let topology = make_topology(&["node-a", "node-b"], 1);
 
     let cancel_workers = coord
@@ -233,7 +258,8 @@ async fn test_cancellation_then_new_dataflow() {
 /// Reuses the same two-node cluster across several different dataflow types.
 #[tokio::test]
 async fn test_sequential_different_types() {
-    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 1).await;
+    let mut coord =
+        TestCoordinator::start_with_binary(node_binary(), &["node-a", "node-b"], 1).await;
     let topology = make_topology(&["node-a", "node-b"], 1);
 
     let pass_workers = coord
@@ -409,7 +435,8 @@ async fn test_sequential_different_types() {
 /// Verifies explicit staged fan-out parallelism on a three-node, multi-worker cluster.
 #[tokio::test]
 async fn test_staged_parallelism_3_nodes() {
-    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b", "node-c"], 2).await;
+    let mut coord =
+        TestCoordinator::start_with_binary(node_binary(), &["node-a", "node-b", "node-c"], 2).await;
     let topology = make_topology(&["node-a", "node-b", "node-c"], 2);
 
     let worker_counts = coord
@@ -459,7 +486,8 @@ async fn test_staged_parallelism_3_nodes() {
 /// Runs two dataflows concurrently on the same nodes and verifies their outputs stay isolated.
 #[tokio::test]
 async fn test_concurrent_dataflows_shared_nodes() {
-    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 1).await;
+    let mut coord =
+        TestCoordinator::start_with_binary(node_binary(), &["node-a", "node-b"], 1).await;
     let topology = make_topology(&["node-a", "node-b"], 1);
 
     let workers_a = coord
@@ -520,7 +548,8 @@ async fn test_concurrent_dataflows_shared_nodes() {
 /// Verifies that skipped epochs do not produce spurious output in a multi-epoch dataflow.
 #[tokio::test]
 async fn test_empty_epoch_handling() {
-    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 1).await;
+    let mut coord =
+        TestCoordinator::start_with_binary(node_binary(), &["node-a", "node-b"], 1).await;
     let topology = make_topology(&["node-a", "node-b"], 1);
 
     let worker_counts = coord
@@ -573,7 +602,7 @@ async fn test_empty_epoch_handling() {
 /// Ensures exchange-based dataflows still work in the degenerate single-node cluster case.
 #[tokio::test]
 async fn test_single_node_cluster() {
-    let mut coord = TestCoordinator::start(node_binary(), &["node-a"], 1).await;
+    let mut coord = TestCoordinator::start_with_binary(node_binary(), &["node-a"], 1).await;
     let topology = make_topology(&["node-a"], 1);
 
     let worker_counts = coord

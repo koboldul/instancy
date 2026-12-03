@@ -423,30 +423,26 @@ impl<T: Timestamp + ExchangeData, D: ExchangeData> NetworkPush<T, D> {
     /// this push still exists), so records sent to it would never be
     /// consumed: that is data loss, not a benign race, and fails the
     /// dataflow. Control signals for a finished peer are irrelevant and
-    /// discarded. The link is checked again after enqueueing: a data frame
-    /// that raced with retirement may sit behind the acknowledgement the
-    /// coordinator queued, and the peer may tear down before reading it.
+    /// discarded. Records are checked against retirement only as they are
+    /// enqueued, under the link's admission lock
+    /// (`PeerLinkState::try_send_data`): an enqueued record is ahead of the
+    /// acknowledgement the coordinator queues after retiring the link, so
+    /// the link retiring before this returns does not make it lost.
     fn send_frame(&self, payload: Vec<u8>, is_data: bool) -> std::result::Result<(), Error> {
-        if self.peer_retired() {
-            return if is_data {
-                Err(self.data_lost("records sent after the peer finished"))
-            } else {
-                Ok(())
-            };
+        if !is_data && self.peer_retired() {
+            return Ok(());
         }
         let frame = Frame {
             dataflow_id: self.dataflow_id,
             channel_id: self.channel_id,
             payload,
         };
-        match self.sender.try_send(frame) {
-            Ok(()) => {
-                std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-                if is_data && self.peer_retired() {
-                    return Err(self.data_lost("records sent while the peer was finishing"));
-                }
-                Ok(())
-            }
+        let sent = match &self.outbox {
+            Some(outbox) if is_data => outbox.link().try_send_data(&self.sender, frame),
+            _ => self.sender.try_send(frame),
+        };
+        match sent {
+            Ok(()) => Ok(()),
             Err(tokio_mpsc::error::TrySendError::Full(_)) => Err(Error::Backpressure),
             Err(tokio_mpsc::error::TrySendError::Closed(_)) if self.peer_retired() => {
                 if is_data {
@@ -491,7 +487,7 @@ impl<T: Timestamp + ExchangeData, D: ExchangeData> NetworkPush<T, D> {
         if let Payload::Data { time, data } = &envelope.payload {
             let channel = self.channel_id;
             let outcome = Outcome::of(sent);
-            if matches!(outcome, Outcome::Accepted | Outcome::LostWhileFinishing) {
+            if outcome == Outcome::Accepted {
                 self.trace_frames = self.trace_frames.wrapping_add(1);
             }
             let frame = self.trace_frames as usize;
@@ -561,10 +557,10 @@ impl<T: Timestamp + ExchangeData, D: ExchangeData> NetworkPush<T, D> {
                         });
                     }
                     None => {
+                        let _channel_id = self.channel_id;
                         #[cfg(feature = "tracing")]
                         tracing::warn!(
-                            "close sentinel lost for channel {} (queue full)",
-                            self.channel_id
+                            "close sentinel lost for channel {_channel_id} (queue full)"
                         );
                     }
                 },
@@ -883,7 +879,7 @@ impl InboundChannel<'_> {
         if !self.reported {
             self.reported = true;
             let detail = format!("channel {}: {why}", self.channel_id);
-            // The report first: a dump must never delay the failure.
+            // Reported, and noted in the link's ring (an observation only).
             #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
             let traced = detail.clone();
             self.peer
@@ -891,7 +887,7 @@ impl InboundChannel<'_> {
                     detail,
                 ));
             traced! {
-                self.peer.trace_lost(&traced);
+                self.peer.note_lost(&traced);
             }
         }
     }
@@ -1037,7 +1033,7 @@ impl<T: Timestamp + ExchangeData, D: ExchangeData> Drop for NetworkPull<T, D> {
                  consumed",
                 monitor.channel_id
             );
-            // The report first: a dump must never delay the failure.
+            // Reported, and noted in the link's ring (an observation only).
             #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
             let traced = detail.clone();
             monitor
@@ -1046,7 +1042,7 @@ impl<T: Timestamp + ExchangeData, D: ExchangeData> Drop for NetworkPull<T, D> {
                     detail,
                 ));
             traced! {
-                monitor.peer.trace_lost(&traced);
+                monitor.peer.note_lost(&traced);
             }
         }
     }
@@ -2052,10 +2048,18 @@ mod tests {
             outbox: &PeerOutbox,
             sender: tokio_mpsc::Sender<Frame>,
         ) -> NetworkPush<u64, u64> {
+            push_to_with_id(outbox, sender, DataflowId::new())
+        }
+
+        fn push_to_with_id(
+            outbox: &PeerOutbox,
+            sender: tokio_mpsc::Sender<Frame>,
+            dataflow_id: DataflowId,
+        ) -> NetworkPush<u64, u64> {
             NetworkPush {
                 time_codec: u64::codec(),
                 data_codec: u64::codec(),
-                dataflow_id: DataflowId::new(),
+                dataflow_id,
                 channel_id: 5,
                 sender: crate::communication::cluster_transport::FrameSender::Direct(sender),
                 outbox: Some(outbox.clone()),
@@ -2066,6 +2070,277 @@ mod tests {
                 worker_completed: None,
                 closed: false,
                 trace_frames: Default::default(),
+            }
+        }
+
+        /// Schedule tests of record admission against link retirement, under
+        /// Shuttle (Linux, `RUSTFLAGS="--cfg instancy_shuttle"`; see
+        /// `docs/testing/nextest.md`). Pushes of one record each race
+        /// `retire()` followed by the acknowledgement on the same transport
+        /// queue. Shuttle's depth-first scheduler runs every interleaving of
+        /// the link's flag and admission lock. The Tokio queue is opaque to
+        /// it (each call is one step), and the outbox's runtime is never
+        /// driven.
+        ///
+        /// A push that re-checked retirement after enqueueing could report a
+        /// record lost that was already queued ahead of the acknowledgement:
+        /// these tests fail on such a push.
+        #[cfg(all(test, target_os = "linux", instancy_shuttle))]
+        mod send_retire_shuttle {
+            use super::*;
+            use crate::communication::cluster_transport::FrameSender;
+            use crate::error::CommunicationError;
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            use tokio_mpsc::error::TryRecvError;
+
+            const ACK_CHANNEL: u64 = 1;
+
+            /// How the records of every execution ended, counted after the
+            /// execution's assertions passed. Never read during an execution.
+            struct Outcomes {
+                admitted: AtomicUsize,
+                lost: AtomicUsize,
+                /// Executions in which one record was admitted and another
+                /// lost.
+                mixed: AtomicUsize,
+            }
+
+            impl Outcomes {
+                const fn new() -> Self {
+                    Self {
+                        admitted: AtomicUsize::new(0),
+                        lost: AtomicUsize::new(0),
+                        mixed: AtomicUsize::new(0),
+                    }
+                }
+            }
+
+            fn dataflow_id() -> DataflowId {
+                DataflowId::from_bytes([0x35; 16])
+            }
+
+            fn record() -> Envelope<u64, u64, ()> {
+                Envelope::data(1u64, vec![10u64, 11])
+            }
+
+            /// The record's frame on `channel`, as `(channel, payload)`.
+            fn record_frame(channel: u64) -> (u64, Vec<u8>) {
+                let mut payload = Vec::new();
+                encode_envelope(&u64::codec(), &u64::codec(), &record(), &mut payload).unwrap();
+                (channel, payload)
+            }
+
+            fn ack_frame() -> (u64, Vec<u8>) {
+                (
+                    ACK_CHANNEL,
+                    crate::progress::network_progress::encode_progress_ack(),
+                )
+            }
+
+            /// The peer reading while the push and retirement race: twice,
+            /// yield and then try one receive. Two reads suffice: the queue
+            /// holds at most the record and the acknowledgement, and the search
+            /// places each read at every point.
+            fn receive(
+                mut rx: tokio_mpsc::Receiver<Frame>,
+            ) -> (tokio_mpsc::Receiver<Frame>, Vec<Frame>) {
+                let mut taken = Vec::new();
+                for _ in 0..2 {
+                    shuttle::thread::yield_now();
+                    match rx.try_recv() {
+                        Ok(frame) => taken.push(frame),
+                        Err(TryRecvError::Empty) => {}
+                        Err(TryRecvError::Disconnected) => panic!("the transport queue closed"),
+                    }
+                }
+                (rx, taken)
+            }
+
+            /// One execution: a push per channel in `channels`, one record
+            /// each, while the link retires and the acknowledgement is
+            /// queued; with `drain`, the peer reads concurrently. Then check
+            /// what the queue carried against what each push returned.
+            fn race(channels: &[u64], drain: bool, outcomes: &Outcomes) {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap();
+                // Room for the records and the acknowledgement: none waits.
+                let (tx, rx) = tokio_mpsc::channel::<Frame>(4);
+                let (events, events_rx) = tokio_mpsc::unbounded_channel();
+                let (outbox, forwarder) = spawn_peer_outbox(
+                    "node-b",
+                    FrameSender::Direct(tx.clone()),
+                    events,
+                    runtime.handle(),
+                );
+                let pushers: Vec<_> = channels
+                    .iter()
+                    .map(|&channel| {
+                        let mut push = push_to_with_id(&outbox, tx.clone(), dataflow_id());
+                        push.channel_id = channel;
+                        shuttle::thread::spawn(move || push.push(record()))
+                    })
+                    .collect();
+                let link = Arc::clone(outbox.link());
+                let retirer = shuttle::thread::spawn(move || {
+                    link.retire();
+                    // Queued directly: the outbox's forwarder never runs.
+                    let (channel_id, payload) = ack_frame();
+                    tx.try_send(Frame {
+                        dataflow_id: dataflow_id(),
+                        channel_id,
+                        payload,
+                    })
+                    .expect("room for the acknowledgement");
+                });
+                let mut rx = Some(rx);
+                let receiver = drain.then(|| {
+                    let rx = rx.take().unwrap();
+                    shuttle::thread::spawn(move || receive(rx))
+                });
+
+                let sent: Vec<_> = pushers
+                    .into_iter()
+                    .map(|pusher| pusher.join().unwrap())
+                    .collect();
+                retirer.join().unwrap();
+                let (mut rx, mut frames) = match receiver {
+                    Some(receiver) => receiver.join().unwrap(),
+                    None => (rx.take().unwrap(), Vec::new()),
+                };
+                // Then what is still queued: at most the records and the ack.
+                for _ in 0..=channels.len() {
+                    match rx.try_recv() {
+                        Ok(frame) => frames.push(frame),
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => panic!("the transport queue closed"),
+                    }
+                }
+                assert!(
+                    matches!(rx.try_recv(), Err(TryRecvError::Empty)),
+                    "nothing but the records and the acknowledgement is queued"
+                );
+                let frames: Vec<(u64, Vec<u8>)> = frames
+                    .into_iter()
+                    .map(|frame| {
+                        assert_eq!(frame.dataflow_id, dataflow_id());
+                        (frame.channel_id, frame.payload)
+                    })
+                    .collect();
+                let acks = frames.iter().filter(|(c, _)| *c == ACK_CHANNEL).count();
+                assert_eq!(acks, 1, "one acknowledgement: {frames:?}");
+                let at = frames.iter().position(|(c, _)| *c == ACK_CHANNEL).unwrap();
+                assert_eq!(frames[at], ack_frame());
+                let ahead = &frames[..at];
+
+                let mut admitted = 0;
+                for (&channel, sent) in channels.iter().zip(&sent) {
+                    let record = record_frame(channel);
+                    match sent {
+                        Ok(()) => {
+                            assert_eq!(
+                                ahead.iter().filter(|frame| **frame == record).count(),
+                                1,
+                                "an admitted record precedes the acknowledgement: {frames:?}"
+                            );
+                            admitted += 1;
+                        }
+                        Err(Error::Communication(CommunicationError::DataLoss { .. })) => {
+                            assert!(
+                                !ahead.contains(&record),
+                                "false data loss: the record reported lost was queued \
+                                 ahead of the acknowledgement: {frames:?}"
+                            );
+                            assert!(
+                                !frames.contains(&record),
+                                "a record reported lost is not queued: {frames:?}"
+                            );
+                        }
+                        Err(error) => panic!("unexpected push error: {error:?}"),
+                    }
+                }
+                assert_eq!(
+                    frames.len(),
+                    admitted + 1,
+                    "only the admitted records and the acknowledgement are queued: {frames:?}"
+                );
+                let lost = channels.len() - admitted;
+                outcomes.admitted.fetch_add(admitted, Ordering::Relaxed);
+                outcomes.lost.fetch_add(lost, Ordering::Relaxed);
+                if admitted > 0 && lost > 0 {
+                    outcomes.mixed.fetch_add(1, Ordering::Relaxed);
+                }
+
+                forwarder.abort();
+                drop(forwarder);
+                drop(runtime);
+                drop((outbox, rx, events_rx));
+            }
+
+            /// Run `race` in every interleaving, depth first: no seed, no
+            /// sampling.
+            fn explore(channels: &'static [u64], drain: bool, outcomes: &'static Outcomes) {
+                crate::progress::trace::set_dir(None);
+                assert!(
+                    !crate::progress::trace::active(),
+                    "no flight recorder is current"
+                );
+                outcomes.admitted.store(0, Ordering::Relaxed);
+                outcomes.lost.store(0, Ordering::Relaxed);
+                outcomes.mixed.store(0, Ordering::Relaxed);
+
+                let mut config = shuttle::Config::new();
+                config.stack_size = 0x10_0000;
+                config.max_steps = shuttle::MaxSteps::FailAfter(10_000);
+                config.max_time = None;
+                let scheduler = shuttle::scheduler::DfsScheduler::new(None, false);
+                let executions = shuttle::Runner::new(scheduler, config)
+                    .run(move || race(channels, drain, outcomes));
+
+                let admitted = outcomes.admitted.load(Ordering::Relaxed);
+                let lost = outcomes.lost.load(Ordering::Relaxed);
+                let mixed = outcomes.mixed.load(Ordering::Relaxed);
+                println!(
+                    "{executions} interleavings: {admitted} records admitted, {lost} lost; \
+                     {mixed} interleavings admitted one record and lost another"
+                );
+                assert!(executions > 0, "no interleaving ran");
+                assert_eq!(
+                    admitted + lost,
+                    executions * channels.len(),
+                    "every interleaving was checked"
+                );
+                assert!(
+                    admitted > 0 && lost > 0,
+                    "both outcomes explored: {admitted} admitted, {lost} lost"
+                );
+                assert!(
+                    channels.len() == 1 || mixed > 0,
+                    "an admitted and a lost record in one interleaving"
+                );
+            }
+
+            /// The peer reads only after both sides finished.
+            #[test]
+            fn admitted_record_precedes_ack() {
+                static OUTCOMES: Outcomes = Outcomes::new();
+                explore(&[5], false, &OUTCOMES);
+            }
+
+            /// The peer reads while the push and retirement race, and may
+            /// take the record before the link retires.
+            #[test]
+            fn drained_record_is_not_reported_lost() {
+                static OUTCOMES: Outcomes = Outcomes::new();
+                explore(&[5], true, &OUTCOMES);
+            }
+
+            /// Two pushes, on two channels, may hold the admission lock shared
+            /// at once while the link retires.
+            #[test]
+            fn concurrent_records_precede_ack() {
+                static OUTCOMES: Outcomes = Outcomes::new();
+                explore(&[5, 6], false, &OUTCOMES);
             }
         }
 
@@ -2096,6 +2371,97 @@ mod tests {
             // Control signals and empty batches for a finished peer are irrelevant.
             push.push(Envelope::watermark(4)).unwrap();
             push.push(Envelope::data(5, Vec::new())).unwrap();
+        }
+
+        /// The channel and payload of the next frame on `rx`.
+        async fn next_frame(rx: &mut tokio_mpsc::Receiver<Frame>) -> (u64, Vec<u8>) {
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+                .await
+                .expect("a frame arrives")
+                .expect("the queue is open");
+            (frame.channel_id, frame.payload)
+        }
+
+        /// Records a push enqueued before the link retired are ahead of the
+        /// acknowledgement queued after it, whether or not the peer read them
+        /// first; a record after retirement is refused, not queued behind it.
+        #[tokio::test]
+        async fn admitted_records_precede_the_retirement_ack() {
+            const ACK_CHANNEL: u64 = 1;
+            let encoded = |envelope: Envelope<u64, u64, ()>| {
+                let mut buf = Vec::new();
+                encode_envelope(&u64::codec(), &u64::codec(), &envelope, &mut buf).unwrap();
+                buf
+            };
+            let ack = || {
+                (
+                    ACK_CHANNEL,
+                    crate::progress::network_progress::encode_progress_ack(),
+                )
+            };
+            for read_before_retirement in [false, true] {
+                // The push and the outbox share one transport queue, as in a
+                // cluster dataflow.
+                let (tx, mut rx) = tokio_mpsc::channel(8);
+                let (events, _events) = tokio_mpsc::unbounded_channel();
+                let (outbox, _forwarder) = spawn_peer_outbox(
+                    "node-b",
+                    crate::communication::cluster_transport::FrameSender::Direct(tx.clone()),
+                    events,
+                    &tokio::runtime::Handle::current(),
+                );
+                let mut push = push_to(&outbox, tx);
+                push.push(Envelope::data(1, vec![10, 11])).unwrap();
+                push.push(Envelope::data(2, vec![12])).unwrap();
+                let mut before = Vec::new();
+                if read_before_retirement {
+                    before.push(next_frame(&mut rx).await);
+                    before.push(next_frame(&mut rx).await);
+                }
+
+                outbox.link().retire();
+                let (channel_id, payload) = ack();
+                outbox
+                    .send(Frame {
+                        dataflow_id: push.dataflow_id,
+                        channel_id,
+                        payload,
+                    })
+                    .unwrap();
+                let late = push.push(Envelope::data(3, vec![13]));
+                assert!(
+                    matches!(
+                        late,
+                        Err(Error::Communication(
+                            crate::error::CommunicationError::DataLoss { .. }
+                        ))
+                    ),
+                    "{late:?}"
+                );
+
+                let mut after = Vec::new();
+                loop {
+                    let frame = next_frame(&mut rx).await;
+                    let is_ack = frame.0 == ACK_CHANNEL;
+                    after.push(frame);
+                    if is_ack {
+                        break;
+                    }
+                }
+                assert!(rx.try_recv().is_err(), "nothing behind the ack");
+                let records = vec![
+                    (push.channel_id, encoded(Envelope::data(1, vec![10, 11]))),
+                    (push.channel_id, encoded(Envelope::data(2, vec![12]))),
+                ];
+                if read_before_retirement {
+                    assert_eq!(before, records);
+                    assert_eq!(after, vec![ack()]);
+                } else {
+                    let mut expected = records;
+                    expected.push(ack());
+                    assert_eq!(after, expected);
+                }
+            }
         }
 
         /// The flight recorder (`progress::trace`): records pushed to a
@@ -2273,6 +2639,91 @@ mod tests {
                 .await
                 .expect("bridges exit on drain");
             assert!(events.try_recv().is_err(), "one report per channel");
+        }
+
+        /// The flight recorder: records a bridge could not deliver (left
+        /// unconsumed by the pull, or arriving after it) are reported and
+        /// noted in the link's ring, but not dumped: whether they are a data
+        /// loss is the lifecycle's to decide, and it dumps the losses it
+        /// accepts. A dump on request still shows the notes.
+        #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
+        #[tokio::test]
+        async fn undelivered_records_are_noted_but_not_dumped() {
+            use crate::progress::trace;
+            let dir = std::env::temp_dir().join(format!(
+                "instancy-trace-undelivered-{}",
+                DataflowId::new().as_uuid()
+            ));
+            let id = DataflowId::new();
+            let ring = trace::recorder_for_test(id, "node-b", None, "node-a", 4, &dir);
+            let rt = tokio::runtime::Handle::current();
+            let (mut mat_a, mat_b) =
+                create_connected_materializers(DataflowId::new(), two_node_topology(), 16, &rt);
+            let (outbox, mut events, _sink) = monitored_outbox("node-a");
+            outbox.link().attach_trace(Some(Arc::clone(&ring)));
+            let bridges = InboundBridges::default();
+            // Worker 2's wake handle: the bridge notifies it once it handed a
+            // frame to the pull.
+            let delivered = mat_b.wake_handles[2].clone();
+            let mut mat_b = mat_b
+                .with_peer_outboxes(std::collections::HashMap::from([(
+                    "node-a".to_string(),
+                    outbox,
+                )]))
+                .with_inbound_bridges(bridges.clone());
+            let (mut push0, _) = mat_a.materialize_worker(0).unwrap();
+            // Every other sender to worker 2 stays alive (a dropped push
+            // sends its close marker, which would wake worker 2 too).
+            let others = (
+                mat_a.materialize_worker(1).unwrap(),
+                mat_b.materialize_worker(3).unwrap(),
+            );
+            let (pushes2, pull2) = mat_b.materialize_worker(2).unwrap();
+
+            // Delivered to the pull, which drops without consuming it.
+            let _ = delivered.take_notification();
+            push0[2].push(Envelope::data(1, vec![1])).unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                while !delivered.take_notification() {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("the frame reaches the pull");
+            drop(pull2);
+            assert!(next_loss(&mut events).await.contains("never consumed"));
+            // Arriving after the pull was dropped.
+            push0[2].push(Envelope::data(2, vec![2])).unwrap();
+            assert!(
+                next_loss(&mut events)
+                    .await
+                    .contains("after the receiving operator finished")
+            );
+            // Every bridge is done with what it found.
+            drop((push0, pushes2, others));
+            bridges.drain();
+            tokio::time::timeout(std::time::Duration::from_secs(2), bridges.wait_idle())
+                .await
+                .expect("bridges exit on drain");
+
+            let root = dir.join(id.as_uuid().to_string());
+            assert!(!root.exists(), "an observed loss is not dumped");
+            let dumped = trace::dump_traces(id, "the test asked").expect("a dump on request");
+            let ring_file =
+                std::fs::read_to_string(dumped.join("node-b-bridge-node-a.jsonl")).unwrap();
+            let notes: String = ring_file
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .filter(|event| event["ev"] == "note")
+                .filter_map(|event| event["text"].as_str().map(str::to_string))
+                .collect();
+            assert!(
+                notes.contains("never consumed")
+                    && notes.contains("after the receiving operator finished"),
+                "{notes}"
+            );
+            drop((ring, mat_a, mat_b));
+            let _ = std::fs::remove_dir_all(&dir);
         }
 
         #[tokio::test]

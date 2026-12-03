@@ -96,7 +96,8 @@ async fn run_exchange_round_trip_case(
 /// Two-node ExchangeRoundTrip with one worker per node.
 #[tokio::test]
 async fn test_varied_parallelism_1_worker() {
-    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 1).await;
+    let mut coord =
+        TestCoordinator::start_with_binary(node_binary(), &["node-a", "node-b"], 1).await;
     let topology = make_topology(&["node-a", "node-b"], 1);
 
     let worker_counts = coord
@@ -117,7 +118,8 @@ async fn test_varied_parallelism_1_worker() {
 /// Two-node ExchangeRoundTrip with two workers per node.
 #[tokio::test]
 async fn test_varied_parallelism_2_workers() {
-    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 2).await;
+    let mut coord =
+        TestCoordinator::start_with_binary(node_binary(), &["node-a", "node-b"], 2).await;
     let topology = make_topology(&["node-a", "node-b"], 2);
 
     let worker_counts = coord
@@ -138,7 +140,8 @@ async fn test_varied_parallelism_2_workers() {
 /// Two-node ExchangeRoundTrip with four workers per node.
 #[tokio::test]
 async fn test_varied_parallelism_4_workers() {
-    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 4).await;
+    let mut coord =
+        TestCoordinator::start_with_binary(node_binary(), &["node-a", "node-b"], 4).await;
     let topology = make_topology(&["node-a", "node-b"], 4);
 
     let worker_counts = coord
@@ -160,7 +163,7 @@ async fn test_varied_parallelism_4_workers() {
 #[tokio::test]
 async fn test_asymmetric_workers() {
     let nodes = [("node-a", 1usize), ("node-b", 2usize), ("node-c", 4usize)];
-    let mut coord = TestCoordinator::start_asymmetric(node_binary(), &nodes).await;
+    let mut coord = TestCoordinator::start_asymmetric_with_binary(node_binary(), &nodes).await;
     let topology = make_asymmetric_topology(&nodes);
 
     let worker_counts = coord
@@ -185,7 +188,8 @@ async fn test_asymmetric_workers() {
 /// `x * 2 + 1` before gathering results back.
 #[tokio::test]
 async fn test_staged_fan_out_fan_in() {
-    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 2).await;
+    let mut coord =
+        TestCoordinator::start_with_binary(node_binary(), &["node-a", "node-b"], 2).await;
     let topology = make_topology(&["node-a", "node-b"], 2);
 
     let worker_counts = coord
@@ -238,7 +242,8 @@ async fn test_staged_fan_out_fan_in() {
 /// Two-node filter + aggregate pipeline with thresholding.
 #[tokio::test]
 async fn test_auto_parallelism_filter_aggregate() {
-    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 2).await;
+    let mut coord =
+        TestCoordinator::start_with_binary(node_binary(), &["node-a", "node-b"], 2).await;
     let topology = make_topology(&["node-a", "node-b"], 2);
 
     let worker_counts = coord
@@ -294,7 +299,8 @@ async fn test_auto_parallelism_filter_aggregate() {
 /// Two-node multi-epoch aggregation over ten epochs.
 #[tokio::test]
 async fn test_multi_epoch_many_epochs() {
-    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 1).await;
+    let mut coord =
+        TestCoordinator::start_with_binary(node_binary(), &["node-a", "node-b"], 1).await;
     let topology = make_topology(&["node-a", "node-b"], 1);
 
     let worker_counts = coord
@@ -361,7 +367,8 @@ async fn test_multi_epoch_many_epochs() {
 /// Two-node delayed aggregation with shifted output epochs.
 #[tokio::test]
 async fn test_delayed_aggregation() {
-    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 1).await;
+    let mut coord =
+        TestCoordinator::start_with_binary(node_binary(), &["node-a", "node-b"], 1).await;
     let topology = make_topology(&["node-a", "node-b"], 1);
 
     let worker_counts = coord
@@ -412,7 +419,8 @@ async fn test_delayed_aggregation() {
 /// Three-node frontier propagation when only one node receives data.
 #[tokio::test]
 async fn test_frontier_stall_recovery() {
-    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b", "node-c"], 1).await;
+    let mut coord =
+        TestCoordinator::start_with_binary(node_binary(), &["node-a", "node-b", "node-c"], 1).await;
     let topology = make_topology(&["node-a", "node-b", "node-c"], 1);
 
     let worker_counts = coord
@@ -472,7 +480,8 @@ async fn test_frontier_stall_recovery() {
 /// ExchangeRoundTrip cancellation after data has been fed.
 #[tokio::test]
 async fn test_cancellation_mid_stream() {
-    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 1).await;
+    let mut coord =
+        TestCoordinator::start_with_binary(node_binary(), &["node-a", "node-b"], 1).await;
     let topology = make_topology(&["node-a", "node-b"], 1);
 
     let worker_counts = coord
@@ -533,7 +542,8 @@ async fn test_cancellation_mid_stream() {
 /// IterativeExchange cancellation for a non-converging threshold.
 #[tokio::test]
 async fn test_cancellation_iterative() {
-    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 1).await;
+    let mut coord =
+        TestCoordinator::start_with_binary(node_binary(), &["node-a", "node-b"], 1).await;
     let topology = make_topology(&["node-a", "node-b"], 1);
 
     let worker_counts = coord
@@ -574,7 +584,8 @@ async fn test_cancellation_iterative() {
 #[tokio::test]
 async fn test_branch_merge_correctness() {
     // The final exchange gathers both branches on global worker zero.
-    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 1).await;
+    let mut coord =
+        TestCoordinator::start_with_binary(node_binary(), &["node-a", "node-b"], 1).await;
     let topology = make_topology(&["node-a", "node-b"], 1);
 
     let worker_counts = coord
@@ -618,7 +629,8 @@ async fn test_branch_merge_correctness() {
 /// IterativeExchange should only emit values that reach the threshold.
 #[tokio::test]
 async fn test_iterative_exchange_convergence() {
-    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 1).await;
+    let mut coord =
+        TestCoordinator::start_with_binary(node_binary(), &["node-a", "node-b"], 1).await;
     let topology = make_topology(&["node-a", "node-b"], 1);
 
     let worker_counts = coord
@@ -672,7 +684,8 @@ async fn test_iterative_exchange_convergence() {
 /// Large ExchangeRoundTrip batch across four workers.
 #[tokio::test]
 async fn test_large_batch_exchange() {
-    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 2).await;
+    let mut coord =
+        TestCoordinator::start_with_binary(node_binary(), &["node-a", "node-b"], 2).await;
     let topology = make_topology(&["node-a", "node-b"], 2);
 
     let worker_counts = coord
@@ -729,7 +742,8 @@ async fn test_large_batch_exchange() {
 /// DistributedWordCount over multiple epochs.
 #[tokio::test]
 async fn test_many_epochs_word_count() {
-    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 1).await;
+    let mut coord =
+        TestCoordinator::start_with_binary(node_binary(), &["node-a", "node-b"], 1).await;
     let topology = make_topology(&["node-a", "node-b"], 1);
 
     let worker_counts = coord
