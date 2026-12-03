@@ -1191,7 +1191,12 @@ impl<T: Timestamp> ProgressTracker<T> {
 
         self.export_and_propagate();
         #[cfg(any(debug_assertions, feature = "progress-check"))]
-        self.check_publish(true);
+        {
+            if self.all_sealed() {
+                self.check_mark_final_tree();
+            }
+            self.check_publish(true);
+        }
 
         self.completed = self.raw_zero();
         self.debug_assert_derived_zero();
@@ -1367,7 +1372,12 @@ impl<T: Timestamp> ProgressTracker<T> {
         // 4. Exports bottom-up, then propagation top-down with the import.
         self.export_and_propagate();
         #[cfg(any(debug_assertions, feature = "progress-check"))]
-        self.check_publish(false);
+        {
+            if self.all_sealed() {
+                self.check_mark_final_tree();
+            }
+            self.check_publish(false);
+        }
 
         // 5. Exact zero over the worker's scope.
         self.completed = self.raw_zero();
@@ -1802,7 +1812,13 @@ impl<T: Timestamp> ProgressTracker<T> {
             });
         }
         #[cfg(any(debug_assertions, feature = "progress-check"))]
-        self.check_sealed();
+        {
+            self.check_sealed();
+            if self.all_sealed() {
+                self.check_mark_final_tree();
+                self.check_publish(false);
+            }
+        }
     }
 
     /// This worker sealed: no store of its operators, in any scope, may
@@ -2274,6 +2290,17 @@ impl<T: Timestamp> ProgressTracker<T> {
         self.attach_check_children(ctx, label);
     }
 
+    // Nested scopes share the root's progress streams and applied-seal proof.
+    #[cfg(any(debug_assertions, feature = "progress-check"))]
+    fn check_mark_final_tree(&mut self) {
+        if let Some(check) = &mut self.check {
+            check.mark_view_final();
+        }
+        for child in &mut self.children {
+            child.check_mark_final_tree();
+        }
+    }
+
     /// Publish this view's frontiers to the oracle: every operator port this
     /// scope counts, or only those of operators that changed in the last
     /// propagation. Nested scopes publish to their own oracles.
@@ -2651,6 +2678,8 @@ pub(crate) trait ChildScope<TP: Timestamp>: Send {
     #[cfg(any(debug_assertions, feature = "progress-check"))]
     fn check_publish(&self, all: bool);
     #[cfg(any(debug_assertions, feature = "progress-check"))]
+    fn check_mark_final_tree(&mut self);
+    #[cfg(any(debug_assertions, feature = "progress-check"))]
     fn check_halt(&self, reason: &str);
     #[cfg(any(debug_assertions, feature = "progress-check"))]
     fn check_finish(&mut self, ok: bool, proven: bool, report_worker: bool);
@@ -2934,6 +2963,11 @@ impl<TP: Timestamp, TI: Timestamp> ChildScope<TP> for LoopScope<TP, TI> {
     #[cfg(any(debug_assertions, feature = "progress-check"))]
     fn check_publish(&self, all: bool) {
         self.tracker.check_publish(all);
+    }
+
+    #[cfg(any(debug_assertions, feature = "progress-check"))]
+    fn check_mark_final_tree(&mut self) {
+        self.tracker.check_mark_final_tree();
     }
 
     #[cfg(any(debug_assertions, feature = "progress-check"))]
