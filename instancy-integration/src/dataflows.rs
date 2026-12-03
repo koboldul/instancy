@@ -177,32 +177,36 @@ fn build_distributed_join(builder: &mut DataflowBuilder<u64>) -> Result<(Vec<Str
 
         move |left_in, right_in, output| {
             while let Some((time, data)) = left_in.next() {
-                left_buf.entry(time).or_default().extend(data);
-            }
-            while let Some((time, data)) = right_in.next() {
-                right_buf.entry(time).or_default().extend(data);
-            }
-            // Emit matches for timestamps present in both sides, then drain
-            // processed entries to avoid duplicate emission on subsequent calls.
-            let common_times: Vec<u64> = left_buf
-                .keys()
-                .filter(|t| right_buf.contains_key(t))
-                .copied()
-                .collect();
-            for t in common_times {
-                let lefts = left_buf.remove(&t).unwrap();
-                let rights = right_buf.remove(&t).unwrap();
                 let mut joined = Vec::new();
-                for (lk, lv) in &lefts {
-                    for (rk, rv) in &rights {
-                        if lk == rk {
-                            joined.push((lk.clone(), lv.clone(), *rv));
+                if let Some(rights) = right_buf.get(&time) {
+                    for (lk, lv) in &data {
+                        for (rk, rv) in rights {
+                            if lk == rk {
+                                joined.push((*lk, lv.clone(), *rv));
+                            }
                         }
                     }
                 }
                 if !joined.is_empty() {
-                    output.push_vec(t, joined);
+                    output.push_vec(time, joined);
                 }
+                left_buf.entry(time).or_default().extend(data);
+            }
+            while let Some((time, data)) = right_in.next() {
+                let mut joined = Vec::new();
+                if let Some(lefts) = left_buf.get(&time) {
+                    for (rk, rv) in &data {
+                        for (lk, lv) in lefts {
+                            if lk == rk {
+                                joined.push((*lk, lv.clone(), *rv));
+                            }
+                        }
+                    }
+                }
+                if !joined.is_empty() {
+                    output.push_vec(time, joined);
+                }
+                right_buf.entry(time).or_default().extend(data);
             }
             Ok(())
         }

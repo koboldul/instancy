@@ -3,11 +3,18 @@
 //! These tests start real OS processes (instancy-test-node) and coordinate
 //! dataflow execution across them via the control protocol.
 //!
-//! Requires the `instancy-test-node` binary to be built first (the coordinator
-//! builds it automatically via `cargo build`).
+//! Cargo supplies the built `instancy-test-node` binary to the coordinator.
 
 use instancy_integration::coordinator::TestCoordinator;
 use instancy_integration::protocol::*;
+use instancy_integration::test_helpers::{
+    assert_empty_output, assert_records_match, collect_routed_records, collect_worker_records,
+};
+use std::path::Path;
+
+fn node_binary() -> &'static Path {
+    Path::new(env!("CARGO_BIN_EXE_instancy-test-node"))
+}
 
 fn make_topology(node_ids: &[&str], workers_per_node: usize) -> SerializableTopology {
     SerializableTopology {
@@ -32,7 +39,7 @@ fn make_topology(node_ids: &[&str], workers_per_node: usize) -> SerializableTopo
 /// 6. Shut down cleanly
 #[tokio::test]
 async fn test_two_node_pass_through() {
-    let mut coord = TestCoordinator::start(&["node-a", "node-b"], 1).await;
+    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 1).await;
 
     let topology = make_topology(&["node-a", "node-b"], 1);
 
@@ -48,6 +55,7 @@ async fn test_two_node_pass_through() {
 
     // Wait for the dataflow to finish on both nodes.
     coord.wait_for_completion("df-passthrough").await;
+    assert_empty_output(&mut coord, "df-passthrough", &worker_counts).await;
 
     // Clean shutdown.
     coord.shutdown().await;
@@ -61,7 +69,7 @@ async fn test_two_node_pass_through() {
 /// which may be on a different node.
 #[tokio::test]
 async fn test_two_node_exchange() {
-    let mut coord = TestCoordinator::start(&["node-a", "node-b"], 1).await;
+    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 1).await;
 
     let topology = make_topology(&["node-a", "node-b"], 1);
 
@@ -78,6 +86,7 @@ async fn test_two_node_exchange() {
 
     // Wait for the dataflow to finish on both nodes.
     coord.wait_for_completion("df-exchange").await;
+    assert_empty_output(&mut coord, "df-exchange", &worker_counts).await;
 
     coord.shutdown().await;
 }
@@ -93,7 +102,7 @@ async fn test_two_node_exchange() {
 /// identifies its peers regardless of arrival order.
 #[tokio::test]
 async fn test_three_node_exchange() {
-    let mut coord = TestCoordinator::start(&["node-a", "node-b", "node-c"], 1).await;
+    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b", "node-c"], 1).await;
 
     let topology = make_topology(&["node-a", "node-b", "node-c"], 1);
 
@@ -107,6 +116,7 @@ async fn test_three_node_exchange() {
 
     coord.close_all_inputs("df-3node").await;
     coord.wait_for_completion("df-3node").await;
+    assert_empty_output(&mut coord, "df-3node", &worker_counts).await;
     coord.shutdown().await;
 }
 
@@ -118,7 +128,7 @@ async fn test_three_node_exchange() {
 /// tracking works correctly with multiple timestamps.
 #[tokio::test]
 async fn test_two_node_multi_epoch_exchange() {
-    let mut coord = TestCoordinator::start(&["node-a", "node-b"], 1).await;
+    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 1).await;
 
     let topology = make_topology(&["node-a", "node-b"], 1);
 
@@ -131,6 +141,7 @@ async fn test_two_node_multi_epoch_exchange() {
 
     coord.close_all_inputs("df-epoch").await;
     coord.wait_for_completion("df-epoch").await;
+    assert_empty_output(&mut coord, "df-epoch", &worker_counts).await;
     coord.shutdown().await;
 }
 
@@ -142,7 +153,7 @@ async fn test_two_node_multi_epoch_exchange() {
 /// aggregation pipeline across processes.
 #[tokio::test]
 async fn test_two_node_word_count() {
-    let mut coord = TestCoordinator::start(&["node-a", "node-b"], 1).await;
+    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 1).await;
 
     let topology = make_topology(&["node-a", "node-b"], 1);
 
@@ -155,6 +166,7 @@ async fn test_two_node_word_count() {
 
     coord.close_all_inputs("df-wc").await;
     coord.wait_for_completion("df-wc").await;
+    assert_empty_output(&mut coord, "df-wc", &worker_counts).await;
     coord.shutdown().await;
 }
 
@@ -166,7 +178,7 @@ async fn test_two_node_word_count() {
 /// nested timestamp scopes (Product<u64, u64>).
 #[tokio::test]
 async fn test_two_node_iterative_filter() {
-    let mut coord = TestCoordinator::start(&["node-a", "node-b"], 1).await;
+    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 1).await;
 
     let topology = make_topology(&["node-a", "node-b"], 1);
 
@@ -179,6 +191,7 @@ async fn test_two_node_iterative_filter() {
 
     coord.close_all_inputs("df-iter").await;
     coord.wait_for_completion("df-iter").await;
+    assert_empty_output(&mut coord, "df-iter", &worker_counts).await;
     coord.shutdown().await;
 }
 
@@ -189,7 +202,7 @@ async fn test_two_node_iterative_filter() {
 /// 2 processes, and that all workers complete successfully.
 #[tokio::test]
 async fn test_two_node_multi_worker() {
-    let mut coord = TestCoordinator::start(&["node-a", "node-b"], 2).await;
+    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 2).await;
 
     let topology = make_topology(&["node-a", "node-b"], 2);
 
@@ -203,6 +216,7 @@ async fn test_two_node_multi_worker() {
 
     coord.close_all_inputs("df-multi").await;
     coord.wait_for_completion("df-multi").await;
+    assert_empty_output(&mut coord, "df-multi", &worker_counts).await;
     coord.shutdown().await;
 }
 
@@ -213,11 +227,11 @@ async fn test_two_node_multi_worker() {
 /// workers, and WaitForCompletion returns indicating cancellation.
 #[tokio::test]
 async fn test_two_node_cancellation() {
-    let mut coord = TestCoordinator::start(&["node-a", "node-b"], 1).await;
+    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 1).await;
 
     let topology = make_topology(&["node-a", "node-b"], 1);
 
-    coord
+    let worker_counts = coord
         .setup_and_spawn_dataflow("df-cancel", &topology, DataflowType::ExchangeRoundTrip)
         .await;
 
@@ -227,6 +241,7 @@ async fn test_two_node_cancellation() {
     // Wait — should complete with cancellation (not a panic-worthy failure)
     let success = coord.wait_for_completion_allow_cancel("df-cancel").await;
     assert!(!success, "cancelled dataflow should not report success");
+    assert_empty_output(&mut coord, "df-cancel", &worker_counts).await;
 
     coord.shutdown().await;
 }
@@ -239,7 +254,7 @@ async fn test_two_node_cancellation() {
 /// dataflow doesn't interfere with the second.
 #[tokio::test]
 async fn test_sequential_dataflows() {
-    let mut coord = TestCoordinator::start(&["node-a", "node-b"], 1).await;
+    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 1).await;
 
     // First dataflow: PassThrough
     let topology = make_topology(&["node-a", "node-b"], 1);
@@ -250,6 +265,7 @@ async fn test_sequential_dataflows() {
     assert_eq!(wc1["node-b"], 1);
     coord.close_all_inputs("df-first").await;
     coord.wait_for_completion("df-first").await;
+    assert_empty_output(&mut coord, "df-first", &wc1).await;
 
     // Second dataflow: ExchangeRoundTrip on the same nodes
     let wc2 = coord
@@ -259,6 +275,7 @@ async fn test_sequential_dataflows() {
     assert_eq!(wc2["node-b"], 1);
     coord.close_all_inputs("df-second").await;
     coord.wait_for_completion("df-second").await;
+    assert_empty_output(&mut coord, "df-second", &wc2).await;
 
     coord.shutdown().await;
 }
@@ -271,12 +288,13 @@ async fn test_sequential_dataflows() {
 ///
 /// Feeds data to node-a, collects output from node-a (since PassThrough has no
 /// exchange, data stays on the originating node), and verifies the output matches.
+/// More than 256 timestamped batches exercise continuous bounded-output draining.
 #[tokio::test]
 async fn test_pass_through_with_data() {
-    let mut coord = TestCoordinator::start(&["node-a", "node-b"], 1).await;
+    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 1).await;
     let topology = make_topology(&["node-a", "node-b"], 1);
 
-    coord
+    let worker_counts = coord
         .setup_and_spawn_dataflow("df-pt-data", &topology, DataflowType::PassThrough)
         .await;
 
@@ -287,26 +305,36 @@ async fn test_pass_through_with_data() {
         .feed_data("node-a", "df-pt-data", 0, "data", 0, payload)
         .await;
 
+    let mut expected: Vec<_> = input_data
+        .into_iter()
+        .map(|record| ("node-a".to_string(), 0, 0, record))
+        .collect();
+    for timestamp in 1..=300 {
+        let record = format!("batch-{timestamp}").into_bytes();
+        coord
+            .feed_data(
+                "node-a",
+                "df-pt-data",
+                0,
+                "data",
+                timestamp,
+                bincode::serialize(&vec![record.clone()]).unwrap(),
+            )
+            .await;
+        expected.push(("node-a".to_string(), 0, timestamp, record));
+    }
+
     // Close inputs so the dataflow completes.
     coord.close_all_inputs("df-pt-data").await;
     coord.wait_for_completion("df-pt-data").await;
 
-    // Collect output from node-a (PassThrough keeps data local).
-    let output = coord
-        .collect_output("node-a", "df-pt-data", 0, "results")
-        .await;
-    let mut all_output: Vec<Vec<u8>> = Vec::new();
-    for (_ts, bytes) in &output {
-        let batch: Vec<Vec<u8>> = bincode::deserialize(bytes).unwrap();
-        all_output.extend(batch);
-    }
-    all_output.sort();
-
-    let mut expected = input_data.clone();
+    let mut actual =
+        collect_worker_records::<Vec<u8>>(&mut coord, "df-pt-data", &worker_counts).await;
+    actual.sort();
     expected.sort();
     assert_eq!(
-        all_output, expected,
-        "PassThrough output should match input"
+        actual, expected,
+        "PassThrough must preserve source worker and timestamp"
     );
 
     coord.shutdown().await;
@@ -319,10 +347,10 @@ async fn test_pass_through_with_data() {
 /// All input records should appear exactly once in the combined output.
 #[tokio::test]
 async fn test_exchange_with_data() {
-    let mut coord = TestCoordinator::start(&["node-a", "node-b"], 1).await;
+    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 1).await;
     let topology = make_topology(&["node-a", "node-b"], 1);
 
-    coord
+    let worker_counts = coord
         .setup_and_spawn_dataflow("df-ex-data", &topology, DataflowType::ExchangeRoundTrip)
         .await;
 
@@ -341,27 +369,15 @@ async fn test_exchange_with_data() {
     coord.close_all_inputs("df-ex-data").await;
     coord.wait_for_completion("df-ex-data").await;
 
-    // Collect output from both nodes and merge.
-    let out_a = coord
-        .collect_output("node-a", "df-ex-data", 0, "results")
-        .await;
-    let out_b = coord
-        .collect_output("node-b", "df-ex-data", 0, "results")
-        .await;
-
-    let mut all_output: Vec<(u64, String)> = Vec::new();
-    for (_ts, bytes) in out_a.iter().chain(out_b.iter()) {
-        let batch: Vec<(u64, String)> = bincode::deserialize(bytes).unwrap();
-        all_output.extend(batch);
-    }
-    all_output.sort_by_key(|(k, _)| *k);
-
-    let mut expected = input_data.clone();
-    expected.sort_by_key(|(k, _)| *k);
-
-    assert_eq!(
-        all_output, expected,
-        "ExchangeRoundTrip output should contain all input records"
+    assert_records_match(
+        collect_routed_records(
+            &mut coord,
+            "df-ex-data",
+            &worker_counts,
+            |item: &(u64, String)| item.0,
+        )
+        .await,
+        input_data.into_iter().map(|record| (0, record)).collect(),
     );
 
     coord.shutdown().await;
@@ -373,10 +389,10 @@ async fn test_exchange_with_data() {
 /// that all words are counted correctly across the cluster.
 #[tokio::test]
 async fn test_word_count_with_data() {
-    let mut coord = TestCoordinator::start(&["node-a", "node-b"], 1).await;
+    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 1).await;
     let topology = make_topology(&["node-a", "node-b"], 1);
 
-    coord
+    let worker_counts = coord
         .setup_and_spawn_dataflow("df-wc-data", &topology, DataflowType::DistributedWordCount)
         .await;
 
@@ -397,27 +413,20 @@ async fn test_word_count_with_data() {
     coord.close_all_inputs("df-wc-data").await;
     coord.wait_for_completion("df-wc-data").await;
 
-    // Collect output from both nodes.
-    let out_a = coord
-        .collect_output("node-a", "df-wc-data", 0, "results")
-        .await;
-    let out_b = coord
-        .collect_output("node-b", "df-wc-data", 0, "results")
-        .await;
-
-    let mut all_counts: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
-    for (_ts, bytes) in out_a.iter().chain(out_b.iter()) {
-        let batch: Vec<(String, u64)> = bincode::deserialize(bytes).unwrap();
-        for (word, count) in batch {
-            *all_counts.entry(word).or_default() += count;
-        }
-    }
-
-    // Expected: "hello"=2, "world"=3, "rust"=1
-    assert_eq!(all_counts.get("hello"), Some(&2), "hello count");
-    assert_eq!(all_counts.get("world"), Some(&3), "world count");
-    assert_eq!(all_counts.get("rust"), Some(&1), "rust count");
-    assert_eq!(all_counts.len(), 3, "exactly 3 unique words");
+    assert_records_match(
+        collect_routed_records(
+            &mut coord,
+            "df-wc-data",
+            &worker_counts,
+            |item: &(String, u64)| instancy::hash::stable_hash(&item.0),
+        )
+        .await,
+        vec![
+            (0, ("hello".to_string(), 2)),
+            (0, ("world".to_string(), 3)),
+            (0, ("rust".to_string(), 1)),
+        ],
+    );
 
     coord.shutdown().await;
 }
@@ -429,10 +438,10 @@ async fn test_word_count_with_data() {
 /// This exercises frontier propagation with real data across processes.
 #[tokio::test]
 async fn test_multi_epoch_with_data() {
-    let mut coord = TestCoordinator::start(&["node-a", "node-b"], 1).await;
+    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 1).await;
     let topology = make_topology(&["node-a", "node-b"], 1);
 
-    coord
+    let worker_counts = coord
         .setup_and_spawn_dataflow("df-me-data", &topology, DataflowType::MultiEpochExchange)
         .await;
 
@@ -478,38 +487,16 @@ async fn test_multi_epoch_with_data() {
     coord.close_all_inputs("df-me-data").await;
     coord.wait_for_completion("df-me-data").await;
 
-    // Collect output from both nodes.
-    let out_a = coord
-        .collect_output("node-a", "df-me-data", 0, "results")
-        .await;
-    let out_b = coord
-        .collect_output("node-b", "df-me-data", 0, "results")
-        .await;
-
-    // Aggregate per-epoch sums.
-    let mut epoch_sums: std::collections::HashMap<u64, std::collections::HashMap<u64, i64>> =
-        std::collections::HashMap::new();
-    for (ts, bytes) in out_a.iter().chain(out_b.iter()) {
-        let batch: Vec<(u64, i64)> = bincode::deserialize(bytes).unwrap();
-        let epoch = epoch_sums.entry(*ts).or_default();
-        for (key, val) in batch {
-            *epoch.entry(key).or_default() += val;
-        }
-    }
-
-    // Verify exactly 2 epochs in output.
-    assert_eq!(epoch_sums.len(), 2, "should have exactly 2 epochs");
-
-    // Epoch 0: key 1 = 10+20+5 = 35, key 2 = 30
-    let e0 = &epoch_sums[&0];
-    assert_eq!(e0.len(), 2, "epoch 0 should have exactly 2 keys");
-    assert_eq!(e0[&1], 35, "epoch 0, key 1 sum");
-    assert_eq!(e0[&2], 30, "epoch 0, key 2 sum");
-
-    // Epoch 1: key 2 = 100
-    let e1 = &epoch_sums[&1];
-    assert_eq!(e1.len(), 1, "epoch 1 should have exactly 1 key");
-    assert_eq!(e1[&2], 100, "epoch 1, key 2 sum");
+    assert_records_match(
+        collect_routed_records(
+            &mut coord,
+            "df-me-data",
+            &worker_counts,
+            |item: &(u64, i64)| item.0,
+        )
+        .await,
+        vec![(0, (1, 35)), (0, (2, 30)), (1, (2, 100))],
+    );
 
     coord.shutdown().await;
 }
@@ -522,10 +509,10 @@ async fn test_multi_epoch_with_data() {
 /// in the output with decremented values.
 #[tokio::test]
 async fn test_iterative_filter_with_data() {
-    let mut coord = TestCoordinator::start(&["node-a", "node-b"], 1).await;
+    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 1).await;
     let topology = make_topology(&["node-a", "node-b"], 1);
 
-    coord
+    let worker_counts = coord
         .setup_and_spawn_dataflow("df-if-data", &topology, DataflowType::IterativeFilter)
         .await;
 
@@ -548,34 +535,16 @@ async fn test_iterative_filter_with_data() {
     coord.close_all_inputs("df-if-data").await;
     coord.wait_for_completion("df-if-data").await;
 
-    // Collect from both nodes.
-    let out_a = coord
-        .collect_output("node-a", "df-if-data", 0, "results")
-        .await;
-    let out_b = coord
-        .collect_output("node-b", "df-if-data", 0, "results")
-        .await;
-
-    let mut all_output: Vec<(u64, i64)> = Vec::new();
-    for (_ts, bytes) in out_a.iter().chain(out_b.iter()) {
-        let batch: Vec<(u64, i64)> = bincode::deserialize(bytes).unwrap();
-        all_output.extend(batch);
-    }
-    all_output.sort_by_key(|(k, _)| *k);
-
-    // All 3 keys should appear in output.
-    assert_eq!(all_output.len(), 3, "all 3 items should exit the loop");
-
-    // Each item's output value should be ≤ 1 (the exit condition).
-    for (key, val) in &all_output {
-        assert!(*val <= 1, "key {key} should have val ≤ 1, got {val}");
-    }
-
-    // Verify all keys present.
-    let keys: Vec<u64> = all_output.iter().map(|(k, _)| *k).collect();
-    assert!(keys.contains(&1), "key 1 should be in output");
-    assert!(keys.contains(&2), "key 2 should be in output");
-    assert!(keys.contains(&3), "key 3 should be in output");
+    assert_records_match(
+        collect_routed_records(
+            &mut coord,
+            "df-if-data",
+            &worker_counts,
+            |item: &(u64, i64)| item.0,
+        )
+        .await,
+        vec![(0, (1, 0)), (0, (2, 1)), (0, (3, 1))],
+    );
 
     coord.shutdown().await;
 }
@@ -587,10 +556,10 @@ async fn test_iterative_filter_with_data() {
 /// the u64 key, producing (key, left_value, right_value) tuples.
 #[tokio::test]
 async fn test_distributed_join_with_data() {
-    let mut coord = TestCoordinator::start(&["node-a", "node-b"], 1).await;
+    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 1).await;
     let topology = make_topology(&["node-a", "node-b"], 1);
 
-    coord
+    let worker_counts = coord
         .setup_and_spawn_dataflow("df-join-data", &topology, DataflowType::DistributedJoin)
         .await;
 
@@ -625,26 +594,19 @@ async fn test_distributed_join_with_data() {
     coord.close_all_inputs("df-join-data").await;
     coord.wait_for_completion("df-join-data").await;
 
-    // Collect output from both nodes.
-    let out_a = coord
-        .collect_output("node-a", "df-join-data", 0, "results")
-        .await;
-    let out_b = coord
-        .collect_output("node-b", "df-join-data", 0, "results")
-        .await;
-
-    let mut all_output: Vec<(u64, String, i64)> = Vec::new();
-    for (_ts, bytes) in out_a.iter().chain(out_b.iter()) {
-        let batch: Vec<(u64, String, i64)> = bincode::deserialize(bytes).unwrap();
-        all_output.extend(batch);
-    }
-    all_output.sort_by_key(|(k, _, _)| *k);
-
-    // Expected joins: (1, "alice", 100), (2, "bob", 200)
-    // Key 3 has no right match, key 4 has no left match — neither should appear.
-    assert_eq!(all_output.len(), 2, "should have exactly 2 joined records");
-    assert_eq!(all_output[0], (1, "alice".into(), 100));
-    assert_eq!(all_output[1], (2, "bob".into(), 200));
+    assert_records_match(
+        collect_routed_records(
+            &mut coord,
+            "df-join-data",
+            &worker_counts,
+            |item: &(u64, String, i64)| item.0,
+        )
+        .await,
+        vec![
+            (0, (1, "alice".to_string(), 100)),
+            (0, (2, "bob".to_string(), 200)),
+        ],
+    );
 
     coord.shutdown().await;
 }
@@ -656,10 +618,10 @@ async fn test_distributed_join_with_data() {
 /// to verify the binary join operator doesn't emit duplicates.
 #[tokio::test]
 async fn test_distributed_join_cross_node() {
-    let mut coord = TestCoordinator::start(&["node-a", "node-b"], 1).await;
+    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 1).await;
     let topology = make_topology(&["node-a", "node-b"], 1);
 
-    coord
+    let worker_counts = coord
         .setup_and_spawn_dataflow("df-join-cross", &topology, DataflowType::DistributedJoin)
         .await;
 
@@ -700,27 +662,57 @@ async fn test_distributed_join_cross_node() {
         )
         .await;
 
+    // Repeated identical records require Cartesian-product multiplicities,
+    // including pairs whose matching side arrived in an earlier batch.
+    for (node_id, port_name, payload) in [
+        (
+            "node-a",
+            "left",
+            bincode::serialize(&vec![(1u64, "alice".to_string()), (1, "alice".to_string())])
+                .unwrap(),
+        ),
+        (
+            "node-b",
+            "right",
+            bincode::serialize(&vec![(1u64, 10i64), (1, 11)]).unwrap(),
+        ),
+        (
+            "node-b",
+            "left",
+            bincode::serialize(&vec![(1u64, "late".to_string())]).unwrap(),
+        ),
+        (
+            "node-a",
+            "right",
+            bincode::serialize(&vec![(1u64, 12i64)]).unwrap(),
+        ),
+    ] {
+        coord
+            .feed_data(node_id, "df-join-cross", 0, port_name, 0, payload)
+            .await;
+    }
+
     coord.close_all_inputs("df-join-cross").await;
     coord.wait_for_completion("df-join-cross").await;
 
-    let out_a = coord
-        .collect_output("node-a", "df-join-cross", 0, "results")
-        .await;
-    let out_b = coord
-        .collect_output("node-b", "df-join-cross", 0, "results")
-        .await;
-
-    let mut all_output: Vec<(u64, String, i64)> = Vec::new();
-    for (_ts, bytes) in out_a.iter().chain(out_b.iter()) {
-        let batch: Vec<(u64, String, i64)> = bincode::deserialize(bytes).unwrap();
-        all_output.extend(batch);
-    }
-    all_output.sort_by_key(|(k, _, _)| *k);
-
-    // Expected: (1, "alice", 10), (2, "bob", 20). Key 3 has no left match.
-    assert_eq!(all_output.len(), 2, "should have exactly 2 joined records");
-    assert_eq!(all_output[0], (1, "alice".into(), 10));
-    assert_eq!(all_output[1], (2, "bob".into(), 20));
+    assert_records_match(
+        collect_routed_records(
+            &mut coord,
+            "df-join-cross",
+            &worker_counts,
+            |item: &(u64, String, i64)| item.0,
+        )
+        .await,
+        {
+            let mut expected = vec![(0, (2, "bob".to_string(), 20))];
+            for name in ["alice", "alice", "alice", "late"] {
+                for value in [10, 10, 11, 12] {
+                    expected.push((0, (1, name.to_string(), value)));
+                }
+            }
+            expected
+        },
+    );
 
     coord.shutdown().await;
 }

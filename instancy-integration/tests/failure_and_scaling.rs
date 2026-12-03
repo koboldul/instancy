@@ -3,11 +3,18 @@
 //! These tests exercise node crashes, cancellation recovery, concurrent dataflows,
 //! and larger worker topologies using real `instancy-test-node` processes.
 
-use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 
 use instancy_integration::coordinator::TestCoordinator;
 use instancy_integration::protocol::*;
-use serde::de::DeserializeOwned;
+use instancy_integration::test_helpers::{
+    assert_peer_transport_failure, assert_records_match, assert_records_subset,
+    collect_routed_records, collect_worker_records,
+};
+
+fn node_binary() -> &'static Path {
+    Path::new(env!("CARGO_BIN_EXE_instancy-test-node"))
+}
 
 fn make_topology(node_ids: &[&str], workers_per_node: usize) -> SerializableTopology {
     SerializableTopology {
@@ -21,36 +28,10 @@ fn make_topology(node_ids: &[&str], workers_per_node: usize) -> SerializableTopo
     }
 }
 
-fn sorted_node_ids(worker_counts: &HashMap<String, usize>) -> Vec<String> {
-    let mut node_ids: Vec<_> = worker_counts.keys().cloned().collect();
-    node_ids.sort();
-    node_ids
-}
-
-async fn collect_all_records<T: DeserializeOwned>(
-    coord: &mut TestCoordinator,
-    dataflow_id: &str,
-    worker_counts: &HashMap<String, usize>,
-) -> Vec<(u64, T)> {
-    let mut all_records = Vec::new();
-    for node_id in sorted_node_ids(worker_counts) {
-        for worker_idx in 0..worker_counts[&node_id] {
-            let output = coord
-                .collect_output(&node_id, dataflow_id, worker_idx, "results")
-                .await;
-            for (ts, bytes) in output {
-                let batch: Vec<T> = bincode::deserialize(&bytes).unwrap();
-                all_records.extend(batch.into_iter().map(|item| (ts, item)));
-            }
-        }
-    }
-    all_records
-}
-
 /// Simulates a node crashing after data has been fed into a multi-node exchange dataflow.
 #[tokio::test]
 async fn test_node_crash_mid_dataflow() {
-    let mut coord = TestCoordinator::start(&["node-a", "node-b", "node-c"], 1).await;
+    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b", "node-c"], 1).await;
     let topology = make_topology(&["node-a", "node-b", "node-c"], 1);
 
     coord
@@ -99,24 +80,20 @@ async fn test_node_crash_mid_dataflow() {
     coord.kill_node("node-c").await;
     coord.close_all_inputs("df-node-crash-mid").await;
 
-    // After killing a node, the remaining nodes may or may not succeed depending
-    // on whether data exchange with the killed node was already complete.
-    // The key property is: the coordinator does not panic or hang.
-    let result = coord
+    // Inputs remained open when the peer died: the dedicated execution was active.
+    let error = coord
         .wait_for_completion_tolerant("df-node-crash-mid")
-        .await;
-    assert!(
-        result.is_ok(),
-        "tolerant completion wait should not return Err after a node crash: {result:?}"
-    );
+        .await
+        .expect_err("a dedicated cluster execution must fail when an active peer dies");
+    assert_peer_transport_failure(&error, &["node-a", "node-b"], "node-c");
 
     coord.shutdown().await;
 }
 
-/// Simulates a node crashing before any input is fed, ensuring the remaining node can still be cleaned up.
+/// A lost active peer fails even a cluster dataflow with no exchange records.
 #[tokio::test]
 async fn test_node_crash_before_data() {
-    let mut coord = TestCoordinator::start(&["node-a", "node-b"], 1).await;
+    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 1).await;
     let topology = make_topology(&["node-a", "node-b"], 1);
 
     coord
@@ -129,31 +106,14 @@ async fn test_node_crash_before_data() {
 
     coord.kill_node("node-b").await;
     coord.close_all_inputs("df-node-crash-before-data").await;
-    let response = tokio::time::timeout(
+    let error = tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        coord.send_command(
-            "node-a",
-            instancy_integration::protocol::NodeCommand::WaitForCompletion {
-                dataflow_id: "df-node-crash-before-data".into(),
-            },
-        ),
+        coord.wait_for_completion_tolerant("df-node-crash-before-data"),
     )
     .await
-    .expect("surviving node must report peer failure without hanging");
-    match response {
-        instancy_integration::protocol::NodeResponse::DataflowCompleted {
-            success, error, ..
-        } => {
-            assert!(!success, "unclean peer loss must fail the active dataflow");
-            assert!(
-                error
-                    .as_deref()
-                    .is_some_and(|error| error.contains("node-b")),
-                "completion must identify the failed peer: {error:?}"
-            );
-        }
-        other => panic!("expected terminal peer-failure response, got {other:?}"),
-    }
+    .expect("surviving node must report peer failure without hanging")
+    .expect_err("dedicated peer loss must fail even a no-exchange cluster execution");
+    assert_peer_transport_failure(&error, &["node-a"], "node-b");
 
     coord.shutdown().await;
 }
@@ -161,10 +121,10 @@ async fn test_node_crash_before_data() {
 /// Verifies that cancelling one dataflow does not prevent a second dataflow from running on the same nodes.
 #[tokio::test]
 async fn test_cancellation_then_new_dataflow() {
-    let mut coord = TestCoordinator::start(&["node-a", "node-b"], 1).await;
+    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 1).await;
     let topology = make_topology(&["node-a", "node-b"], 1);
 
-    coord
+    let cancel_workers = coord
         .setup_and_spawn_dataflow(
             "df-cancel-first",
             &topology,
@@ -203,6 +163,20 @@ async fn test_cancellation_then_new_dataflow() {
         !first_success,
         "cancelled dataflow should not report success"
     );
+    assert_records_subset(
+        collect_routed_records(
+            &mut coord,
+            "df-cancel-first",
+            &cancel_workers,
+            |item: &(u64, String)| item.0,
+        )
+        .await,
+        cancel_batch_a
+            .into_iter()
+            .chain(cancel_batch_b)
+            .map(|record| (0, record))
+            .collect(),
+    );
 
     let worker_counts = coord
         .setup_and_spawn_dataflow(
@@ -238,19 +212,20 @@ async fn test_cancellation_then_new_dataflow() {
     coord.close_all_inputs("df-after-cancel").await;
     coord.wait_for_completion("df-after-cancel").await;
 
-    let mut actual: BTreeMap<String, u64> = BTreeMap::new();
-    for (_, (word, count)) in
-        collect_all_records::<(String, u64)>(&mut coord, "df-after-cancel", &worker_counts).await
-    {
-        *actual.entry(word).or_default() += count;
-    }
-
-    let expected = BTreeMap::from([
-        (String::from("apple"), 2u64),
-        (String::from("banana"), 3u64),
-        (String::from("carrot"), 1u64),
-    ]);
-    assert_eq!(actual, expected);
+    assert_records_match(
+        collect_routed_records(
+            &mut coord,
+            "df-after-cancel",
+            &worker_counts,
+            |item: &(String, u64)| instancy::hash::stable_hash(&item.0),
+        )
+        .await,
+        vec![
+            (0, (String::from("apple"), 2u64)),
+            (0, (String::from("banana"), 3u64)),
+            (0, (String::from("carrot"), 1u64)),
+        ],
+    );
 
     coord.shutdown().await;
 }
@@ -258,7 +233,7 @@ async fn test_cancellation_then_new_dataflow() {
 /// Reuses the same two-node cluster across several different dataflow types.
 #[tokio::test]
 async fn test_sequential_different_types() {
-    let mut coord = TestCoordinator::start(&["node-a", "node-b"], 1).await;
+    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 1).await;
     let topology = make_topology(&["node-a", "node-b"], 1);
 
     let pass_workers = coord
@@ -289,16 +264,17 @@ async fn test_sequential_different_types() {
     coord.close_all_inputs("df-seq-pass").await;
     coord.wait_for_completion("df-seq-pass").await;
 
-    let mut pass_actual: Vec<Vec<u8>> =
-        collect_all_records::<Vec<u8>>(&mut coord, "df-seq-pass", &pass_workers)
-            .await
-            .into_iter()
-            .map(|(_, item)| item)
-            .collect();
+    let mut pass_actual =
+        collect_worker_records::<Vec<u8>>(&mut coord, "df-seq-pass", &pass_workers).await;
     pass_actual.sort();
-    let mut pass_expected = vec![b"alpha".to_vec(), b"beta".to_vec(), b"gamma".to_vec()];
-    pass_expected.sort();
-    assert_eq!(pass_actual, pass_expected);
+    assert_eq!(
+        pass_actual,
+        vec![
+            ("node-a".to_string(), 0, 0, b"alpha".to_vec()),
+            ("node-a".to_string(), 0, 0, b"beta".to_vec()),
+            ("node-b".to_string(), 0, 0, b"gamma".to_vec()),
+        ]
+    );
 
     let exchange_workers = coord
         .setup_and_spawn_dataflow(
@@ -332,17 +308,21 @@ async fn test_sequential_different_types() {
     coord.close_all_inputs("df-seq-exchange").await;
     coord.wait_for_completion("df-seq-exchange").await;
 
-    let mut exchange_actual: Vec<(u64, String)> =
-        collect_all_records(&mut coord, "df-seq-exchange", &exchange_workers)
-            .await
-            .into_iter()
-            .map(|(_, item)| item)
-            .collect();
-    exchange_actual.sort_by_key(|(key, _)| *key);
     let mut exchange_expected = exchange_a;
     exchange_expected.extend(exchange_b);
-    exchange_expected.sort_by_key(|(key, _)| *key);
-    assert_eq!(exchange_actual, exchange_expected);
+    assert_records_match(
+        collect_routed_records(
+            &mut coord,
+            "df-seq-exchange",
+            &exchange_workers,
+            |item: &(u64, String)| item.0,
+        )
+        .await,
+        exchange_expected
+            .into_iter()
+            .map(|record| (0, record))
+            .collect(),
+    );
 
     let multi_epoch_workers = coord
         .setup_and_spawn_dataflow(
@@ -375,22 +355,16 @@ async fn test_sequential_different_types() {
     coord.close_all_inputs("df-seq-multi-epoch").await;
     coord.wait_for_completion("df-seq-multi-epoch").await;
 
-    let mut multi_epoch_actual: BTreeMap<u64, BTreeMap<u64, i64>> = BTreeMap::new();
-    for (ts, (key, value)) in
-        collect_all_records::<(u64, i64)>(&mut coord, "df-seq-multi-epoch", &multi_epoch_workers)
-            .await
-    {
-        *multi_epoch_actual
-            .entry(ts)
-            .or_default()
-            .entry(key)
-            .or_default() += value;
-    }
-    let multi_epoch_expected = BTreeMap::from([
-        (0u64, BTreeMap::from([(1u64, 15i64), (2u64, 20i64)])),
-        (1u64, BTreeMap::from([(1u64, 3i64), (2u64, 11i64)])),
-    ]);
-    assert_eq!(multi_epoch_actual, multi_epoch_expected);
+    assert_records_match(
+        collect_routed_records(
+            &mut coord,
+            "df-seq-multi-epoch",
+            &multi_epoch_workers,
+            |item: &(u64, i64)| item.0,
+        )
+        .await,
+        vec![(0, (1, 15)), (0, (2, 20)), (1, (1, 3)), (1, (2, 11))],
+    );
 
     let filter_workers = coord
         .setup_and_spawn_dataflow(
@@ -424,16 +398,10 @@ async fn test_sequential_different_types() {
     coord.close_all_inputs("df-seq-filter").await;
     coord.wait_for_completion("df-seq-filter").await;
 
-    let filter_actual: Vec<i64> = collect_all_records(&mut coord, "df-seq-filter", &filter_workers)
-        .await
-        .into_iter()
-        .map(|(_, item)| item)
-        .collect();
-    assert!(
-        !filter_actual.is_empty(),
-        "filter aggregate should emit a result"
+    assert_records_match(
+        collect_routed_records(&mut coord, "df-seq-filter", &filter_workers, |_: &i64| 0).await,
+        vec![(0, 43)],
     );
-    assert_eq!(filter_actual.iter().sum::<i64>(), 43);
 
     coord.shutdown().await;
 }
@@ -441,7 +409,7 @@ async fn test_sequential_different_types() {
 /// Verifies explicit staged fan-out parallelism on a three-node, multi-worker cluster.
 #[tokio::test]
 async fn test_staged_parallelism_3_nodes() {
-    let mut coord = TestCoordinator::start(&["node-a", "node-b", "node-c"], 2).await;
+    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b", "node-c"], 2).await;
     let topology = make_topology(&["node-a", "node-b", "node-c"], 2);
 
     let worker_counts = coord
@@ -481,22 +449,17 @@ async fn test_staged_parallelism_3_nodes() {
     coord.close_all_inputs("df-staged-3-nodes").await;
     coord.wait_for_completion("df-staged-3-nodes").await;
 
-    let mut actual: Vec<i64> = collect_all_records(&mut coord, "df-staged-3-nodes", &worker_counts)
-        .await
-        .into_iter()
-        .map(|(_, item)| item)
-        .collect();
-    actual.sort();
-    expected.sort();
-
-    assert_eq!(actual, expected);
+    assert_records_match(
+        collect_routed_records(&mut coord, "df-staged-3-nodes", &worker_counts, |_: &i64| 0).await,
+        expected.into_iter().map(|record| (0, record)).collect(),
+    );
     coord.shutdown().await;
 }
 
 /// Runs two dataflows concurrently on the same nodes and verifies their outputs stay isolated.
 #[tokio::test]
 async fn test_concurrent_dataflows_shared_nodes() {
-    let mut coord = TestCoordinator::start(&["node-a", "node-b"], 1).await;
+    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 1).await;
     let topology = make_topology(&["node-a", "node-b"], 1);
 
     let workers_a = coord
@@ -534,23 +497,19 @@ async fn test_concurrent_dataflows_shared_nodes() {
     coord.wait_for_completion("df-a").await;
     coord.wait_for_completion("df-b").await;
 
-    let mut actual_a: Vec<Vec<u8>> = collect_all_records(&mut coord, "df-a", &workers_a)
-        .await
-        .into_iter()
-        .map(|(_, item)| item)
-        .collect();
-    let mut actual_b: Vec<Vec<u8>> = collect_all_records(&mut coord, "df-b", &workers_b)
-        .await
-        .into_iter()
-        .map(|(_, item)| item)
-        .collect();
+    let mut actual_a = collect_worker_records::<Vec<u8>>(&mut coord, "df-a", &workers_a).await;
+    let mut actual_b = collect_worker_records::<Vec<u8>>(&mut coord, "df-b", &workers_b).await;
     actual_a.sort();
     actual_b.sort();
 
-    let mut expected_a = vec![b"alpha".to_vec(), b"beta".to_vec()];
-    let mut expected_b = vec![b"gamma".to_vec(), b"delta".to_vec()];
-    expected_a.sort();
-    expected_b.sort();
+    let expected_a = vec![
+        ("node-a".to_string(), 0, 0, b"alpha".to_vec()),
+        ("node-b".to_string(), 0, 0, b"beta".to_vec()),
+    ];
+    let expected_b = vec![
+        ("node-a".to_string(), 0, 0, b"gamma".to_vec()),
+        ("node-b".to_string(), 0, 0, b"delta".to_vec()),
+    ];
 
     assert_eq!(actual_a, expected_a);
     assert_eq!(actual_b, expected_b);
@@ -561,7 +520,7 @@ async fn test_concurrent_dataflows_shared_nodes() {
 /// Verifies that skipped epochs do not produce spurious output in a multi-epoch dataflow.
 #[tokio::test]
 async fn test_empty_epoch_handling() {
-    let mut coord = TestCoordinator::start(&["node-a", "node-b"], 1).await;
+    let mut coord = TestCoordinator::start(node_binary(), &["node-a", "node-b"], 1).await;
     let topology = make_topology(&["node-a", "node-b"], 1);
 
     let worker_counts = coord
@@ -597,20 +556,16 @@ async fn test_empty_epoch_handling() {
     coord.close_all_inputs("df-empty-epochs").await;
     coord.wait_for_completion("df-empty-epochs").await;
 
-    let mut actual: BTreeMap<u64, BTreeMap<u64, i64>> = BTreeMap::new();
-    for (ts, (key, value)) in
-        collect_all_records::<(u64, i64)>(&mut coord, "df-empty-epochs", &worker_counts).await
-    {
-        *actual.entry(ts).or_default().entry(key).or_default() += value;
-    }
-
-    let expected = BTreeMap::from([
-        (0u64, BTreeMap::from([(1u64, 15i64)])),
-        (2u64, BTreeMap::from([(2u64, 21i64)])),
-        (4u64, BTreeMap::from([(3u64, 15i64)])),
-    ]);
-    assert_eq!(actual, expected);
-    assert_eq!(actual.keys().copied().collect::<Vec<_>>(), vec![0, 2, 4]);
+    assert_records_match(
+        collect_routed_records(
+            &mut coord,
+            "df-empty-epochs",
+            &worker_counts,
+            |item: &(u64, i64)| item.0,
+        )
+        .await,
+        vec![(0, (1, 15)), (2, (2, 21)), (4, (3, 15))],
+    );
 
     coord.shutdown().await;
 }
@@ -618,7 +573,7 @@ async fn test_empty_epoch_handling() {
 /// Ensures exchange-based dataflows still work in the degenerate single-node cluster case.
 #[tokio::test]
 async fn test_single_node_cluster() {
-    let mut coord = TestCoordinator::start(&["node-a"], 1).await;
+    let mut coord = TestCoordinator::start(node_binary(), &["node-a"], 1).await;
     let topology = make_topology(&["node-a"], 1);
 
     let worker_counts = coord
@@ -644,17 +599,16 @@ async fn test_single_node_cluster() {
     coord.close_all_inputs("df-single-node").await;
     coord.wait_for_completion("df-single-node").await;
 
-    let mut actual: Vec<(u64, String)> =
-        collect_all_records(&mut coord, "df-single-node", &worker_counts)
-            .await
-            .into_iter()
-            .map(|(_, item)| item)
-            .collect();
-    actual.sort_by_key(|(key, _)| *key);
-
-    let mut expected = input_data;
-    expected.sort_by_key(|(key, _)| *key);
-    assert_eq!(actual, expected);
+    assert_records_match(
+        collect_routed_records(
+            &mut coord,
+            "df-single-node",
+            &worker_counts,
+            |item: &(u64, String)| item.0,
+        )
+        .await,
+        input_data.into_iter().map(|record| (0, record)).collect(),
+    );
 
     coord.shutdown().await;
 }

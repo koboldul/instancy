@@ -60,9 +60,51 @@ struct ActiveDataflow {
     /// Input senders, keyed by (worker_local_index, port_name).
     input_senders: HashMap<(usize, String), Box<dyn std::any::Any + Send>>,
     /// Output collectors, keyed by (worker_local_index, port_name).
-    output_collectors: HashMap<(usize, String), Box<dyn std::any::Any + Send>>,
+    output_collectors: HashMap<(usize, String), OutputCollector>,
     /// What type of dataflow this is (needed for type-aware I/O).
     dataflow_type: DataflowType,
+}
+
+type OutputBatches = Vec<(u64, Vec<u8>)>;
+
+struct OutputCollector {
+    batches: Arc<std::sync::Mutex<OutputBatches>>,
+    task: Option<tokio::task::JoinHandle<std::result::Result<(), String>>>,
+}
+
+impl OutputCollector {
+    fn start<D: serde::Serialize + Send + 'static>(
+        receiver: instancy::dataflow::channel_operators::OutputReceiver<u64, D>,
+    ) -> Self {
+        let batches = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let collected = Arc::clone(&batches);
+        let task = tokio::task::spawn_blocking(move || {
+            while let Some(event) = receiver.recv() {
+                if let instancy::dataflow::OutputEvent::Data { time, data } = event {
+                    let bytes =
+                        bincode::serialize(&data).map_err(|e| format!("serialize output: {e}"))?;
+                    collected.lock().unwrap().push((time, bytes));
+                }
+            }
+            Ok(())
+        });
+        Self {
+            batches,
+            task: Some(task),
+        }
+    }
+
+    fn take(&self) -> OutputBatches {
+        std::mem::take(&mut *self.batches.lock().unwrap())
+    }
+
+    async fn finish(&mut self) -> std::result::Result<(), String> {
+        if let Some(task) = self.task.take() {
+            task.await
+                .map_err(|e| format!("output collector panicked: {e}"))??;
+        }
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -273,7 +315,7 @@ impl DataflowAgent {
                 }
                 Err(_) => {
                     return NodeResponse::Error {
-                        message: format!("timeout accepting peer connections"),
+                        message: "timeout accepting peer connections".into(),
                     }
                 }
             }
@@ -423,8 +465,7 @@ impl DataflowAgent {
                 let (input_names, output_name) = dataflows::port_names(&dataflow_type);
                 let mut input_senders: HashMap<(usize, String), Box<dyn std::any::Any + Send>> =
                     HashMap::new();
-                let mut output_collectors: HashMap<(usize, String), Box<dyn std::any::Any + Send>> =
-                    HashMap::new();
+                let mut output_collectors = HashMap::new();
 
                 for local_idx in 0..num_local {
                     // Extract inputs based on DataflowType's concrete type.
@@ -435,8 +476,14 @@ impl DataflowAgent {
                             local_idx,
                             port,
                         );
-                        if let Some(s) = sender {
-                            input_senders.insert((local_idx, port.clone()), s);
+                        match sender {
+                            Ok(s) => {
+                                input_senders.insert((local_idx, port.clone()), s);
+                            }
+                            Err(message) => {
+                                cluster_handle.cancel();
+                                return NodeResponse::Error { message };
+                            }
                         }
                     }
                     // Extract output.
@@ -446,8 +493,14 @@ impl DataflowAgent {
                         local_idx,
                         &output_name,
                     );
-                    if let Some(r) = receiver {
-                        output_collectors.insert((local_idx, output_name.clone()), r);
+                    match receiver {
+                        Ok(r) => {
+                            output_collectors.insert((local_idx, output_name.clone()), r);
+                        }
+                        Err(message) => {
+                            cluster_handle.cancel();
+                            return NodeResponse::Error { message };
+                        }
                     }
                 }
 
@@ -555,10 +608,13 @@ impl DataflowAgent {
         };
         let mut guard = active.lock().await;
         let key = (worker_idx, port_name.clone());
-        let dataflow_type = guard.dataflow_type.clone();
-        match collect_output_typed(&dataflow_type, &mut guard.output_collectors, &key) {
-            Ok(data) => NodeResponse::OutputData { data },
-            Err(e) => NodeResponse::Error { message: e },
+        match guard.output_collectors.get_mut(&key) {
+            Some(collector) => NodeResponse::OutputData {
+                data: collector.take(),
+            },
+            None => NodeResponse::Error {
+                message: format!("no output collector for worker {} port '{}'", key.0, key.1),
+            },
         }
     }
 
@@ -598,6 +654,12 @@ impl DataflowAgent {
             Some(handle) => {
                 // join_blocking() blocks the current thread, so use spawn_blocking.
                 let result = tokio::task::spawn_blocking(move || handle.join_blocking()).await;
+                let mut guard = active.lock().await;
+                for collector in guard.output_collectors.values_mut() {
+                    if let Err(message) = collector.finish().await {
+                        return NodeResponse::Error { message };
+                    }
+                }
                 match result {
                     Ok(Ok(())) => NodeResponse::DataflowCompleted {
                         dataflow_id,
@@ -635,23 +697,19 @@ fn extract_input_sender(
     handle: &mut instancy::runtime::ClusterSpawnedDataflow<u64>,
     local_idx: usize,
     port: &str,
-) -> Option<Box<dyn std::any::Any + Send>> {
-    match dataflow_type {
+) -> std::result::Result<Box<dyn std::any::Any + Send>, String> {
+    let result = match dataflow_type {
         DataflowType::PassThrough => handle
             .take_input::<Vec<u8>>(local_idx, port)
-            .ok()
             .map(|s| Box::new(s) as Box<dyn std::any::Any + Send>),
         DataflowType::ExchangeRoundTrip => handle
             .take_input::<(u64, String)>(local_idx, port)
-            .ok()
             .map(|s| Box::new(s) as Box<dyn std::any::Any + Send>),
         DataflowType::MultiEpochExchange | DataflowType::IterativeFilter => handle
             .take_input::<(u64, i64)>(local_idx, port)
-            .ok()
             .map(|s| Box::new(s) as Box<dyn std::any::Any + Send>),
         DataflowType::DistributedWordCount => handle
             .take_input::<String>(local_idx, port)
-            .ok()
             .map(|s| Box::new(s) as Box<dyn std::any::Any + Send>),
         DataflowType::StagedFanOutFanIn { .. }
         | DataflowType::FilterAggregate { .. }
@@ -659,22 +717,20 @@ fn extract_input_sender(
         | DataflowType::DelayedAggregation { .. }
         | DataflowType::IterativeExchange { .. } => handle
             .take_input::<i64>(local_idx, port)
-            .ok()
             .map(|s| Box::new(s) as Box<dyn std::any::Any + Send>),
         DataflowType::DistributedJoin => {
             if port == "left" {
                 handle
                     .take_input::<(u64, String)>(local_idx, port)
-                    .ok()
                     .map(|s| Box::new(s) as Box<dyn std::any::Any + Send>)
             } else {
                 handle
                     .take_input::<(u64, i64)>(local_idx, port)
-                    .ok()
                     .map(|s| Box::new(s) as Box<dyn std::any::Any + Send>)
             }
         }
-    }
+    };
+    result.map_err(|e| format!("extract input worker {local_idx} port '{port}': {e}"))
 }
 
 /// Extract an output receiver from a cluster handle based on the dataflow type.
@@ -684,37 +740,32 @@ fn extract_output_receiver(
     handle: &mut instancy::runtime::ClusterSpawnedDataflow<u64>,
     local_idx: usize,
     port: &str,
-) -> Option<Box<dyn std::any::Any + Send>> {
-    match dataflow_type {
+) -> std::result::Result<OutputCollector, String> {
+    let result = match dataflow_type {
         DataflowType::PassThrough => handle
             .take_output::<Vec<u8>>(local_idx, port)
-            .ok()
-            .map(|r| Box::new(r) as Box<dyn std::any::Any + Send>),
+            .map(OutputCollector::start),
         DataflowType::ExchangeRoundTrip => handle
             .take_output::<(u64, String)>(local_idx, port)
-            .ok()
-            .map(|r| Box::new(r) as Box<dyn std::any::Any + Send>),
+            .map(OutputCollector::start),
         DataflowType::MultiEpochExchange | DataflowType::IterativeFilter => handle
             .take_output::<(u64, i64)>(local_idx, port)
-            .ok()
-            .map(|r| Box::new(r) as Box<dyn std::any::Any + Send>),
+            .map(OutputCollector::start),
         DataflowType::DistributedWordCount => handle
             .take_output::<(String, u64)>(local_idx, port)
-            .ok()
-            .map(|r| Box::new(r) as Box<dyn std::any::Any + Send>),
+            .map(OutputCollector::start),
         DataflowType::StagedFanOutFanIn { .. }
         | DataflowType::FilterAggregate { .. }
         | DataflowType::BranchMerge
         | DataflowType::DelayedAggregation { .. }
         | DataflowType::IterativeExchange { .. } => handle
             .take_output::<i64>(local_idx, port)
-            .ok()
-            .map(|r| Box::new(r) as Box<dyn std::any::Any + Send>),
+            .map(OutputCollector::start),
         DataflowType::DistributedJoin => handle
             .take_output::<(u64, String, i64)>(local_idx, port)
-            .ok()
-            .map(|r| Box::new(r) as Box<dyn std::any::Any + Send>),
-    }
+            .map(OutputCollector::start),
+    };
+    result.map_err(|e| format!("extract output worker {local_idx} port '{port}': {e}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -805,98 +856,6 @@ fn feed_data_typed(
             }
         }
     }
-}
-
-/// Collect output from a type-erased OutputReceiver using dataflow_type.
-///
-/// Drains all available output (non-blocking) and returns `(timestamp, bincode_bytes)` pairs.
-fn collect_output_typed(
-    dataflow_type: &DataflowType,
-    collectors: &mut HashMap<(usize, String), Box<dyn std::any::Any + Send>>,
-    key: &(usize, String),
-) -> std::result::Result<Vec<(u64, Vec<u8>)>, String> {
-    let collector = collectors
-        .get(key)
-        .ok_or_else(|| format!("no output collector for worker {} port '{}'", key.0, key.1))?;
-
-    match dataflow_type {
-        DataflowType::PassThrough => {
-            let r = collector
-                .downcast_ref::<instancy::dataflow::channel_operators::OutputReceiver<u64, Vec<u8>>>()
-                .ok_or("downcast failed for PassThrough output")?;
-            drain_output(r)
-        }
-        DataflowType::ExchangeRoundTrip => {
-            let r = collector
-                .downcast_ref::<instancy::dataflow::channel_operators::OutputReceiver<u64, (u64, String)>>()
-                .ok_or("downcast failed for ExchangeRoundTrip output")?;
-            drain_output(r)
-        }
-        DataflowType::MultiEpochExchange => {
-            let r = collector
-                .downcast_ref::<instancy::dataflow::channel_operators::OutputReceiver<u64, (u64, i64)>>()
-                .ok_or("downcast failed for MultiEpochExchange output")?;
-            drain_output(r)
-        }
-        DataflowType::DistributedWordCount => {
-            let r = collector
-                .downcast_ref::<instancy::dataflow::channel_operators::OutputReceiver<u64, (String, u64)>>()
-                .ok_or("downcast failed for DistributedWordCount output")?;
-            drain_output(r)
-        }
-        DataflowType::IterativeFilter => {
-            let r = collector
-                .downcast_ref::<instancy::dataflow::channel_operators::OutputReceiver<u64, (u64, i64)>>()
-                .ok_or("downcast failed for IterativeFilter output")?;
-            drain_output(r)
-        }
-        DataflowType::StagedFanOutFanIn { .. }
-        | DataflowType::FilterAggregate { .. }
-        | DataflowType::BranchMerge
-        | DataflowType::DelayedAggregation { .. }
-        | DataflowType::IterativeExchange { .. } => {
-            let r = collector
-                .downcast_ref::<instancy::dataflow::channel_operators::OutputReceiver<u64, i64>>()
-                .ok_or("downcast failed for scalar-i64 output")?;
-            drain_output(r)
-        }
-        DataflowType::DistributedJoin => {
-            let r = collector
-                .downcast_ref::<instancy::dataflow::channel_operators::OutputReceiver<u64, (u64, String, i64)>>()
-                .ok_or("downcast failed for DistributedJoin output")?;
-            drain_output(r)
-        }
-    }
-}
-
-/// Drain all available output events from a receiver, returning bincode-serialized batches.
-///
-/// Uses `try_recv()` (non-blocking). This is safe when called after `wait_for_completion`
-/// because `join_blocking()` ensures all worker threads have finished and flushed their
-/// output to the std::sync::mpsc channel. All buffered messages are visible to `try_recv`.
-///
-/// **Backpressure note**: The output channel is bounded (256 events). If a dataflow produces
-/// more output than fits in the buffer, `wait_for_completion` must NOT be called before
-/// draining — the dataflow will block on backpressure and never complete. For large outputs,
-/// drain concurrently with execution or increase channel capacity.
-fn drain_output<D: serde::Serialize + Send + 'static>(
-    receiver: &instancy::dataflow::channel_operators::OutputReceiver<u64, D>,
-) -> std::result::Result<Vec<(u64, Vec<u8>)>, String> {
-    use instancy::dataflow::OutputEvent;
-    let mut results = Vec::new();
-    while let Some(event) = receiver.try_recv() {
-        match event {
-            OutputEvent::Data { time, data } => {
-                let bytes =
-                    bincode::serialize(&data).map_err(|e| format!("serialize output: {e}"))?;
-                results.push((time, bytes));
-            }
-            OutputEvent::Frontier(_) => {
-                // Skip frontier events — only return data events
-            }
-        }
-    }
-    Ok(results)
 }
 
 // ---------------------------------------------------------------------------

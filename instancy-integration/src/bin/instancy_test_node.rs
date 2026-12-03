@@ -32,7 +32,7 @@ struct Args {
     worker_threads: usize,
 }
 
-#[tokio::main]
+#[tokio::main(worker_threads = 2)]
 async fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(

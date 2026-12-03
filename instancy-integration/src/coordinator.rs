@@ -5,22 +5,18 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::PathBuf;
-use std::process::Stdio;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use tokio::io::{BufReader, BufWriter};
 use tokio::net::TcpListener;
-use tokio::process::{Child, Command};
-use tokio::sync::OnceCell;
 use tokio::time::timeout;
 
 use crate::protocol::*;
 
-/// Cached path to the built `instancy-test-node` binary.
-/// Built once per test process and reused across all coordinators.
-static NODE_BINARY: OnceCell<PathBuf> = OnceCell::const_new();
+static NEXT_COORDINATOR: AtomicU64 = AtomicU64::new(0);
 
 /// Manages node processes and control connections for a test.
 ///
@@ -33,81 +29,49 @@ pub struct TestCoordinator {
     connections: HashMap<String, ControlConn>,
     /// Next request ID for correlation.
     next_request_id: AtomicU64,
+    diagnostics_dir: PathBuf,
 }
 
 struct ControlConn {
     reader: BufReader<tokio::net::tcp::OwnedReadHalf>,
     writer: BufWriter<tokio::net::tcp::OwnedWriteHalf>,
+    pending_request: Option<u64>,
 }
 
 impl TestCoordinator {
-    /// Build the `instancy-test-node` binary (once per process) and return its path.
-    pub async fn build_node_binary() -> PathBuf {
-        NODE_BINARY
-            .get_or_init(|| async {
-                let output = Command::new("cargo")
-                    .args([
-                        "build",
-                        "-p",
-                        "instancy-integration",
-                        "--bin",
-                        "instancy-test-node",
-                    ])
-                    .env(
-                        "PROTOC",
-                        format!(
-                            "{}/.local/protoc/bin/protoc.exe",
-                            std::env::var("USERPROFILE").unwrap_or_default()
-                        ),
-                    )
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .output()
-                    .await
-                    .expect("failed to run cargo build");
-
-                if !output.status.success() {
-                    let stderr = String::from_utf8_lossy(&output.stderr);
-                    panic!("Failed to build instancy-test-node:\n{stderr}");
-                }
-
-                // Find the binary in the target directory
-                let target_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                    .parent()
-                    .unwrap()
-                    .join("target")
-                    .join("debug");
-
-                #[cfg(windows)]
-                let binary = target_dir.join("instancy-test-node.exe");
-                #[cfg(not(windows))]
-                let binary = target_dir.join("instancy-test-node");
-
-                assert!(binary.exists(), "Binary not found at {}", binary.display());
-                binary
-            })
-            .await
-            .clone()
-    }
-
     /// Start a coordinator with N node processes.
     ///
     /// Each node connects back to the coordinator's control listener.
-    pub async fn start(node_ids: &[&str], worker_threads: usize) -> Self {
+    pub async fn start(binary_path: &Path, node_ids: &[&str], worker_threads: usize) -> Self {
         let nodes: Vec<(&str, usize)> = node_ids
             .iter()
             .copied()
             .map(|node_id| (node_id, worker_threads))
             .collect();
-        Self::start_asymmetric(&nodes).await
+        Self::start_asymmetric(binary_path, &nodes).await
     }
 
     /// Start node processes with per-node worker thread counts.
     ///
     /// `nodes` is a slice of `(node_id, worker_threads)` pairs, allowing
     /// asymmetric configurations (e.g., node-a with 4 threads, node-b with 1).
-    pub async fn start_asymmetric(nodes: &[(&str, usize)]) -> Self {
-        let binary_path = Self::build_node_binary().await;
+    pub async fn start_asymmetric(binary_path: &Path, nodes: &[(&str, usize)]) -> Self {
+        assert!(!nodes.is_empty(), "at least one node is required");
+        let diagnostics_dir = std::env::var_os("INSTANCY_INTEGRATION_LOG_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("instancy-integration"))
+            .join(format!(
+                "{}-{}",
+                std::process::id(),
+                NEXT_COORDINATOR.fetch_add(1, Ordering::Relaxed)
+            ));
+        std::fs::create_dir_all(&diagnostics_dir).expect("create node diagnostics directory");
+        let mut coordinator = Self {
+            processes: HashMap::new(),
+            connections: HashMap::new(),
+            next_request_id: AtomicU64::new(1),
+            diagnostics_dir,
+        };
 
         // Bind the coordinator's control listener
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -115,11 +79,32 @@ impl TestCoordinator {
             .expect("failed to bind coordinator listener");
         let coord_addr = listener.local_addr().unwrap();
 
-        let mut processes = HashMap::new();
-
         // Start each node process
         for &(node_id, worker_threads) in nodes {
-            let child = Command::new(&binary_path)
+            assert!(
+                !node_id.is_empty()
+                    && node_id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+                "invalid node id {node_id}"
+            );
+            assert!(
+                !coordinator.processes.contains_key(node_id),
+                "duplicate node {node_id}"
+            );
+            let stdout = std::fs::File::create(
+                coordinator
+                    .diagnostics_dir
+                    .join(format!("{node_id}.stdout.log")),
+            )
+            .expect("create node stdout log");
+            let stderr = std::fs::File::create(
+                coordinator
+                    .diagnostics_dir
+                    .join(format!("{node_id}.stderr.log")),
+            )
+            .expect("create node stderr log");
+            let child = Command::new(binary_path)
                 .args([
                     "--node-id",
                     node_id,
@@ -128,16 +113,16 @@ impl TestCoordinator {
                     "--worker-threads",
                     &worker_threads.to_string(),
                 ])
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
+                .stdin(Stdio::null())
+                .stdout(stdout)
+                .stderr(stderr)
                 .spawn()
                 .unwrap_or_else(|e| panic!("failed to start node {node_id}: {e}"));
 
-            processes.insert(node_id.to_string(), child);
+            coordinator.processes.insert(node_id.to_string(), child);
         }
 
         // Accept control connections from all nodes (with timeout)
-        let mut connections = HashMap::new();
         for _ in 0..nodes.len() {
             let (stream, _addr) = tokio::time::timeout(Duration::from_secs(30), listener.accept())
                 .await
@@ -150,8 +135,9 @@ impl TestCoordinator {
 
             // First message from node is a handshake announcing its node_id.
             // Convention: node sends Response(Error { message: "<node_id>" }).
-            let envelope = read_envelope(&mut reader)
+            let envelope = timeout(WAIT_TIMEOUT, read_envelope(&mut reader))
                 .await
+                .expect("timeout reading node announcement")
                 .expect("failed to read node announcement")
                 .expect("node closed connection before announcement");
 
@@ -160,14 +146,29 @@ impl TestCoordinator {
                 other => panic!("unexpected first message from node: {other:?}"),
             };
 
-            connections.insert(node_id, ControlConn { reader, writer });
+            assert!(
+                coordinator.processes.contains_key(&node_id),
+                "unknown node announcement {node_id}"
+            );
+            assert_eq!(
+                envelope.request_id, 0,
+                "invalid node announcement request id"
+            );
+            assert!(
+                !coordinator.connections.contains_key(&node_id),
+                "duplicate node announcement {node_id}"
+            );
+            coordinator.connections.insert(
+                node_id,
+                ControlConn {
+                    reader,
+                    writer,
+                    pending_request: None,
+                },
+            );
         }
 
-        Self {
-            processes,
-            connections,
-            next_request_id: AtomicU64::new(1),
-        }
+        coordinator
     }
 
     /// Send a command to a node without waiting for the response.
@@ -179,40 +180,25 @@ impl TestCoordinator {
             .unwrap_or_else(|| panic!("no connection to node {node_id}"));
 
         let request_id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
+        assert!(
+            conn.pending_request.is_none(),
+            "request already pending for {node_id}"
+        );
         let envelope = command_envelope(request_id, cmd);
-        write_envelope(&mut conn.writer, &envelope)
+        timeout(WAIT_TIMEOUT, write_envelope(&mut conn.writer, &envelope))
             .await
+            .unwrap_or_else(|_| panic!("timeout sending command to {node_id}"))
             .unwrap_or_else(|e| panic!("failed to send to {node_id}: {e}"));
+        conn.pending_request = Some(request_id);
         request_id
     }
 
     /// Wait for a response from a specific node.
-    /// If the node disconnects, captures and prints its stderr before panicking.
+    /// Failures identify the retained node diagnostics.
     async fn recv_response(&mut self, node_id: &str) -> NodeResponse {
-        let conn = self
-            .connections
-            .get_mut(node_id)
-            .unwrap_or_else(|| panic!("no connection to node {node_id}"));
-
-        loop {
-            let resp = read_envelope(&mut conn.reader).await;
-            match resp {
-                Ok(Some(env)) => match env.kind {
-                    MessageKind::Response(r) => return r,
-                    MessageKind::Event(_) => continue,
-                    MessageKind::Command(_) => panic!("received command from node"),
-                },
-                Ok(None) => {
-                    // Node disconnected — try to get stderr
-                    let stderr = self.capture_stderr(node_id).await;
-                    panic!("node {node_id} closed connection. stderr:\n{stderr}");
-                }
-                Err(e) => {
-                    let stderr = self.capture_stderr(node_id).await;
-                    panic!("failed to read from {node_id}: {e}. stderr:\n{stderr}");
-                }
-            }
-        }
+        self.recv_response_tolerant(node_id)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"))
     }
 
     /// Wait for a response from a specific node without panicking on disconnects.
@@ -220,15 +206,30 @@ impl TestCoordinator {
         &mut self,
         node_id: &str,
     ) -> std::result::Result<NodeResponse, String> {
+        self.recv_response_with_timeout(node_id, WAIT_TIMEOUT).await
+    }
+
+    async fn recv_response_with_timeout(
+        &mut self,
+        node_id: &str,
+        limit: Duration,
+    ) -> std::result::Result<NodeResponse, String> {
         let conn = self
             .connections
             .get_mut(node_id)
             .ok_or_else(|| format!("no connection to node {node_id}"))?;
 
-        loop {
+        let response = timeout(limit, async {
+          loop {
             match read_envelope(&mut conn.reader).await {
                 Ok(Some(env)) => match env.kind {
-                    MessageKind::Response(r) => return Ok(r),
+                    MessageKind::Response(r) => {
+                        if conn.pending_request != Some(env.request_id) {
+                            return Err(format!("response request id mismatch from {node_id}: expected {:?}, got {}", conn.pending_request, env.request_id));
+                        }
+                        conn.pending_request = None;
+                        return Ok(r);
+                    }
                     MessageKind::Event(_) => continue,
                     MessageKind::Command(_) => {
                         return Err(format!("received command from node {node_id}"));
@@ -237,24 +238,17 @@ impl TestCoordinator {
                 Ok(None) => return Err(format!("node {node_id} closed connection")),
                 Err(e) => return Err(format!("failed to read from {node_id}: {e}")),
             }
-        }
-    }
-
-    /// Try to capture stderr from a node process (best-effort).
-    async fn capture_stderr(&mut self, node_id: &str) -> String {
-        if let Some(child) = self.processes.get_mut(node_id) {
-            if let Some(stderr) = child.stderr.take() {
-                let mut buf = String::new();
-                let mut reader = tokio::io::BufReader::new(stderr);
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(2),
-                    tokio::io::AsyncReadExt::read_to_string(&mut reader, &mut buf),
-                )
-                .await;
-                return buf;
+          }
+        }).await;
+        match response {
+            Ok(result) => {
+                result.map_err(|e| format!("{e}; diagnostics: {}", self.diagnostics_dir.display()))
             }
+            Err(_) => Err(format!(
+                "timeout waiting for response from {node_id} ({limit:?}); diagnostics: {}",
+                self.diagnostics_dir.display()
+            )),
         }
-        "(stderr not available)".into()
     }
 
     /// Send a command to a specific node and wait for its response.
@@ -449,42 +443,9 @@ impl TestCoordinator {
     /// Wait for the dataflow to complete on all nodes.
     /// Sends WaitForCompletion concurrently (all nodes must join).
     pub async fn wait_for_completion(&mut self, dataflow_id: &str) {
-        let node_ids: Vec<String> = self.connections.keys().cloned().collect();
-        // Fire all concurrently
-        for node_id in &node_ids {
-            self.send_command_fire(
-                node_id,
-                NodeCommand::WaitForCompletion {
-                    dataflow_id: dataflow_id.into(),
-                },
-            )
-            .await;
-        }
-        // Collect responses (with timeout to prevent hung CI)
-        for node_id in &node_ids {
-            let resp = timeout(WAIT_TIMEOUT, self.recv_response(node_id))
-                .await
-                .unwrap_or_else(|_| {
-                    panic!(
-                        "Timed out waiting for completion on {node_id} ({}s)",
-                        WAIT_TIMEOUT.as_secs()
-                    )
-                });
-            match resp {
-                NodeResponse::DataflowCompleted { success, error, .. } => {
-                    if !success {
-                        panic!(
-                            "Dataflow failed on {node_id}: {}",
-                            error.unwrap_or_default()
-                        );
-                    }
-                }
-                NodeResponse::Error { message } => {
-                    panic!("WaitForCompletion failed on {node_id}: {message}");
-                }
-                _ => panic!("unexpected response from {node_id}"),
-            }
-        }
+        self.wait_for_completion_tolerant(dataflow_id)
+            .await
+            .unwrap_or_else(|error| panic!("{error}"));
     }
 
     /// Cancel a running dataflow on all nodes.
@@ -563,23 +524,25 @@ impl TestCoordinator {
     /// Kill a specific node process (simulates node crash).
     /// Removes the process and connection, so subsequent commands to this node will fail.
     pub async fn kill_node(&mut self, node_id: &str) {
-        // Drop the connection first (flushes/closes the TCP stream)
-        if let Some(conn) = self.connections.remove(node_id) {
-            drop(conn);
-        }
-        if let Some(mut child) = self.processes.remove(node_id) {
-            let _ = child.start_kill();
-            let _ = child.wait().await;
-        }
+        let child = self
+            .processes
+            .get_mut(node_id)
+            .unwrap_or_else(|| panic!("no process for node {node_id}"));
+        child
+            .kill()
+            .unwrap_or_else(|e| panic!("kill node {node_id}: {e}"));
+        child
+            .wait()
+            .unwrap_or_else(|e| panic!("reap node {node_id}: {e}"));
+        self.processes.remove(node_id);
+        self.connections.remove(node_id);
     }
 
-    /// Wait for dataflow completion, tolerating errors from crashed/failed nodes.
-    /// Returns Ok(true) if all alive nodes completed, Ok(false) if cancelled or failed,
-    /// Err(msg) if an unexpected protocol error occurred.
+    /// Wait for surviving nodes, preserving dataflow and harness failures.
     pub async fn wait_for_completion_tolerant(
         &mut self,
         dataflow_id: &str,
-    ) -> std::result::Result<bool, String> {
+    ) -> std::result::Result<(), String> {
         let node_ids: Vec<String> = self.connections.keys().cloned().collect();
         for node_id in &node_ids {
             self.send_command_fire(
@@ -591,50 +554,49 @@ impl TestCoordinator {
             .await;
         }
 
-        let mut all_success = true;
+        let mut failures = Vec::new();
         for node_id in &node_ids {
-            match timeout(WAIT_TIMEOUT, self.recv_response_tolerant(node_id)).await {
-                Ok(Ok(NodeResponse::DataflowCompleted { success, .. })) => {
-                    if !success {
-                        all_success = false;
+            match self.recv_response_tolerant(node_id).await {
+                Ok(NodeResponse::DataflowCompleted {
+                    dataflow_id: completed_id,
+                    success,
+                    error,
+                }) => {
+                    if completed_id != dataflow_id {
+                        failures.push(format!(
+                            "completion dataflow id mismatch on {node_id}: {completed_id}"
+                        ));
+                    } else if !success {
+                        failures.push(format!(
+                            "Dataflow failed on {node_id}: {}",
+                            error.unwrap_or_else(|| "missing failure reason".into())
+                        ));
                     }
                 }
-                Ok(Ok(NodeResponse::Error { .. })) => {
-                    all_success = false;
+                Ok(NodeResponse::Error { message }) => {
+                    failures.push(format!("WaitForCompletion failed on {node_id}: {message}"));
                 }
-                Ok(Ok(other)) => {
-                    return Err(format!(
+                Ok(other) => {
+                    failures.push(format!(
                         "unexpected WaitForCompletion response from {node_id}: {other:?}"
                     ));
                 }
-                Ok(Err(e)) => {
-                    // I/O error, EOF, or missing connection — expected when a node has crashed.
-                    // Only propagate as Err for genuine protocol violations (e.g., receiving a
-                    // Command message instead of a Response).
-                    if e.contains("closed connection")
-                        || e.contains("no connection")
-                        || e.contains("failed to read")
-                    {
-                        all_success = false;
-                    } else {
-                        return Err(format!("protocol error from {node_id}: {e}"));
-                    }
-                }
-                Err(_) => {
-                    // Timeout — node is likely dead or hung
-                    all_success = false;
-                }
+                Err(error) => failures.push(error),
             }
         }
 
-        Ok(all_success)
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(failures.join("\n"))
+        }
     }
 
     /// Backward-compatible alias for tolerant completion waits that allow node errors.
     pub async fn wait_for_completion_allow_error(
         &mut self,
         dataflow_id: &str,
-    ) -> std::result::Result<bool, String> {
+    ) -> std::result::Result<(), String> {
         self.wait_for_completion_tolerant(dataflow_id).await
     }
 
@@ -645,22 +607,180 @@ impl TestCoordinator {
             if let Some(conn) = self.connections.get_mut(node_id) {
                 let request_id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
                 let envelope = command_envelope(request_id, NodeCommand::Shutdown);
-                let _ = write_envelope(&mut conn.writer, &envelope).await;
+                timeout(WAIT_TIMEOUT, write_envelope(&mut conn.writer, &envelope))
+                    .await
+                    .expect("timeout sending shutdown")
+                    .unwrap_or_else(|e| panic!("send shutdown to {node_id}: {e}"));
             }
         }
         // Wait for processes to exit
-        for (_id, mut child) in self.processes.drain() {
-            let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
-            let _ = child.start_kill();
+        for (id, child) in &mut self.processes {
+            let exited = timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(status) = child.try_wait().expect("query node exit") {
+                        assert!(status.success(), "node {id} exited with {status}");
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await;
+            if exited.is_err() {
+                child
+                    .kill()
+                    .unwrap_or_else(|e| panic!("kill node {id}: {e}"));
+                child
+                    .wait()
+                    .unwrap_or_else(|e| panic!("reap node {id}: {e}"));
+                panic!("timeout shutting down node {id}");
+            }
         }
+        self.processes.clear();
     }
 }
 
 impl Drop for TestCoordinator {
     fn drop(&mut self) {
         // Kill all child processes on drop (even on panic)
-        for (_id, child) in &mut self.processes {
-            let _ = child.start_kill();
+        if !self.processes.is_empty() || std::thread::panicking() {
+            eprintln!(
+                "Node diagnostics retained at {}",
+                self.diagnostics_dir.display()
+            );
+        }
+
+        for (id, child) in &mut self.processes {
+            match child.try_wait() {
+                Ok(Some(_)) => continue,
+                Ok(None) => {
+                    if let Err(e) = child.kill() {
+                        eprintln!("failed to kill node {id}: {e}");
+                    }
+                }
+                Err(e) => eprintln!("failed to query node {id}: {e}"),
+            }
+            if let Err(e) = child.wait() {
+                eprintln!("failed to reap node {id}: {e}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpStream;
+
+    async fn control_pair() -> (TestCoordinator, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let (reader, writer) = stream.into_split();
+        let coordinator = TestCoordinator {
+            processes: HashMap::new(),
+            connections: HashMap::from([(
+                "node".into(),
+                ControlConn {
+                    reader: BufReader::new(reader),
+                    writer: BufWriter::new(writer),
+                    pending_request: Some(7),
+                },
+            )]),
+            next_request_id: AtomicU64::new(8),
+            diagnostics_dir: std::env::temp_dir().join("instancy-integration-unit-test"),
+        };
+        (coordinator, peer)
+    }
+
+    #[tokio::test]
+    async fn unresponsive_node_is_an_explicit_timeout() {
+        let (mut coordinator, _peer) = control_pair().await;
+        let error = coordinator
+            .recv_response_with_timeout("node", Duration::from_millis(10))
+            .await
+            .unwrap_err();
+        assert!(
+            error.starts_with("timeout waiting for response from node"),
+            "{error}"
+        );
+        assert!(error.contains("diagnostics:"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn response_must_match_the_pending_request() {
+        let (mut coordinator, mut peer) = control_pair().await;
+        write_envelope(&mut peer, &response_envelope(6, NodeResponse::DataFed))
+            .await
+            .unwrap();
+        let error = coordinator
+            .recv_response_tolerant("node")
+            .await
+            .unwrap_err();
+        assert!(error.contains("response request id mismatch"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn completion_collects_every_surviving_nodes_failure() {
+        let (mut coordinator, mut peer) = control_pair().await;
+        let (mut second, mut second_peer) = control_pair().await;
+        coordinator
+            .connections
+            .get_mut("node")
+            .unwrap()
+            .pending_request = None;
+        let mut connection = second.connections.remove("node").unwrap();
+        connection.pending_request = None;
+        coordinator.connections.insert("other".into(), connection);
+        async fn fail_completion(peer: &mut TcpStream) {
+            let request = read_envelope(peer).await.unwrap().unwrap();
+            write_envelope(
+                peer,
+                &response_envelope(
+                    request.request_id,
+                    NodeResponse::DataflowCompleted {
+                        dataflow_id: "flow".into(),
+                        success: false,
+                        error: Some("Transport error: peer disconnected".into()),
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        }
+        let (result, (), ()) = tokio::join!(
+            coordinator.wait_for_completion_tolerant("flow"),
+            fail_completion(&mut peer),
+            fail_completion(&mut second_peer),
+        );
+        let error = result.unwrap_err();
+        assert!(error.contains("Dataflow failed on node:"), "{error}");
+        assert!(error.contains("Dataflow failed on other:"), "{error}");
+        assert!(coordinator
+            .connections
+            .values()
+            .all(|c| c.pending_request.is_none()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn drop_kills_and_reaps_children_including_during_unwind() {
+        for unwind in [false, true] {
+            let (mut coordinator, _peer) = control_pair().await;
+            let mut child = Command::new("sleep").arg("60").spawn().unwrap();
+            let pid = child.id();
+            assert!(child.try_wait().unwrap().is_none());
+            coordinator.processes.insert("node".into(), child);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let _coordinator = coordinator;
+                assert!(!unwind, "exercise coordinator cleanup during panic");
+            }));
+            assert_eq!(result.is_err(), unwind);
+            assert!(
+                !Path::new("/proc").join(pid.to_string()).exists(),
+                "child {pid} is still running or unreaped"
+            );
         }
     }
 }
