@@ -129,16 +129,31 @@ async fn test_node_crash_before_data() {
 
     coord.kill_node("node-b").await;
     coord.close_all_inputs("df-node-crash-before-data").await;
-    let result = coord
-        .wait_for_completion_tolerant("df-node-crash-before-data")
-        .await
-        .expect("tolerant completion wait should return even if a node is gone");
-    // PassThrough has no exchange, so node-a should complete successfully
-    // regardless of node-b being killed.
-    assert!(
-        result,
-        "surviving node should complete a no-exchange dataflow"
-    );
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        coord.send_command(
+            "node-a",
+            instancy_integration::protocol::NodeCommand::WaitForCompletion {
+                dataflow_id: "df-node-crash-before-data".into(),
+            },
+        ),
+    )
+    .await
+    .expect("surviving node must report peer failure without hanging");
+    match response {
+        instancy_integration::protocol::NodeResponse::DataflowCompleted {
+            success, error, ..
+        } => {
+            assert!(!success, "unclean peer loss must fail the active dataflow");
+            assert!(
+                error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("node-b")),
+                "completion must identify the failed peer: {error:?}"
+            );
+        }
+        other => panic!("expected terminal peer-failure response, got {other:?}"),
+    }
 
     coord.shutdown().await;
 }

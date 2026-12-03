@@ -17,7 +17,7 @@ use tokio::sync::Mutex;
 use instancy::communication::transport_session::PeerConnection;
 use instancy::communication::ClusterSpawnTransport;
 use instancy::dataflow::id::DataflowId;
-use instancy::runtime::{RuntimeConfig, RuntimeHandle};
+use instancy::runtime::{IoMode, RuntimeConfig, RuntimeHandle, SpawnOptions};
 use instancy::{ClusterTopology, NodeConfig};
 
 use crate::dataflows;
@@ -63,8 +63,6 @@ struct ActiveDataflow {
     output_collectors: HashMap<(usize, String), Box<dyn std::any::Any + Send>>,
     /// What type of dataflow this is (needed for type-aware I/O).
     dataflow_type: DataflowType,
-    /// Number of local workers.
-    num_local_workers: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -400,14 +398,21 @@ impl DataflowAgent {
                     Ok(())
                 },
                 &tokio_handle,
+                // Keep synchronous ports and explicit stage widths; the
+                // supplied topology determines cluster worker placement.
+                SpawnOptions::new()
+                    .io_mode(IoMode::Sync)
+                    .auto_parallelism(false)
+                    .per_stage_parallelism(true),
             )
         })
         .await
         .unwrap_or_else(|e| {
-            Err(
-                instancy::error::RuntimeError::SpawnFailed(format!("spawn_blocking join: {e}"))
-                    .into(),
-            )
+            Err(instancy::error::RuntimeError::SpawnFailed {
+                context: format!("spawn_blocking join: {e}"),
+                source: Some(std::io::Error::other(e)),
+            }
+            .into())
         });
 
         match spawn_result {
@@ -451,7 +456,6 @@ impl DataflowAgent {
                     input_senders,
                     output_collectors,
                     dataflow_type,
-                    num_local_workers: num_local,
                 };
 
                 self.active
