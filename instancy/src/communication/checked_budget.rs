@@ -61,6 +61,7 @@ pub(crate) struct BudgetSnapshot {
     pub(crate) metadata_used: usize,
     pub(crate) essential_used: usize,
     pub(crate) peak_used: usize,
+    pub(crate) active_leases: usize,
 }
 
 struct BudgetState {
@@ -74,6 +75,7 @@ struct BudgetState {
     metadata_used: usize,
     essential_used: usize,
     peak_used: usize,
+    active_leases: usize,
     open: bool,
 }
 
@@ -189,6 +191,7 @@ impl CheckedBudget {
                     metadata_used: LEDGER_METADATA_BYTES,
                     essential_used: 0,
                     peak_used: LEDGER_METADATA_BYTES,
+                    active_leases: 0,
                     open: true,
                 }),
                 changed: Notify::new(),
@@ -221,6 +224,7 @@ impl CheckedBudget {
             metadata_used: state.metadata_used,
             essential_used: state.essential_used,
             peak_used: state.peak_used,
+            active_leases: state.active_leases,
         }
     }
 
@@ -314,6 +318,7 @@ impl CheckedBudget {
             BudgetClass::Metadata => state.metadata_used += amount,
             BudgetClass::Essential => state.essential_used += amount,
         }
+        state.active_leases += 1;
         state.peak_used = state.peak_used.max(
             state.outbound_used
                 + state.progress_used
@@ -449,6 +454,7 @@ impl Drop for BudgetLease {
     fn drop(&mut self) {
         {
             let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.active_leases -= 1;
             match self.class {
                 BudgetClass::Normal => state.outbound_used -= self.amount,
                 BudgetClass::Progress => state.progress_used -= self.amount,

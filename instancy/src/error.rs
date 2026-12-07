@@ -301,6 +301,23 @@ pub enum RuntimeError {
     EmptyDataflow,
 }
 
+impl RuntimeError {
+    /// Returns `true` when this error records a checked-cluster cleanup failure
+    /// (forced abort, panic, or unconfirmed join) during startup.
+    #[cfg(feature = "transport")]
+    pub fn is_checked_cleanup_failure(&self) -> bool {
+        matches!(
+            self,
+            Self::SpawnFailed {
+                source: Some(io),
+                ..
+            } if io
+                .get_ref()
+                .is_some_and(|err| err.is::<crate::runtime::CheckedStartupCleanupError>())
+        )
+    }
+}
+
 /// Errors raised by communication / serialization code.
 #[derive(Debug, thiserror::Error)]
 pub enum CommunicationError {

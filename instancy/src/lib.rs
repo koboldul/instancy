@@ -115,6 +115,12 @@ pub use runtime::ClusterSpawnedDataflow;
 #[cfg(feature = "test-utils")]
 /// Simplified runtime for unit-testing individual operators.
 pub use runtime::SimpleRuntime;
+#[cfg(feature = "transport")]
+/// Checked cluster run handles, options, errors, and transport instrumentation.
+pub use runtime::{
+    CheckedClusterCompletion, CheckedClusterIo, CheckedClusterOptions, CheckedFinishError,
+    CheckedOutputReceiver, CheckedTransportObserver, CheckedTransportStats,
+};
 pub use runtime::{
     DataflowCompletion, IoMode, MultiDataflowCompletion, MultiSpawnedDataflow, RuntimeConfig,
     RuntimeHandle, SpawnOptions, SpawnedDataflow, TokioMode,

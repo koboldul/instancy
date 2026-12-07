@@ -60,7 +60,7 @@ struct TaskInner {
     cancelled: CancellationToken,
     failure: watch::Sender<Option<Arc<CheckedFailure>>>,
     joining: AtomicBool,
-    joined: AtomicBool,
+    joined: Arc<AtomicBool>,
 }
 
 /// Cloneable handle passed to the actual reader, writer and bridge tasks.
@@ -104,7 +104,7 @@ impl CheckedTaskOwner {
                     cancelled: CancellationToken::new(),
                     failure,
                     joining: AtomicBool::new(false),
-                    joined: AtomicBool::new(false),
+                    joined: Arc::new(AtomicBool::new(false)),
                 }),
             },
         })
@@ -380,6 +380,7 @@ impl CheckedTasks {
 
     /// Reserve and register a slot before spawning the original blocking task.
     /// Separately allocated native captures must already have their own leases.
+    #[cfg(test)]
     pub(crate) fn spawn_blocking<F>(
         &self,
         runtime: &tokio::runtime::Handle,

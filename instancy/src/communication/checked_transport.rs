@@ -30,7 +30,7 @@ const CHECKED_CREDIT_CHANNEL_ID: u64 = RESERVED_CHANNEL_BASE + 3;
 const HEADER_SIZE: usize = 28;
 const CRC_SIZE: usize = 4;
 const RECEIPT_BYTES: usize = 128;
-const CREDIT_SIZE: usize = 33;
+const CREDIT_SIZE: usize = 41;
 const CREDIT_SERVICE_BYTES: usize =
     2 * (FRAME_SLOT_BYTES + HEADER_SIZE + 2 * CRC_SIZE + CREDIT_SIZE);
 
@@ -40,6 +40,7 @@ struct CreditUpdate {
     progress_wire: usize,
     progress_decoded: usize,
     returned: u64,
+    progress_returned: u64,
 }
 
 impl CreditUpdate {
@@ -58,6 +59,7 @@ impl CreditUpdate {
             bytes[offset..offset + 8].copy_from_slice(&count.to_le_bytes());
         }
         bytes[25..33].copy_from_slice(&self.returned.to_le_bytes());
+        bytes[33..41].copy_from_slice(&self.progress_returned.to_le_bytes());
         Ok(bytes)
     }
 
@@ -76,13 +78,14 @@ impl CreditUpdate {
             progress_wire: size(9)?,
             progress_decoded: size(17)?,
             returned: u64::from_le_bytes(bytes[25..33].try_into().unwrap()),
+            progress_returned: u64::from_le_bytes(bytes[33..41].try_into().unwrap()),
         })
     }
 }
 
 struct LocalWindow {
     pool: ReceivePool,
-    progress_wire: usize,
+    progress_pool: ReceivePool,
     progress_decoded: usize,
 }
 
@@ -90,6 +93,8 @@ struct SendWindow {
     grant: Option<CreditUpdate>,
     reserved: usize,
     issued: u64,
+    progress_reserved: usize,
+    progress_issued: u64,
 }
 
 struct PeerCredits {
@@ -119,6 +124,8 @@ impl PeerCredits {
                 grant: None,
                 reserved: 0,
                 issued: 0,
+                progress_reserved: 0,
+                progress_issued: 0,
             }),
             writer_changed,
             usable: Notify::new(),
@@ -137,8 +144,17 @@ impl PeerCredits {
         progress_decoded: usize,
     ) -> Result<(), CheckedFailure> {
         let backing = self.budget.try_reserve(capacity, BudgetClass::Inbound)?;
+        let progress_backing = self
+            .budget
+            .try_reserve(progress_wire, BudgetClass::ProgressInbound)?;
         let metadata: Arc<dyn Send + Sync> = self.storage.clone();
-        let pool = ReceivePool::new(backing, metadata, Arc::clone(&self.writer_changed));
+        let pool = ReceivePool::new(
+            backing,
+            Arc::clone(&metadata),
+            Arc::clone(&self.writer_changed),
+        );
+        let progress_pool =
+            ReceivePool::new(progress_backing, metadata, Arc::clone(&self.writer_changed));
         let mut incoming = self.incoming.lock().unwrap_or_else(|e| e.into_inner());
         if incoming.is_some() {
             return Err(CheckedFailure::Protocol(
@@ -147,7 +163,7 @@ impl PeerCredits {
         }
         *incoming = Some(LocalWindow {
             pool,
-            progress_wire,
+            progress_pool,
             progress_decoded,
         });
         Ok(())
@@ -165,11 +181,16 @@ impl PeerCredits {
             .pool
             .credit()
             .map_err(|_| CheckedFailure::Protocol("checked receive-credit counter overflow"))?;
+        let progress_credit = incoming
+            .progress_pool
+            .credit()
+            .map_err(|_| CheckedFailure::Protocol("checked progress-credit counter overflow"))?;
         Ok(Some(CreditUpdate {
             capacity: credit.capacity,
-            progress_wire: incoming.progress_wire,
+            progress_wire: progress_credit.capacity,
             progress_decoded: incoming.progress_decoded,
             returned: credit.returned,
+            progress_returned: progress_credit.returned,
         }))
     }
 
@@ -180,17 +201,18 @@ impl PeerCredits {
                 || update.progress_wire != prior.progress_wire
                 || update.progress_decoded != prior.progress_decoded
                 || update.returned < prior.returned
+                || update.progress_returned < prior.progress_returned
             {
                 return Err(CheckedFailure::Protocol(
                     "checked peer changed its credit grant",
                 ));
             }
-        } else if update.returned != 0 {
+        } else if update.returned != 0 || update.progress_returned != 0 {
             return Err(CheckedFailure::Protocol(
                 "checked initial credit has a return count",
             ));
         }
-        if update.returned > state.issued {
+        if update.returned > state.issued || update.progress_returned > state.progress_issued {
             return Err(CheckedFailure::Protocol(
                 "checked peer returned unissued credit",
             ));
@@ -209,29 +231,48 @@ impl PeerCredits {
             .grant
     }
 
-    fn reserve(self: &Arc<Self>, amount: usize) -> Result<SendPermit, BudgetError> {
+    fn reserve(
+        self: &Arc<Self>,
+        amount: usize,
+        is_progress: bool,
+    ) -> Result<SendPermit, BudgetError> {
         let mut state = self.outgoing.lock().unwrap_or_else(|e| e.into_inner());
         let grant = state.grant.ok_or(BudgetError::Exhausted)?;
-        if amount > grant.capacity {
+        let (cap, issued, returned, reserved) = if is_progress {
+            (
+                grant.progress_wire,
+                state.progress_issued,
+                grant.progress_returned,
+                &mut state.progress_reserved,
+            )
+        } else {
+            (
+                grant.capacity,
+                state.issued,
+                grant.returned,
+                &mut state.reserved,
+            )
+        };
+        if amount > cap {
             return Err(BudgetError::TooLarge {
                 requested: amount,
-                limit: grant.capacity,
+                limit: cap,
             });
         }
-        let outstanding =
-            usize::try_from(state.issued - grant.returned).map_err(|_| BudgetError::Closed)?;
-        if amount > grant.capacity - outstanding - state.reserved {
+        let outstanding = usize::try_from(issued - returned).map_err(|_| BudgetError::Closed)?;
+        if amount > cap - outstanding - *reserved {
             return Err(BudgetError::Exhausted);
         }
-        state.reserved += amount;
+        *reserved += amount;
         Ok(SendPermit {
             credits: Arc::clone(self),
             amount,
+            is_progress,
             committed: false,
         })
     }
 
-    fn receive(&self, length: usize) -> Result<LeasedBytes, CheckedFailure> {
+    fn receive(&self, length: usize, is_progress: bool) -> Result<LeasedBytes, CheckedFailure> {
         if self.activation.load(Ordering::Acquire) != 2 {
             return Err(CheckedFailure::Protocol(
                 "checked data preceded receive-window activation",
@@ -241,7 +282,12 @@ impl PeerCredits {
         let window = incoming.as_ref().ok_or(CheckedFailure::Protocol(
             "checked receive window is missing",
         ))?;
-        window.pool.try_bytes(length).map_err(|error| match error {
+        let pool = if is_progress {
+            &window.progress_pool
+        } else {
+            &window.pool
+        };
+        pool.try_bytes(length).map_err(|error| match error {
             BudgetError::Closed => CheckedFailure::Budget(error),
             _ => CheckedFailure::Protocol("checked peer exceeded its receive credit"),
         })
@@ -266,24 +312,31 @@ impl PeerCredits {
 struct SendPermit {
     credits: Arc<PeerCredits>,
     amount: usize,
+    is_progress: bool,
     committed: bool,
 }
 
 impl SendPermit {
     fn commit(mut self) -> Result<(), CheckedFailure> {
-        let mut state = self
+        let mut guard = self
             .credits
             .outgoing
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let state = &mut *guard;
+        let (issued_slot, reserved_slot) = if self.is_progress {
+            (&mut state.progress_issued, &mut state.progress_reserved)
+        } else {
+            (&mut state.issued, &mut state.reserved)
+        };
         let issued = u64::try_from(self.amount)
             .ok()
-            .and_then(|amount| state.issued.checked_add(amount))
+            .and_then(|amount| issued_slot.checked_add(amount))
             .ok_or(CheckedFailure::Protocol(
                 "checked issued-credit counter overflow",
             ))?;
-        state.reserved -= self.amount;
-        state.issued = issued;
+        *reserved_slot -= self.amount;
+        *issued_slot = issued;
         self.committed = true;
         Ok(())
     }
@@ -292,11 +345,17 @@ impl SendPermit {
 impl Drop for SendPermit {
     fn drop(&mut self) {
         if !self.committed {
-            self.credits
+            let mut state = self
+                .credits
                 .outgoing
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .reserved -= self.amount;
+                .unwrap_or_else(|e| e.into_inner());
+            if self.is_progress {
+                state.progress_reserved -= self.amount;
+            } else {
+                state.reserved -= self.amount;
+            }
+            drop(state);
             self.credits.usable.notify_waiters();
             self.credits.budget.wake_workers();
         }
@@ -326,7 +385,7 @@ impl From<LeasedBytes> for CheckedFrame {
 struct DeliveryState {
     outstanding: AtomicUsize,
     sealed: AtomicBool,
-    changed: Notify,
+    fence_inbox: Mutex<Option<std::sync::Weak<Inbox>>>,
 }
 
 impl DeliveryState {
@@ -334,28 +393,21 @@ impl DeliveryState {
         Arc::new(Self {
             outstanding: AtomicUsize::new(0),
             sealed: AtomicBool::new(false),
-            changed: Notify::new(),
+            fence_inbox: Mutex::new(None),
         })
+    }
+
+    fn attach_fence_inbox(&self, inbox: &Arc<Inbox>) {
+        *self.fence_inbox.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::downgrade(inbox));
+    }
+
+    fn is_empty(&self) -> bool {
+        self.outstanding.load(Ordering::Acquire) == 0
     }
 
     fn register(self: &Arc<Self>) -> DeliveryGuard {
         self.outstanding.fetch_add(1, Ordering::AcqRel);
         DeliveryGuard(Arc::clone(self))
-    }
-
-    async fn wait_empty(&self, cancel: &CancellationToken) -> Result<(), CheckedFailure> {
-        loop {
-            let changed = self.changed.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            if self.outstanding.load(Ordering::Acquire) == 0 {
-                return Ok(());
-            }
-            tokio::select! {
-                _ = cancel.cancelled() => return Err(CheckedFailure::PeerClosed),
-                _ = changed => {}
-            }
-        }
     }
 }
 
@@ -364,7 +416,16 @@ struct DeliveryGuard(Arc<DeliveryState>);
 impl Drop for DeliveryGuard {
     fn drop(&mut self) {
         if self.0.outstanding.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.0.changed.notify_waiters();
+            let inbox = self
+                .0
+                .fence_inbox
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade);
+            if let Some(inbox) = inbox {
+                inbox.notify_ready();
+            }
         }
     }
 }
@@ -389,17 +450,23 @@ struct InboxState {
     progress_sealed: bool,
     progress_ended: bool,
     wake: Option<WakeHandle>,
+    signal: Option<Arc<Notify>>,
 }
 
 struct Inbox {
     state: Mutex<InboxState>,
     changed: Notify,
     tasks: CheckedTasks,
+    delivery_gate: Option<Arc<DeliveryState>>,
     _storage: Arc<SessionStorage>,
 }
 
 impl Inbox {
-    fn new(tasks: CheckedTasks, storage: Arc<SessionStorage>) -> Arc<Self> {
+    fn new(
+        tasks: CheckedTasks,
+        storage: Arc<SessionStorage>,
+        delivery_gate: Option<Arc<DeliveryState>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(InboxState {
                 queue: LinkedList::new(),
@@ -409,15 +476,37 @@ impl Inbox {
                 progress_sealed: false,
                 progress_ended: false,
                 wake: None,
+                signal: None,
             }),
             changed: Notify::new(),
             tasks,
+            delivery_gate,
             _storage: storage,
         })
     }
 
+    fn is_gated(&self) -> bool {
+        self.delivery_gate
+            .as_ref()
+            .is_some_and(|gate| !gate.is_empty())
+    }
+
+    fn notify_ready(&self) {
+        let (wake, signal) = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            (state.wake.clone(), state.signal.clone())
+        };
+        self.changed.notify_waiters();
+        if let Some(wake) = wake {
+            wake.notify();
+        }
+        if let Some(signal) = signal {
+            signal.notify_one();
+        }
+    }
+
     fn send(&self, channel: u64, payload: CheckedPayload) -> Result<(), CheckedFailure> {
-        let wake = {
+        let (wake, signal) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if !state.receiver_alive
                 && (DATA_CHANNEL_BASE..RESERVED_CHANNEL_BASE).contains(&channel)
@@ -436,11 +525,14 @@ impl Inbox {
             // allocated. Linked-list nodes are freed on dequeue, so no queue
             // capacity remains hidden after the payload lease is released.
             state.queue.push_back(payload);
-            state.wake.clone()
+            (state.wake.clone(), state.signal.clone())
         };
         self.changed.notify_one();
         if let Some(wake) = wake {
             wake.notify();
+        }
+        if let Some(signal) = signal {
+            signal.notify_one();
         }
         Ok(())
     }
@@ -495,14 +587,17 @@ impl Inbox {
     }
 
     fn close(&self) {
-        let wake = {
+        let (wake, signal) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             state.closed = true;
-            state.wake.clone()
+            (state.wake.clone(), state.signal.clone())
         };
         self.changed.notify_waiters();
         if let Some(wake) = wake {
             wake.notify();
+        }
+        if let Some(signal) = signal {
+            signal.notify_one();
         }
     }
 }
@@ -525,8 +620,22 @@ impl CheckedReceiver {
         }
     }
 
+    pub(crate) fn set_signal(&self, signal: Arc<Notify>) {
+        let notify = {
+            let mut state = self.inbox.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.signal = Some(Arc::clone(&signal));
+            !state.queue.is_empty() || state.closed
+        };
+        if notify {
+            signal.notify_one();
+        }
+    }
+
     pub(crate) fn try_recv(&self) -> Result<CheckedPayload, std::sync::mpsc::TryRecvError> {
         let mut state = self.inbox.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.queue.is_empty() && self.inbox.is_gated() {
+            return Err(std::sync::mpsc::TryRecvError::Empty);
+        }
         match state.queue.pop_front() {
             Some(payload) => Ok(payload),
             None if state.closed => Err(std::sync::mpsc::TryRecvError::Disconnected),
@@ -707,14 +816,15 @@ impl CheckedSender {
                 limit: max,
             });
         }
-        let credit = if lane == CheckedLane::Normal {
+        let credit = if matches!(lane, CheckedLane::Normal | CheckedLane::Progress) {
+            let is_progress = lane == CheckedLane::Progress;
             let amount = length
                 .checked_add(FRAME_SLOT_BYTES)
                 .ok_or(BudgetError::TooLarge {
                     requested: usize::MAX,
-                    limit: self.max_frame(),
+                    limit: max,
                 })?;
-            Some(self.credits.reserve(amount)?)
+            Some(self.credits.reserve(amount, is_progress)?)
         } else {
             None
         };
@@ -749,14 +859,14 @@ impl CheckedSender {
                 "checked payload has the wrong reservation",
             ));
         }
-        if lane == CheckedLane::Normal
-            && !payload
-                .credit
-                .as_ref()
-                .is_some_and(|permit| Arc::ptr_eq(&permit.credits, &self.credits))
+        if matches!(lane, CheckedLane::Normal | CheckedLane::Progress)
+            && !payload.credit.as_ref().is_some_and(|permit| {
+                Arc::ptr_eq(&permit.credits, &self.credits)
+                    && permit.is_progress == (lane == CheckedLane::Progress)
+            })
         {
             return Err(CheckedFailure::Protocol(
-                "checked normal frame has no peer credit",
+                "checked payload frame has no peer credit",
             ));
         }
         if (lane == CheckedLane::Control) != (channel_id == CONTROL_CHANNEL_ID) {
@@ -847,6 +957,7 @@ struct PeerEof {
     expected: AtomicBool,
     observed: watch::Sender<bool>,
     changed: Notify,
+    signal: Mutex<Option<Arc<Notify>>>,
 }
 
 impl PeerEof {
@@ -856,7 +967,27 @@ impl PeerEof {
             expected: AtomicBool::new(false),
             observed,
             changed: Notify::new(),
+            signal: Mutex::new(None),
         })
+    }
+
+    fn set_signal(&self, signal: Arc<Notify>) {
+        *self.signal.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&signal));
+        if *self.observed.borrow() {
+            signal.notify_one();
+        }
+    }
+
+    fn mark_observed(&self) {
+        self.observed.send_replace(true);
+        if let Some(signal) = self
+            .signal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            signal.notify_one();
+        }
     }
 
     async fn wait_expected(&self, cancel: &CancellationToken) -> Result<(), CheckedFailure> {
@@ -1072,12 +1203,17 @@ impl CheckedSession {
             let route_count = 3 + user_channels.clone().count();
             let mut routes = Vec::with_capacity(route_count);
             let mut slots = Vec::with_capacity(route_count);
+            let delivery = DeliveryState::new();
             let channels = std::iter::once(CONTROL_CHANNEL_ID)
                 .chain(std::iter::once(CHECKED_FIFO_CHANNEL_ID))
                 .chain(std::iter::once(CHECKED_FIFO_ACK_CHANNEL_ID))
                 .chain(user_channels.map(|route| route.channel_id));
             for channel in channels {
-                let inbox = Inbox::new(tasks.clone(), Arc::clone(&storage));
+                let gate = (channel == CHECKED_FIFO_CHANNEL_ID).then(|| Arc::clone(&delivery));
+                let inbox = Inbox::new(tasks.clone(), Arc::clone(&storage), gate);
+                if channel == CHECKED_FIFO_CHANNEL_ID {
+                    delivery.attach_fence_inbox(&inbox);
+                }
                 slots.push((
                     channel,
                     Some(CheckedReceiver {
@@ -1088,7 +1224,6 @@ impl CheckedSession {
             }
             slots.sort_unstable_by_key(|(id, _)| *id);
             routes.sort_unstable_by_key(|(id, _)| *id);
-            let delivery = DeliveryState::new();
             tasks.spawn(
                 runtime,
                 "checked writer",
@@ -1246,6 +1381,15 @@ impl CheckedSession {
         self.peer(peer).map(|peer| peer.eof.observed.subscribe())
     }
 
+    pub(crate) fn set_eof_signal(&self, peer: &str, signal: Arc<Notify>) -> bool {
+        if let Some(peer) = self.peer(peer) {
+            peer.eof.set_signal(signal);
+            true
+        } else {
+            false
+        }
+    }
+
     /// The lifecycle calls this only after the required inbound evidence.
     pub(crate) fn expect_eof(&self, peer: &str) -> Result<(), CheckedFailure> {
         let state = self
@@ -1287,8 +1431,10 @@ async fn checked_writer<W: AsyncWrite + Unpin>(
         }
         if credit_turn {
             let update = credits.local_update()?;
-            if update.is_some() && update != announced {
-                let bytes = update.unwrap().encode()?;
+            if let Some(current) = update
+                && update != announced
+            {
+                let bytes = current.encode()?;
                 write_payload(&mut writer, dataflow_id, CHECKED_CREDIT_CHANNEL_ID, &bytes).await?;
                 announced = update;
                 credit_turn = false;
@@ -1363,6 +1509,7 @@ async fn write_payload<W: AsyncWrite + Unpin>(
     writer.flush().await.map_err(io_failure)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn checked_reader<R: AsyncRead + Unpin>(
     dataflow_id: DataflowId,
     mut reader: R,
@@ -1390,7 +1537,7 @@ async fn checked_reader<R: AsyncRead + Unpin>(
             result = read => match result {
                 Ok(true) => {}
                 Ok(false) => {
-                    eof.observed.send_replace(true);
+                    eof.mark_observed();
                     break eof.wait_expected(&cancel).await;
                 }
                 Err(error) => break Err(error),
@@ -1403,6 +1550,7 @@ async fn checked_reader<R: AsyncRead + Unpin>(
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn read_frame<R: AsyncRead + Unpin>(
     reader: &mut R,
     dataflow_id: DataflowId,
@@ -1515,10 +1663,10 @@ async fn read_frame<R: AsyncRead + Unpin>(
         });
     }
     let cancel = tasks.cancellation();
-    let mut bytes = if class == BudgetClass::Inbound {
-        credits.receive(length)?
-    } else {
-        tasks.budget().bytes(length, class, &cancel).await?
+    let mut bytes = match class {
+        BudgetClass::Inbound => credits.receive(length, false)?,
+        BudgetClass::ProgressInbound => credits.receive(length, true)?,
+        _ => tasks.budget().bytes(length, class, &cancel).await?,
     };
     bytes.as_mut_slice()[..prefix_len].copy_from_slice(&prefix[..prefix_len]);
     reader
@@ -1536,7 +1684,6 @@ async fn read_frame<R: AsyncRead + Unpin>(
         return Err(CheckedFailure::Protocol("checked frame checksum mismatch"));
     }
     if channel_id == CHECKED_FIFO_CHANNEL_ID {
-        delivery.wait_empty(&cancel).await?;
         if routes.iter().any(|(channel, inbox)| !inbox.ended(*channel)) {
             return Err(CheckedFailure::Protocol(
                 "checked delivery fence preceded a channel end",
@@ -1602,18 +1749,18 @@ mod checked_tests {
         let credits = credits_fixture(2 * amount);
         let initial = credits.local_update().unwrap().unwrap();
         credits.accept_update(initial).unwrap();
-        let first = credits.reserve(amount).unwrap();
-        let second = credits.reserve(amount).unwrap();
+        let first = credits.reserve(amount, false).unwrap();
+        let second = credits.reserve(amount, false).unwrap();
         assert!(matches!(
-            credits.reserve(amount),
+            credits.reserve(amount, false),
             Err(BudgetError::Exhausted)
         ));
         drop(first);
-        let replacement = credits.reserve(amount).unwrap();
+        let replacement = credits.reserve(amount, false).unwrap();
         replacement.commit().unwrap();
         second.commit().unwrap();
         assert!(matches!(
-            credits.reserve(amount),
+            credits.reserve(amount, false),
             Err(BudgetError::Exhausted)
         ));
         let returned = CreditUpdate {
@@ -1621,14 +1768,14 @@ mod checked_tests {
             ..initial
         };
         credits.accept_update(returned).unwrap();
-        let next = credits.reserve(amount).unwrap();
+        let next = credits.reserve(amount, false).unwrap();
         credits.accept_update(returned).unwrap();
         assert!(matches!(
-            credits.reserve(amount),
+            credits.reserve(amount, false),
             Err(BudgetError::Exhausted)
         ));
         drop(next);
-        assert!(credits.reserve(amount).is_ok());
+        assert!(credits.reserve(amount, false).is_ok());
     }
 
     #[test]
@@ -1645,7 +1792,7 @@ mod checked_tests {
                 .is_err()
         );
         credits.accept_update(initial).unwrap();
-        credits.reserve(amount).unwrap().commit().unwrap();
+        credits.reserve(amount, false).unwrap().commit().unwrap();
         let returned = CreditUpdate {
             returned: u64::try_from(amount).unwrap(),
             ..initial
@@ -1684,7 +1831,7 @@ mod checked_tests {
         let storage = Arc::new(SessionStorage {
             _metadata: budget.try_reserve(4096, BudgetClass::Metadata).unwrap(),
         });
-        let inbox = Inbox::new(owner.tasks(), storage);
+        let inbox = Inbox::new(owner.tasks(), storage, None);
         assert!(!inbox.ended(DATA_CHANNEL_BASE));
         inbox.record_payload(DATA_CHANNEL_BASE, &[0]).unwrap();
         inbox.record_payload(DATA_CHANNEL_BASE, &[0xff]).unwrap();
@@ -1899,5 +2046,250 @@ mod checked_tests {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         owner_a.join_until(deadline).await.unwrap();
         owner_b.join_until(deadline).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn control_frame_arrives_while_fifo_fence_waits_for_held_data() {
+        let reserve = CheckedSession::essential_reserve(1, 1, 128).unwrap();
+        let budget_a =
+            CheckedBudget::new(NonZeroUsize::new(1024 * 1024).unwrap(), reserve).unwrap();
+        let budget_b =
+            CheckedBudget::new(NonZeroUsize::new(1024 * 1024).unwrap(), reserve).unwrap();
+        let owner_a = CheckedTaskOwner::new(budget_a, 2).unwrap();
+        let owner_b = CheckedTaskOwner::new(budget_b, 2).unwrap();
+        let (a, b) = tokio::io::duplex(4096);
+        let (a_read, a_write) = tokio::io::split(a);
+        let (b_read, b_write) = tokio::io::split(b);
+        let id = DataflowId::new();
+        let runtime = tokio::runtime::Handle::current();
+        let reg_a = [ChannelRegistration {
+            peer_node_id: "b".into(),
+            channel_id: DATA_CHANNEL_BASE,
+        }];
+        let reg_b = [ChannelRegistration {
+            peer_node_id: "a".into(),
+            channel_id: DATA_CHANNEL_BASE,
+        }];
+        let (session_a, _receivers_a) = CheckedSession::new(
+            id,
+            vec![PeerConnection {
+                node_id: "b".into(),
+                reader: a_read,
+                writer: a_write,
+            }],
+            &reg_a,
+            1024,
+            128,
+            &owner_a.tasks(),
+            &runtime,
+        )
+        .unwrap();
+        let (session_b, mut receivers_b) = CheckedSession::new(
+            id,
+            vec![PeerConnection {
+                node_id: "a".into(),
+                reader: b_read,
+                writer: b_write,
+            }],
+            &reg_b,
+            1024,
+            128,
+            &owner_b.tasks(),
+            &runtime,
+        )
+        .unwrap();
+        session_a.initialize_receive_windows().unwrap();
+        session_b.initialize_receive_windows().unwrap();
+        tokio::try_join!(
+            session_a.receive_windows_ready(),
+            session_b.receive_windows_ready(),
+        )
+        .unwrap();
+        let mut routes_b = receivers_b.remove("a").unwrap();
+        let mut data_b = routes_b.remove(&DATA_CHANNEL_BASE).unwrap();
+        let mut fence_b = routes_b.remove(&CHECKED_FIFO_CHANNEL_ID).unwrap();
+        let mut control_b = routes_b.remove(&CONTROL_CHANNEL_ID).unwrap();
+        let send_a = session_a.sender("b").unwrap();
+
+        // Peer A sends data, close, FIFO fence, and then a control refusal.
+        let data = send_a.try_bytes(1, CheckedLane::Normal).unwrap();
+        send_a
+            .enqueue(DATA_CHANNEL_BASE, data, CheckedLane::Normal, false)
+            .unwrap();
+        send_a.seal_normal();
+        let mut close = send_a.try_bytes(1, CheckedLane::FifoMarker).unwrap();
+        close.as_mut_slice()[0] = 0xff;
+        send_a
+            .enqueue(DATA_CHANNEL_BASE, close, CheckedLane::FifoMarker, false)
+            .unwrap();
+        let fence = send_a.try_bytes(1, CheckedLane::FifoMarker).unwrap();
+        let fence_receipt = send_a
+            .enqueue(
+                CHECKED_FIFO_CHANNEL_ID,
+                fence,
+                CheckedLane::FifoMarker,
+                true,
+            )
+            .unwrap()
+            .unwrap();
+        // Await fence flush BEFORE enqueuing priority control to prove wire order.
+        tokio::time::timeout(Duration::from_secs(2), fence_receipt.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut ctrl = send_a.try_bytes(4, CheckedLane::Control).unwrap();
+        ctrl.as_mut_slice()
+            .copy_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+        send_a
+            .enqueue(CONTROL_CHANNEL_ID, ctrl, CheckedLane::Control, false)
+            .unwrap();
+
+        // Peer B holds data & close unconsumed so the FIFO fence stays gated.
+        let held_data = receive(&mut data_b).await;
+        let held_close = receive(&mut data_b).await;
+        // Control frame written AFTER the fence MUST still arrive immediately!
+        let arrived = receive(&mut control_b).await;
+        assert_eq!(arrived.as_slice(), &[0xde, 0xad, 0xbe, 0xef]);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), fence_b.recv())
+                .await
+                .is_err()
+        );
+        // Once held data drops, the gated FIFO fence becomes deliverable.
+        drop((held_data, held_close));
+        drop(receive(&mut fence_b).await);
+
+        owner_a.tasks().fail(CheckedFailure::Abandoned);
+        owner_b.tasks().fail(CheckedFailure::Abandoned);
+        owner_a.close();
+        owner_b.close();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let _ = owner_a.join_until(deadline).await;
+        let _ = owner_b.join_until(deadline).await;
+    }
+
+    #[tokio::test]
+    async fn control_frame_arrives_while_progress_inbound_window_is_full() {
+        let reserve = CheckedSession::essential_reserve(1, 1, 128).unwrap();
+        // Give Peer A a larger budget than Peer B so filling hits Peer B's
+        // ProgressInbound credit window rather than Peer A's local outbound share.
+        let budget_a = CheckedBudget::new(NonZeroUsize::new(128 * 1024).unwrap(), reserve).unwrap();
+        let budget_b = CheckedBudget::new(NonZeroUsize::new(64 * 1024).unwrap(), reserve).unwrap();
+        let owner_a = CheckedTaskOwner::new(budget_a, 2).unwrap();
+        let owner_b = CheckedTaskOwner::new(budget_b, 2).unwrap();
+        let (a, b) = tokio::io::duplex(16 * 1024);
+        let (a_read, a_write) = tokio::io::split(a);
+        let (b_read, b_write) = tokio::io::split(b);
+        let id = DataflowId::new();
+        let runtime = tokio::runtime::Handle::current();
+        let reg_a = [ChannelRegistration {
+            peer_node_id: "b".into(),
+            channel_id: PROGRESS_CHANNEL_BASE,
+        }];
+        let reg_b = [ChannelRegistration {
+            peer_node_id: "a".into(),
+            channel_id: PROGRESS_CHANNEL_BASE,
+        }];
+        let (session_a, _receivers_a) = CheckedSession::new(
+            id,
+            vec![PeerConnection {
+                node_id: "b".into(),
+                reader: a_read,
+                writer: a_write,
+            }],
+            &reg_a,
+            1024,
+            128,
+            &owner_a.tasks(),
+            &runtime,
+        )
+        .unwrap();
+        let (session_b, mut receivers_b) = CheckedSession::new(
+            id,
+            vec![PeerConnection {
+                node_id: "a".into(),
+                reader: b_read,
+                writer: b_write,
+            }],
+            &reg_b,
+            1024,
+            128,
+            &owner_b.tasks(),
+            &runtime,
+        )
+        .unwrap();
+        session_a.initialize_receive_windows().unwrap();
+        session_b.initialize_receive_windows().unwrap();
+        tokio::try_join!(
+            session_a.receive_windows_ready(),
+            session_b.receive_windows_ready(),
+        )
+        .unwrap();
+        let mut routes_b = receivers_b.remove("a").unwrap();
+        let mut prog_b = routes_b.remove(&PROGRESS_CHANNEL_BASE).unwrap();
+        let mut control_b = routes_b.remove(&CONTROL_CHANNEL_ID).unwrap();
+        let send_a = session_a.sender("b").unwrap();
+
+        // Fill Peer B's ProgressInbound receive window completely without
+        // consuming on Peer B.
+        let mut sent = 0usize;
+        let mut last_receipt = None;
+        while let Ok(frame) = send_a.try_bytes(16, CheckedLane::Progress) {
+            last_receipt = send_a
+                .enqueue(PROGRESS_CHANNEL_BASE, frame, CheckedLane::Progress, true)
+                .unwrap();
+            sent += 1;
+        }
+        assert!(sent > 0, "must have admitted at least one progress frame");
+        assert!(
+            matches!(
+                send_a.try_bytes(16, CheckedLane::Progress),
+                Err(BudgetError::Exhausted)
+            ),
+            "progress credit window must be exhausted"
+        );
+        if let Some(receipt) = last_receipt {
+            tokio::time::timeout(Duration::from_secs(2), receipt.wait())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+
+        // Send priority control while ProgressInbound is full: Peer B's reader
+        // MUST NOT block and MUST deliver control immediately.
+        let mut ctrl = send_a.try_bytes(4, CheckedLane::Control).unwrap();
+        ctrl.as_mut_slice()
+            .copy_from_slice(&[0xca, 0xfe, 0xba, 0xbe]);
+        send_a
+            .enqueue(CONTROL_CHANNEL_ID, ctrl, CheckedLane::Control, false)
+            .unwrap();
+        let arrived = receive(&mut control_b).await;
+        assert_eq!(arrived.as_slice(), &[0xca, 0xfe, 0xba, 0xbe]);
+
+        // Draining progress returns progress credit to Peer A.
+        for _ in 0..sent {
+            drop(receive(&mut prog_b).await);
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let usable = send_a.credits.usable.notified();
+                tokio::pin!(usable);
+                usable.as_mut().enable();
+                if send_a.try_bytes(16, CheckedLane::Progress).is_ok() {
+                    break;
+                }
+                usable.await;
+            }
+        })
+        .await
+        .unwrap();
+
+        owner_a.tasks().fail(CheckedFailure::Abandoned);
+        owner_b.tasks().fail(CheckedFailure::Abandoned);
+        owner_a.close();
+        owner_b.close();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let _ = owner_a.join_until(deadline).await;
+        let _ = owner_b.join_until(deadline).await;
     }
 }

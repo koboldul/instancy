@@ -1412,11 +1412,6 @@ impl<T: Timestamp> DataflowExecutor<T> {
     /// Called after each activation batch when a progress tracker is present.
     /// Propagates progress and updates operator frontiers/notificators.
     ///
-    /// After operators produce/consume data, capabilities change. This method:
-    /// 1. Collects capability changes from all operators' ProgressReporters.
-    /// 2. Runs the reachability tracker to compute new frontiers.
-    /// 3. Delivers frontier updates to the executor's per-operator notificators
-    ///    and to notify-capable operators via `update_input_frontier()`.
     /// Reserve prepaid frontier copies on every operator input port matching
     /// the checked tracker's compiled implication slot widths, plus this
     /// executor's own structural backing.
@@ -1787,7 +1782,7 @@ impl<T: Timestamp> DataflowExecutor<T> {
                     }
                 }
             }
-            for pos in 0..operators.len() {
+            for (pos, operator) in operators.iter().enumerate() {
                 if self.done[pos] {
                     continue;
                 }
@@ -1796,7 +1791,7 @@ impl<T: Timestamp> DataflowExecutor<T> {
                         .get(pos)
                         .and_then(|n| n.as_ref())
                         .is_some_and(|n| n.has_ready());
-                let operator_has_ready = operators[pos].has_ready_notifications();
+                let operator_has_ready = operator.has_ready_notifications();
                 if (executor_has_ready || operator_has_ready) && pos < self.op_pos_to_task.len() {
                     let task_idx = self.op_pos_to_task[pos];
                     if task_idx != usize::MAX && !self.task_in_queue[task_idx] {
@@ -1817,7 +1812,7 @@ impl<T: Timestamp> DataflowExecutor<T> {
                     }
                 }
             }
-            for pos in 0..operators.len() {
+            for (pos, operator) in operators.iter().enumerate() {
                 if self.done[pos] || self.in_queue[pos] {
                     continue;
                 }
@@ -1826,7 +1821,7 @@ impl<T: Timestamp> DataflowExecutor<T> {
                         .get(pos)
                         .and_then(|n| n.as_ref())
                         .is_some_and(|n| n.has_ready());
-                let operator_has_ready = operators[pos].has_ready_notifications();
+                let operator_has_ready = operator.has_ready_notifications();
                 if executor_has_ready || operator_has_ready {
                     self.ready_queue.push_back(pos);
                     self.in_queue[pos] = true;

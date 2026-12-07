@@ -97,6 +97,7 @@ pub trait Push<T: Timestamp, D, M = ()>: sealed::Sealed + Send {
 
     #[cfg(feature = "transport")]
     #[doc(hidden)]
+    #[allow(clippy::result_large_err)]
     fn try_push_accounted(
         &mut self,
         envelope: Envelope<T, D, M>,

@@ -45,7 +45,25 @@ use crate::worker::WorkerContext;
 use crate::worker_pool::{WorkerPool, WorkerPoolConfig};
 
 #[cfg(feature = "transport")]
+mod checked_agreement;
+#[cfg(feature = "transport")]
+mod checked_cluster;
+#[cfg(feature = "transport")]
+mod checked_io;
+#[cfg(feature = "transport")]
+mod checked_protocol;
+#[cfg(feature = "transport")]
 mod cluster_lifecycle;
+
+#[cfg(feature = "transport")]
+pub(crate) use checked_cluster::CheckedStartupCleanupError;
+#[cfg(feature = "transport")]
+pub use checked_cluster::{
+    CheckedClusterCompletion, CheckedClusterOptions, CheckedFinishError, CheckedTransportObserver,
+    CheckedTransportStats,
+};
+#[cfg(feature = "transport")]
+pub use checked_io::{CheckedClusterIo, CheckedOutputReceiver};
 
 enum WorkerProgress<T: Timestamp> {
     Legacy(Option<WorkerProgressChannels<T>>),

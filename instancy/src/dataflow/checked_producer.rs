@@ -92,6 +92,7 @@ fn setup_error(reason: &str) -> Error {
     CommunicationError::InvalidSetup(reason.into()).into()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn notify<T, D1, D2, F>(
     name: String,
     index: usize,

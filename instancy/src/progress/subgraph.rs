@@ -1809,9 +1809,7 @@ impl<T: Timestamp> ProgressTracker<T> {
 
         if self.scope_id != 0 {
             let import_slots = parent_import_slots.max(2);
-            for slot in &mut source_ps[0] {
-                *slot = import_slots;
-            }
+            source_ps[0].fill(import_slots);
         }
         for child in &self.children {
             let child_node = child.node();
@@ -1991,8 +1989,8 @@ impl<T: Timestamp> ProgressTracker<T> {
             }
             for &index in &self.operator_indices {
                 let shape = &self.operators[&index];
-                for output in 0..shape.outputs {
-                    let s = frontier_cap(s_im[index][output]);
+                for &slots in s_im[index].iter().take(shape.outputs) {
+                    let s = frontier_cap(slots);
                     frontier_elem_slots =
                         frontier_elem_slots.checked_add(s).ok_or_else(overflow)?;
                 }
@@ -5932,7 +5930,7 @@ pub(crate) mod tests {
             let plan = crate::dataflow::plan::PhysicalPlan::for_hosts(2, &[(1, 2), (2, 2)]);
             let mut trackers = Vec::new();
             let mut caps = Vec::new();
-            for worker in 0..2 {
+            for (worker, wake) in wakes.iter().enumerate() {
                 let mut builder = SubgraphBuilder::<u64>::new(0, 0);
                 let initial = vec![ChangeBatch::new_from(0u64, 1)];
                 let progress = builder
@@ -5966,7 +5964,7 @@ pub(crate) mod tests {
                     .set_checked_progress_channels(
                         channels,
                         &tasks,
-                        wakes[worker].clone(),
+                        wake.clone(),
                         WorkerContext::new(worker, 2).unwrap(),
                     )
                     .unwrap();

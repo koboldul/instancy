@@ -240,6 +240,35 @@ impl LinkIdentity {
     }
 }
 
+pub(super) const REFUSAL_WORKERS: u16 = 1;
+pub(super) const REFUSAL_CALLER: u16 = 2;
+pub(super) const REFUSAL_OUTPUT_DROPPED: u16 = 3;
+pub(super) const REFUSAL_CANCELLED: u16 = 4;
+pub(super) const REFUSAL_TRANSPORT: u16 = 5;
+pub(super) const REFUSAL_DEADLINE: u16 = 6;
+pub(super) const REFUSAL_CLEANUP: u16 = 7;
+pub(super) const REFUSAL_PEER_REFUSED: u16 = 8;
+pub(super) const REFUSAL_PEER_DISCONNECTED: u16 = 9;
+pub(super) const REFUSAL_PROTOCOL: u16 = 10;
+pub(super) const REFUSAL_STARTUP: u16 = 11;
+
+pub(super) fn refusal_code_label(code: u16) -> &'static str {
+    match code {
+        REFUSAL_WORKERS => "remote workers failed",
+        REFUSAL_CALLER => "remote caller reported failure",
+        REFUSAL_OUTPUT_DROPPED => "remote required output dropped before EOF",
+        REFUSAL_CANCELLED => "remote run was cancelled",
+        REFUSAL_TRANSPORT => "remote transport failed",
+        REFUSAL_DEADLINE => "remote finish deadline expired",
+        REFUSAL_CLEANUP => "remote cleanup failed",
+        REFUSAL_PEER_REFUSED => "remote peer observed another peer refusal",
+        REFUSAL_PEER_DISCONNECTED => "remote peer lost a cluster link",
+        REFUSAL_PROTOCOL => "remote checked protocol violation",
+        REFUSAL_STARTUP => "remote checked startup failed",
+        _ => "remote peer refused with unknown code",
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum PacketKind {
     StartReady,
@@ -247,6 +276,8 @@ pub(super) enum PacketKind {
     Yes,
     Receipt,
     Refused { code: u16 },
+    FifoFence,
+    FifoAck,
 }
 
 impl PacketKind {
@@ -258,6 +289,8 @@ impl PacketKind {
             Self::Yes => (2, 0),
             Self::Receipt => (3, 0),
             Self::Refused { code } => (4, code),
+            Self::FifoFence => (5, 0),
+            Self::FifoAck => (6, 0),
         };
         encode_packet(dst, PACKET_BYTES, |out| {
             identity.peer.write(PACKET_TAG, out)?;
@@ -289,6 +322,8 @@ impl PacketKind {
             2 => Ok(Self::Yes),
             3 => Ok(Self::Receipt),
             4 => Ok(Self::Refused { code }),
+            5 => Ok(Self::FifoFence),
+            6 => Ok(Self::FifoAck),
             _ => Err(ProtocolError::Kind { actual: tag }),
         }
     }
@@ -494,6 +529,10 @@ mod tests {
             PacketKind::decode_expected(&bytes, identity.reversed()),
             Err(ProtocolError::Peer)
         );
+        for kind in [PacketKind::FifoFence, PacketKind::FifoAck] {
+            kind.encode(identity, &mut bytes).unwrap();
+            assert_eq!(PacketKind::decode_expected(&bytes, identity).unwrap(), kind);
+        }
     }
 
     #[test]
