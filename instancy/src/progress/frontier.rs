@@ -4,6 +4,10 @@
 //! no element is less than or equal to any other element in the set. This is used
 //! to represent frontiers in progress tracking.
 
+#[cfg(feature = "transport")]
+use crate::communication::checked_budget::BudgetError;
+#[cfg(feature = "transport")]
+use crate::communication::checked_tasks::CheckedFailure;
 use crate::order::{PartialOrder, TotalOrder};
 
 /// A set of mutually incomparable elements of a partial order.
@@ -25,6 +29,26 @@ impl<T> Antichain<T> {
         Antichain {
             elements: Vec::new(),
         }
+    }
+
+    /// Creates an empty antichain with preallocated element capacity.
+    #[cfg(feature = "transport")]
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
+        Antichain {
+            elements: Vec::with_capacity(capacity),
+        }
+    }
+
+    /// Returns the preallocated element capacity of this antichain.
+    #[cfg(feature = "transport")]
+    pub(crate) fn capacity(&self) -> usize {
+        self.elements.capacity()
+    }
+
+    /// Releases spare element capacity on static summary antichains.
+    #[cfg(feature = "transport")]
+    pub(crate) fn shrink_to_fit(&mut self) {
+        self.elements.shrink_to_fit();
     }
 
     /// Creates a new singleton antichain containing one element.
@@ -94,6 +118,57 @@ impl<T: PartialOrder> Antichain<T> {
         self.elements.retain(|x| !element.less_equal(x));
         self.elements.push(element.clone());
         true
+    }
+
+    /// Replaces the frontier in place from an already-minimal sorted slice
+    /// without growing its prepaid capacity. Returns whether it changed.
+    #[cfg(feature = "transport")]
+    pub(crate) fn replace_sorted_slice_prepaid(
+        &mut self,
+        slice: &[T],
+    ) -> Result<bool, CheckedFailure>
+    where
+        T: Clone + PartialEq,
+    {
+        if self.elements.as_slice() == slice {
+            return Ok(false);
+        }
+        if slice.len() > self.elements.capacity() {
+            let elem_bytes = std::mem::size_of::<T>();
+            return Err(BudgetError::TooLarge {
+                requested: slice.len().saturating_mul(elem_bytes),
+                limit: self.elements.capacity().saturating_mul(elem_bytes),
+            }
+            .into());
+        }
+        self.elements.clear();
+        self.elements.extend_from_slice(slice);
+        Ok(true)
+    }
+
+    /// Inserts an element without growing the antichain's prepaid capacity.
+    #[cfg(feature = "transport")]
+    pub(crate) fn insert_prepaid(&mut self, element: T) -> Result<bool, CheckedFailure> {
+        if self.elements.iter().any(|x| x.less_equal(&element)) {
+            return Ok(false);
+        }
+        let evicted = self
+            .elements
+            .iter()
+            .filter(|x| element.less_equal(x))
+            .count();
+        let required = (self.elements.len() - evicted) + 1;
+        if required > self.elements.capacity() {
+            let elem_bytes = std::mem::size_of::<T>();
+            return Err(BudgetError::TooLarge {
+                requested: required.saturating_mul(elem_bytes),
+                limit: self.elements.capacity().saturating_mul(elem_bytes),
+            }
+            .into());
+        }
+        self.elements.retain(|x| !element.less_equal(x));
+        self.elements.push(element);
+        Ok(true)
     }
 
     /// Returns `true` if any element in the antichain is strictly less than `time`.

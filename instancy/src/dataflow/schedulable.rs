@@ -143,6 +143,23 @@ pub trait SchedulableOperator: Send {
         false
     }
 
+    #[cfg(feature = "transport")]
+    #[doc(hidden)]
+    fn supports_checked_producer(&self) -> bool {
+        false
+    }
+
+    #[cfg(feature = "transport")]
+    #[doc(hidden)]
+    fn prepare_checked_port_frontier(
+        &mut self,
+        _tasks: &crate::communication::checked_tasks::CheckedTasks,
+        _port: usize,
+        _slots: usize,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     /// Whether this operator has ready notifications that need processing.
     ///
     /// The executor checks this after progress propagation to re-enqueue
@@ -259,6 +276,8 @@ pub struct ChannelEndpoints {
     /// to build the worker's progress tracker, so factories can bind operators
     /// to the same progress state the executor will later observe.
     pub(crate) progress_reporters: Option<Arc<dyn Any + Send + Sync>>,
+    #[cfg(feature = "transport")]
+    pub(crate) checked: Option<crate::communication::checked_tasks::CheckedTasks>,
 }
 
 impl ChannelEndpoints {
@@ -301,8 +320,14 @@ impl ChannelEndpoints {
 
         let ledger = self
             .reporters()
-            .and_then(|r| r.consumed::<T>(self.operator, port))
-            .unwrap_or_default();
+            .and_then(|r| r.consumed::<T>(self.operator, port));
+        #[cfg(feature = "transport")]
+        if self.checked.is_some() && ledger.is_none() {
+            return Err(DataflowError::InvalidConfig(format!(
+                "checked operator `{operator}` has no progress ledger for input {port}",
+            ))
+            .into());
+        }
         #[cfg_attr(
             not(any(debug_assertions, feature = "progress-check", feature = "test-utils")),
             allow(unused_mut)
@@ -310,7 +335,7 @@ impl ChannelEndpoints {
         let mut input = crate::dataflow::shell::CountedInput::new(
             format!("{operator}:input{port}"),
             pull,
-            ledger,
+            ledger.unwrap_or_default(),
         );
         traced! {
             if crate::progress::trace::enabled() {
@@ -349,6 +374,18 @@ impl ChannelEndpoints {
     {
         use crate::dataflow::channels::pushpull::Push;
         use crate::error::{DataflowError, Error};
+        #[cfg(feature = "transport")]
+        if self.checked.is_some()
+            && self
+                .output_pushers
+                .get(port)
+                .is_some_and(|pushers| pushers.len() > 1)
+        {
+            return Err(DataflowError::InvalidConfig(format!(
+                "checked operator `{operator}` cannot fan out output {port}",
+            ))
+            .into());
+        }
         let pushers: Vec<Box<dyn Push<T, D>>> = self
             .take_port_pushers(port)
             .into_iter()
@@ -368,11 +405,15 @@ impl ChannelEndpoints {
 
         let ledger = self
             .reporters()
-            .and_then(|r| r.produced::<T>(self.operator, port))
-            .unwrap_or_default();
-        let reporter = self
-            .progress_reporter::<T>(self.operator, port)
-            .unwrap_or_default();
+            .and_then(|r| r.produced::<T>(self.operator, port));
+        let reporter = self.progress_reporter::<T>(self.operator, port);
+        #[cfg(feature = "transport")]
+        if self.checked.is_some() && (ledger.is_none() || reporter.is_none()) {
+            return Err(DataflowError::InvalidConfig(format!(
+                "checked operator `{operator}` has no progress buffers for output {port}",
+            ))
+            .into());
+        }
         #[cfg_attr(
             not(any(debug_assertions, feature = "progress-check", feature = "test-utils")),
             allow(unused_mut)
@@ -380,8 +421,8 @@ impl ChannelEndpoints {
         let mut output = crate::dataflow::shell::CountedOutput::new(
             format!("{operator}:output{port}"),
             push,
-            ledger,
-            reporter,
+            ledger.unwrap_or_default(),
+            reporter.unwrap_or_default(),
             self.wake_handle.clone(),
         );
         traced! {
@@ -486,6 +527,10 @@ pub struct ChannelFactory {
             ) -> crate::Result<ChannelPair>
             + Send,
     >,
+    #[cfg(feature = "transport")]
+    accounted: AccountedChannelFactory,
+    #[cfg(feature = "transport")]
+    checked_capacity: usize,
     /// Wraps a pair this factory built (monomorphized for its types).
     #[cfg(any(debug_assertions, feature = "progress-check"))]
     check_wrap: crate::progress::check::WrapFn,
@@ -501,6 +546,21 @@ pub struct ChannelFactory {
     check_cross_worker: bool,
     /// Closes a push end this factory built (monomorphized for its types).
     close_push: fn(Box<dyn Any + Send>),
+}
+
+#[cfg(feature = "transport")]
+enum AccountedChannelFactory {
+    Unsupported,
+    Pipeline(
+        Box<
+            dyn Fn(
+                    &crate::communication::checked_tasks::CheckedTasks,
+                    Option<crate::dataflow::channels::wake::WakeHandle>,
+                ) -> crate::Result<ChannelPair>
+                + Send,
+        >,
+    ),
+    Exchange,
 }
 
 /// Closes and drops a type-erased `Box<dyn Push<T, D, M>>`.
@@ -556,6 +616,10 @@ impl ChannelFactory {
                     Box::new(pull) as Box<dyn Any + Send>,
                 ))
             }),
+            #[cfg(feature = "transport")]
+            accounted: AccountedChannelFactory::Unsupported,
+            #[cfg(feature = "transport")]
+            checked_capacity: 0,
             #[cfg(any(debug_assertions, feature = "progress-check"))]
             check_wrap: crate::progress::check::wrap_pair::<T, D, M>,
             #[cfg(any(debug_assertions, feature = "progress-check"))]
@@ -566,6 +630,56 @@ impl ChannelFactory {
             check_cross_worker: false,
             close_push: close_push::<T, D, M>,
         }
+    }
+
+    pub(crate) fn pipeline<T, D>(capacity: usize, initial_capacity: Option<usize>) -> Self
+    where
+        T: crate::progress::timestamp::Timestamp,
+        D: Send + 'static,
+    {
+        use crate::dataflow::channels::pushpull::{Pull, Push};
+        let factory = Self::new(move |_ctx, wake| {
+            let (push, pull) = crate::dataflow::channels::bounded::bounded_channel_with_wake::<
+                T,
+                D,
+                (),
+            >(capacity, wake, initial_capacity);
+            Ok((
+                Box::new(push) as Box<dyn Push<T, D>>,
+                Box::new(pull) as Box<dyn Pull<T, D>>,
+            ))
+        });
+        #[cfg(feature = "transport")]
+        let factory = Self {
+            accounted: AccountedChannelFactory::Pipeline(Box::new(move |tasks, wake| {
+                let (push, pull) = crate::dataflow::channels::network::checked_local_channel::<T, D>(
+                    tasks, capacity, wake,
+                )?;
+                Ok((Box::new(push), Box::new(pull)))
+            })),
+            checked_capacity: capacity,
+            ..factory
+        };
+        factory
+    }
+
+    #[cfg(feature = "transport")]
+    pub(crate) fn with_accounted_exchange(mut self, checked: bool) -> Self {
+        if checked {
+            self.accounted = AccountedChannelFactory::Exchange;
+        }
+        self
+    }
+
+    #[cfg(feature = "transport")]
+    pub(crate) fn with_checked_capacity(mut self, capacity: usize) -> Self {
+        self.checked_capacity = capacity;
+        self
+    }
+
+    #[cfg(feature = "transport")]
+    pub(crate) fn checked_capacity(&self) -> usize {
+        self.checked_capacity
     }
 
     /// Create a channel pair for the given worker and wake handle.
@@ -600,7 +714,23 @@ impl ChannelFactory {
         check: &crate::progress::CheckCtx,
         source: crate::dataflow::stream::Slot,
         target: crate::dataflow::stream::Slot,
+        #[cfg(feature = "transport")] checked: Option<
+            &crate::communication::checked_tasks::CheckedTasks,
+        >,
     ) -> crate::Result<ChannelPair> {
+        #[cfg(feature = "transport")]
+        let pair = match (checked, &self.accounted) {
+            (Some(tasks), AccountedChannelFactory::Pipeline(build)) => build(tasks, wake_handle)?,
+            (Some(_), AccountedChannelFactory::Unsupported)
+            | (None, AccountedChannelFactory::Exchange) => {
+                return Err(crate::error::CommunicationError::InvalidSetup(
+                    "channel factory does not support the requested accounting mode".into(),
+                )
+                .into());
+            }
+            _ => self.build(ctx, wake_handle)?,
+        };
+        #[cfg(not(feature = "transport"))]
         let pair = self.build(ctx, wake_handle)?;
         #[cfg(any(debug_assertions, feature = "progress-check"))]
         if let Some(check) = check {
@@ -634,8 +764,19 @@ impl ChannelFactory {
         check: &crate::progress::CheckCtx,
         source: crate::dataflow::stream::Slot,
         target: crate::dataflow::stream::Slot,
+        #[cfg(feature = "transport")] checked: Option<
+            &crate::communication::checked_tasks::CheckedTasks,
+        >,
     ) -> crate::Result<Box<dyn Any + Send>> {
-        let (push, pull) = self.build_checked(ctx, wake_handle, check, source, target)?;
+        let (push, pull) = self.build_checked(
+            ctx,
+            wake_handle,
+            check,
+            source,
+            target,
+            #[cfg(feature = "transport")]
+            checked,
+        )?;
         (self.close_push)(push);
         Ok(pull)
     }

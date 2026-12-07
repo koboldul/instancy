@@ -28,8 +28,12 @@ use std::collections::btree_map::Entry;
 use std::fmt::Debug;
 use std::sync::{Arc, Mutex};
 
+#[cfg(feature = "transport")]
+use crate::communication::checked_tasks::{CheckedFailure, CheckedTasks};
 use crate::order::PartialOrder;
 use crate::progress::change_batch::ChangeBatch;
+#[cfg(feature = "transport")]
+use crate::progress::checked_reporter::CheckedReporter;
 use crate::progress::frontier::Antichain;
 use crate::progress::timestamp::Timestamp;
 
@@ -119,6 +123,26 @@ impl<S: Clone + Debug + PartialEq + PartialOrder> PortConnectivity<S> {
                 .map(move |(o, summary)| (i, o, summary))
         })
     }
+
+    /// Heap backing retained by this connectivity matrix.
+    #[cfg(feature = "transport")]
+    pub(crate) fn backing_bytes(&self) -> Option<usize> {
+        let mut bytes = self
+            .connectivity
+            .capacity()
+            .checked_mul(std::mem::size_of::<Vec<Antichain<S>>>())?;
+        for row in &self.connectivity {
+            bytes = bytes.checked_add(
+                row.capacity()
+                    .checked_mul(std::mem::size_of::<Antichain<S>>())?,
+            )?;
+            for antichain in row {
+                bytes = bytes
+                    .checked_add(antichain.capacity().checked_mul(std::mem::size_of::<S>())?)?;
+            }
+        }
+        Some(bytes)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -159,6 +183,8 @@ struct ReporterState<T: Timestamp> {
     /// capability stays in this mailbox until a commit drains it.
     #[cfg(any(debug_assertions, feature = "progress-check"))]
     released: Vec<(T, i64)>,
+    #[cfg(feature = "transport")]
+    checked: Option<CheckedReporter<T>>,
 }
 
 impl<T: Timestamp> ProgressReporter<T> {
@@ -171,6 +197,8 @@ impl<T: Timestamp> ProgressReporter<T> {
                 released_in_call: None,
                 #[cfg(any(debug_assertions, feature = "progress-check"))]
                 released: Vec::new(),
+                #[cfg(feature = "transport")]
+                checked: None,
             })),
             #[cfg(any(debug_assertions, feature = "progress-check"))]
             check: Arc::default(),
@@ -181,11 +209,65 @@ impl<T: Timestamp> ProgressReporter<T> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    #[cfg(feature = "transport")]
+    pub(crate) fn prepare_checked(
+        &self,
+        tasks: &CheckedTasks,
+        slots: usize,
+    ) -> Result<(), CheckedFailure> {
+        let mut state = self.state();
+        if state.checked.is_some() || !state.held.is_empty() || !state.pending.is_empty() {
+            return Err(CheckedFailure::Protocol(
+                "checked capability storage must be prepared before its first effect",
+            ));
+        }
+        state.checked = Some(CheckedReporter::new(tasks, slots)?);
+        Ok(())
+    }
+
+    #[cfg(feature = "transport")]
+    pub(crate) fn checked_capacity(&self) -> Option<usize> {
+        self.state().checked.as_ref().map(CheckedReporter::capacity)
+    }
+
+    #[cfg(feature = "transport")]
+    pub(crate) fn drain_checked(&self, visit: impl FnMut(&T, i64)) -> Result<(), CheckedFailure> {
+        let mut state = self.state();
+        if let Some(checked) = &mut state.checked {
+            self.visit_checked(checked, visit);
+        } else if !state.pending.is_empty() || !state.held.is_empty() {
+            return Err(CheckedFailure::Protocol(
+                "unadmitted capability effect reached checked progress",
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "transport")]
+    pub(crate) fn admit_checked_time(&self, time: &T) -> Result<(), CheckedFailure> {
+        self.state()
+            .checked
+            .as_mut()
+            .ok_or(CheckedFailure::Protocol(
+                "checked capability storage not prepared",
+            ))?
+            .admit(time)?;
+        Ok(())
+    }
+
     /// Record `n` capabilities at `time` as held without reporting them: an
     /// initial capability, which every tracker seeds from the physical plan
     /// (A4), is held by the operator from the start.
     pub(crate) fn seed_held(&self, time: T, n: i64) {
-        Self::hold(&mut self.state(), time, n);
+        let mut state = self.state();
+        #[cfg(feature = "transport")]
+        if let Some(checked) = &mut state.checked {
+            if let Err(error) = checked.update(&time, n, false, false) {
+                checked.refuse(error);
+            }
+            return;
+        }
+        Self::hold(&mut state, time, n);
     }
 
     /// Changes the held count at `time` by `diff`; a release during a logic
@@ -215,6 +297,13 @@ impl<T: Timestamp> ProgressReporter<T> {
     pub(crate) fn held_frontier(&self) -> Antichain<T> {
         let state = self.state();
         let mut frontier = Antichain::new();
+        #[cfg(feature = "transport")]
+        if let Some(checked) = &state.checked {
+            for time in checked.held() {
+                frontier.insert_ref(time);
+            }
+            return frontier;
+        }
         for (time, count) in &state.held {
             if *count > 0 {
                 frontier.insert_ref(time);
@@ -225,24 +314,46 @@ impl<T: Timestamp> ProgressReporter<T> {
 
     /// Whether this port holds any capability.
     pub(crate) fn holds_any(&self) -> bool {
-        !self.state().held.is_empty()
+        let state = self.state();
+        #[cfg(feature = "transport")]
+        if let Some(checked) = &state.checked {
+            return checked.held().next().is_some();
+        }
+        !state.held.is_empty()
     }
 
     /// A logic call starts: remember the capabilities released during it
     /// (see [`justifies`](Self::justifies)).
     pub(crate) fn begin_call(&self) {
-        self.state().released_in_call = Some(Antichain::new());
+        let mut state = self.state();
+        #[cfg(feature = "transport")]
+        if let Some(checked) = &mut state.checked {
+            checked.begin_call(true);
+            return;
+        }
+        state.released_in_call = Some(Antichain::new());
     }
 
     /// The logic call (and the check of its output) ended.
     pub(crate) fn end_call(&self) {
-        self.state().released_in_call = None;
+        let mut state = self.state();
+        #[cfg(feature = "transport")]
+        if let Some(checked) = &mut state.checked {
+            checked.begin_call(false);
+            return;
+        }
+        state.released_in_call = None;
     }
 
     /// The minimal times of the capabilities released during the current
     /// logic call.
     pub(crate) fn released_in_call(&self) -> Antichain<T> {
-        self.state().released_in_call.clone().unwrap_or_default()
+        let state = self.state();
+        #[cfg(feature = "transport")]
+        if let Some(checked) = &state.checked {
+            return Antichain::from_iter(checked.released_in_call().cloned());
+        }
+        state.released_in_call.clone().unwrap_or_default()
     }
 
     /// Whether a capability this port holds, or released during the current
@@ -251,6 +362,13 @@ impl<T: Timestamp> ProgressReporter<T> {
     /// the scan stops at the first that is: O(log n) for a total order.
     pub(crate) fn justifies(&self, time: &T) -> bool {
         let state = self.state();
+        #[cfg(feature = "transport")]
+        if let Some(checked) = &state.checked {
+            return checked
+                .held()
+                .chain(checked.released_in_call())
+                .any(|held| held.less_equal(time));
+        }
         state
             .released_in_call
             .as_ref()
@@ -303,14 +421,49 @@ impl<T: Timestamp> ProgressReporter<T> {
     /// Records a change: `+1` for a new capability, `-1` for a dropped one.
     pub fn update(&self, time: T, diff: i64) {
         let mut state = self.state();
+        #[cfg(feature = "transport")]
+        if let Some(checked) = &mut state.checked {
+            if let Err(error) = checked.update(&time, diff, true, false) {
+                checked.refuse(error);
+            }
+            return;
+        }
+        Self::update_legacy(&mut state, time, diff);
+    }
+
+    pub(crate) fn try_acquire(&self, time: T) -> crate::Result<()> {
+        let mut state = self.state();
+        #[cfg(feature = "transport")]
+        if let Some(checked) = &mut state.checked {
+            return checked
+                .update(&time, 1, true, false)
+                .map_err(Self::admission_error);
+        }
+        Self::update_legacy(&mut state, time, 1);
+        Ok(())
+    }
+
+    fn update_legacy(state: &mut ReporterState<T>, time: T, diff: i64) {
         state.pending.update(time.clone(), diff);
-        Self::hold(&mut state, time, diff);
+        Self::hold(state, time, diff);
+    }
+
+    #[cfg(feature = "transport")]
+    fn admission_error(error: CheckedFailure) -> crate::Error {
+        crate::error::CommunicationError::InvalidSetup(error.to_string()).into()
     }
 
     /// Records a dropped capability at `time` (`-1`), and its release in the
     /// checker's mailbox, under one lock.
     pub(crate) fn release(&self, time: T) {
         let mut state = self.state();
+        #[cfg(feature = "transport")]
+        if let Some(checked) = &mut state.checked {
+            if let Err(error) = checked.update(&time, -1, true, true) {
+                checked.refuse(error);
+            }
+            return;
+        }
         #[cfg(any(debug_assertions, feature = "progress-check"))]
         self.check_release(&mut state, &time);
         state.pending.update(time.clone(), -1);
@@ -323,17 +476,46 @@ impl<T: Timestamp> ProgressReporter<T> {
     /// ensure the frontier never sees an intermediate state.
     pub fn downgrade(&self, old_time: T, new_time: T) {
         let mut state = self.state();
+        #[cfg(feature = "transport")]
+        if let Some(checked) = &mut state.checked {
+            if let Err(error) = checked.downgrade(&old_time, &new_time) {
+                checked.refuse(error);
+            }
+            return;
+        }
+        self.downgrade_legacy(&mut state, old_time, new_time);
+    }
+
+    pub(crate) fn try_downgrade(&self, old_time: T, new_time: T) -> crate::Result<()> {
+        let mut state = self.state();
+        #[cfg(feature = "transport")]
+        if let Some(checked) = &mut state.checked {
+            return checked
+                .downgrade(&old_time, &new_time)
+                .map_err(Self::admission_error);
+        }
+        self.downgrade_legacy(&mut state, old_time, new_time);
+        Ok(())
+    }
+
+    fn downgrade_legacy(&self, state: &mut ReporterState<T>, old_time: T, new_time: T) {
         #[cfg(any(debug_assertions, feature = "progress-check"))]
-        self.check_release(&mut state, &old_time);
+        self.check_release(state, &old_time);
         state.pending.update(old_time.clone(), -1);
         state.pending.update(new_time.clone(), 1);
-        Self::hold(&mut state, old_time, -1);
-        Self::hold(&mut state, new_time, 1);
+        Self::hold(state, old_time, -1);
+        Self::hold(state, new_time, 1);
     }
 
     /// Drains all pending changes from this reporter, returning them as a vec.
     pub fn drain(&self) -> Vec<(T, i64)> {
         let mut state = self.state();
+        #[cfg(feature = "transport")]
+        if let Some(checked) = &mut state.checked {
+            let mut changes = Vec::new();
+            self.visit_checked(checked, |time, diff| changes.push((time.clone(), diff)));
+            return changes;
+        }
         let changes = state.pending.drain().collect();
         #[cfg(any(debug_assertions, feature = "progress-check"))]
         {
@@ -347,6 +529,11 @@ impl<T: Timestamp> ProgressReporter<T> {
     /// Drains pending changes into the given `ChangeBatch`.
     pub fn drain_into(&self, target: &mut ChangeBatch<T>) {
         let mut state = self.state();
+        #[cfg(feature = "transport")]
+        if let Some(checked) = &mut state.checked {
+            self.visit_checked(checked, |time, diff| target.update(time.clone(), diff));
+            return;
+        }
         state.pending.drain_into(target);
         #[cfg(any(debug_assertions, feature = "progress-check"))]
         {
@@ -358,7 +545,27 @@ impl<T: Timestamp> ProgressReporter<T> {
 
     /// Returns `true` if there are no pending (unread) changes.
     pub fn is_empty(&self) -> bool {
-        self.state().pending.is_empty()
+        let mut state = self.state();
+        #[cfg(feature = "transport")]
+        if let Some(checked) = &state.checked {
+            return checked.is_empty();
+        }
+        state.pending.is_empty()
+    }
+
+    #[cfg(feature = "transport")]
+    fn visit_checked(&self, checked: &mut CheckedReporter<T>, mut visit: impl FnMut(&T, i64)) {
+        checked.drain(|time, diff, releases| {
+            if diff != 0 {
+                visit(time, diff);
+            }
+            #[cfg(any(debug_assertions, feature = "progress-check"))]
+            if releases != 0 {
+                self.check_hold(time, -releases);
+            }
+            #[cfg(not(any(debug_assertions, feature = "progress-check")))]
+            let _ = releases;
+        });
     }
 }
 
@@ -383,15 +590,103 @@ impl<T: Timestamp> Default for ProgressReporter<T> {
 /// logic until the consumer's logic takes it.
 #[derive(Clone, Debug)]
 pub struct PortLedger<T: Timestamp> {
-    inner: Arc<Mutex<ChangeBatch<T>>>,
+    inner: Arc<Mutex<LedgerBuffer<T>>>,
+}
+
+enum LedgerBuffer<T> {
+    Legacy(ChangeBatch<T>),
+    #[cfg(feature = "transport")]
+    Checked {
+        change: Option<(T, i64)>,
+        tasks: CheckedTasks,
+    },
+}
+
+impl<T: Timestamp> std::fmt::Debug for LedgerBuffer<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Legacy(batch) => batch.fmt(f),
+            #[cfg(feature = "transport")]
+            Self::Checked { change, .. } => change.fmt(f),
+        }
+    }
 }
 
 impl<T: Timestamp> PortLedger<T> {
     /// An empty ledger.
     pub fn new() -> Self {
         Self {
-            inner: Arc::new(Mutex::new(ChangeBatch::new())),
+            inner: Arc::new(Mutex::new(LedgerBuffer::Legacy(ChangeBatch::new()))),
         }
+    }
+
+    #[cfg(feature = "transport")]
+    pub(crate) fn prepare_checked(&self, tasks: &CheckedTasks) -> Result<(), CheckedFailure> {
+        let mut buffer = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let LedgerBuffer::Legacy(batch) = &mut *buffer {
+            if batch.is_empty() {
+                *buffer = LedgerBuffer::Checked {
+                    change: None,
+                    tasks: tasks.clone(),
+                };
+                return Ok(());
+            }
+        }
+        Err(CheckedFailure::Protocol(
+            "checked port must be prepared before its first effect",
+        ))
+    }
+
+    #[cfg(feature = "transport")]
+    pub(crate) fn is_checked(&self) -> bool {
+        matches!(
+            *self.inner.lock().unwrap_or_else(|e| e.into_inner()),
+            LedgerBuffer::Checked { .. }
+        )
+    }
+
+    #[cfg(feature = "transport")]
+    pub(crate) fn take_checked(&self) -> Result<Option<(T, i64)>, CheckedFailure> {
+        match &mut *self.inner.lock().unwrap_or_else(|e| e.into_inner()) {
+            LedgerBuffer::Checked { change, .. } => Ok(change.take()),
+            LedgerBuffer::Legacy(batch) => {
+                if batch.is_empty() {
+                    Ok(None)
+                } else {
+                    Err(CheckedFailure::Protocol(
+                        "unadmitted port effect reached checked progress",
+                    ))
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "transport")]
+    pub(crate) fn record_step(&self, time: T, diff: i64) -> crate::Result<()> {
+        let mut buffer = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let LedgerBuffer::Checked { change, .. } = &mut *buffer else {
+            return Err(ProgressReporter::<T>::admission_error(
+                CheckedFailure::Protocol("checked port ledger not prepared"),
+            ));
+        };
+        Self::record_checked(change, time, diff).map_err(ProgressReporter::<T>::admission_error)
+    }
+
+    #[cfg(feature = "transport")]
+    fn record_checked(
+        change: &mut Option<(T, i64)>,
+        time: T,
+        diff: i64,
+    ) -> Result<(), CheckedFailure> {
+        if diff != 0 {
+            if change.is_some() {
+                return Err(CheckedFailure::Protocol(
+                    "checked port was not committed before its next effect",
+                ));
+            }
+            *change = Some((time, diff));
+        }
+        Ok(())
     }
 
     /// Adds every change of `changes` to the ledger, draining `changes`.
@@ -399,32 +694,46 @@ impl<T: Timestamp> PortLedger<T> {
         if changes.is_empty() {
             return;
         }
-        changes.drain_into(&mut self.inner.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut buffer = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match &mut *buffer {
+            LedgerBuffer::Legacy(batch) => changes.drain_into(batch),
+            #[cfg(feature = "transport")]
+            LedgerBuffer::Checked { tasks, .. } => tasks.fail(CheckedFailure::Protocol(
+                "unbounded batch reached a checked port ledger",
+            )),
+        }
     }
 
     /// Adds `diff` records at `time`.
     pub(crate) fn update(&self, time: T, diff: i64) {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .update(time, diff);
+        let mut buffer = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match &mut *buffer {
+            LedgerBuffer::Legacy(batch) => batch.update(time, diff),
+            #[cfg(feature = "transport")]
+            LedgerBuffer::Checked { change, tasks } => {
+                if let Err(error) = Self::record_checked(change, time, diff) {
+                    tasks.fail(error);
+                }
+            }
+        }
     }
 
     /// Drains the recorded counts.
     pub fn drain(&self) -> Vec<(T, i64)> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .drain()
-            .collect()
+        match &mut *self.inner.lock().unwrap_or_else(|e| e.into_inner()) {
+            LedgerBuffer::Legacy(batch) => batch.drain().collect(),
+            #[cfg(feature = "transport")]
+            LedgerBuffer::Checked { change, .. } => change.take().into_iter().collect(),
+        }
     }
 
     /// Whether nothing is recorded.
     pub fn is_empty(&self) -> bool {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_empty()
+        match &mut *self.inner.lock().unwrap_or_else(|e| e.into_inner()) {
+            LedgerBuffer::Legacy(batch) => batch.is_empty(),
+            #[cfg(feature = "transport")]
+            LedgerBuffer::Checked { change, .. } => change.is_none(),
+        }
     }
 }
 

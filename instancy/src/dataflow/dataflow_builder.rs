@@ -49,6 +49,8 @@ use crate::dataflow::schedulable::{ChannelEndpoints, ChannelFactory, OperatorFac
 use crate::dataflow::stage::StageId;
 use crate::dataflow::stream::Slot;
 use crate::dataflow::wired_operators::{self as wired, AsyncLogicFn};
+#[cfg(feature = "transport")]
+use crate::dataflow::{CheckedNotifyEvent, CheckedNotifyOutput, checked_producer};
 use crate::error::{DataflowError, Error, Result};
 use crate::order::Product;
 use crate::progress::change_batch::ChangeBatch;
@@ -209,6 +211,14 @@ pub trait IterateInner: Timestamp {}
 #[cfg(not(feature = "transport"))]
 impl<T: Timestamp> IterateInner for T {}
 
+pub(crate) enum PortWiringMode {
+    Legacy(ChannelMode),
+    #[cfg(feature = "transport")]
+    Checked(crate::communication::checked_tasks::CheckedTasks),
+}
+
+type WiredPort = (OperatorFactory, Box<dyn std::any::Any + Send>);
+
 /// Type-erased closure for wiring an input port during spawn().
 /// Captures the data type D and creates:
 /// - An OperatorFactory for the ChannelSourceOperator
@@ -220,8 +230,8 @@ pub(crate) type InputPortWiring = Box<
     dyn FnMut(
             std::sync::Arc<std::sync::atomic::AtomicUsize>, // external_inputs_open counter
             WakeHandle,                                     // executor wake handle
-            ChannelMode,                                    // sync vs async channel backend
-        ) -> (OperatorFactory, Box<dyn std::any::Any + Send>)
+            PortWiringMode,
+        ) -> Result<WiredPort>
         // (factory, InputSender or AsyncInputSender)
         + Send,
 >;
@@ -232,10 +242,8 @@ pub(crate) type InputPortWiring = Box<
 /// - An OutputReceiver or AsyncOutputReceiver (as Box<dyn Any + Send>) for the caller
 ///
 /// Changed from `FnOnce` to `FnMut` to support multi-worker materialization.
-pub(crate) type OutputPortWiring = Box<
-    dyn FnMut(ChannelMode, Option<WakeHandle>) -> (OperatorFactory, Box<dyn std::any::Any + Send>)
-        + Send,
->;
+pub(crate) type OutputPortWiring =
+    Box<dyn FnMut(PortWiringMode, Option<WakeHandle>) -> Result<WiredPort> + Send>;
 
 /// Type-erased closure for wiring an async source during spawn().
 ///
@@ -672,6 +680,19 @@ impl<T: Timestamp> DataflowBuilder<T> {
             let wiring: InputPortWiring =
                 Box::new(move |external_inputs_open, wake_handle, mode| {
                     use crate::dataflow::channel_operators::{InputGate, InputRecv, InputSender};
+                    let mode = match mode {
+                        PortWiringMode::Legacy(mode) => mode,
+                        #[cfg(feature = "transport")]
+                        PortWiringMode::Checked(tasks) => {
+                            return checked_producer::wire_input::<T, D>(
+                                wiring_name.clone(),
+                                op_idx,
+                                &tasks,
+                                wake_handle,
+                                external_inputs_open,
+                            );
+                        }
+                    };
 
                     // Build the factory + sender based on channel mode.
                     // The factory closure captures the receiver; the sender is
@@ -695,7 +716,7 @@ impl<T: Timestamp> DataflowBuilder<T> {
                             );
 
                             let sender_any: Box<dyn std::any::Any + Send> = Box::new(sender);
-                            (factory, sender_any)
+                            Ok((factory, sender_any))
                         }
                         ChannelMode::Async => {
                             use crate::dataflow::channel_operators::AsyncInputSender;
@@ -717,7 +738,7 @@ impl<T: Timestamp> DataflowBuilder<T> {
                             );
 
                             let sender_any: Box<dyn std::any::Any + Send> = Box::new(sender);
-                            (factory, sender_any)
+                            Ok((factory, sender_any))
                         }
                     }
                 });
@@ -2130,6 +2151,56 @@ impl<T: Timestamp, D: Clone + Send + 'static> Pipe<T, D> {
         self.add_unary_notify_internal(name, capacity, logic)
     }
 
+    /// Run one checked callback per input batch or ready notification.
+    ///
+    /// `max_output_records` is the maximum emitted across that one event.
+    /// A new input time must fit alongside the `max_pending_times` distinct
+    /// notification times before the callback runs. Request a notification
+    /// using [`CheckedNotifyOutput::notify`]; requests for one time coalesce.
+    /// Accepted output is retried by the runtime, never by re-running the
+    /// callback. This operator requires checked cluster execution.
+    #[cfg(feature = "transport")]
+    pub fn unary_notify_checked<D2, L>(
+        mut self,
+        name: impl Into<String>,
+        max_output_records: usize,
+        max_pending_times: std::num::NonZeroUsize,
+        logic: L,
+    ) -> Pipe<T, D2>
+    where
+        D2: Clone + Send + 'static,
+        L: FnMut(CheckedNotifyEvent<'_, T, D>, &mut CheckedNotifyOutput<D2>) -> Result<()>
+            + Clone
+            + Send
+            + 'static,
+    {
+        let capacity = self.resolve_capacity();
+        self.add_notify_with_factory(
+            name.into(),
+            capacity,
+            "unary_notify_checked",
+            move |name, index, stage, mut endpoints, _| {
+                let tasks = endpoints.checked.clone().ok_or_else(|| {
+                    DataflowError::InvalidConfig(format!(
+                        "operator `{name}` requires checked cluster execution"
+                    ))
+                })?;
+                let input = endpoints.take_input::<T, D>(0, &name)?;
+                let output = endpoints.take_output::<T, D2>(0, &name)?;
+                checked_producer::notify(
+                    name,
+                    index,
+                    stage,
+                    &tasks,
+                    input,
+                    output,
+                    (max_output_records, max_pending_times),
+                    logic.clone(),
+                )
+            },
+        )
+    }
+
     /// Apply an async unary operator that spawns tokio tasks for each input batch.
     ///
     /// Unlike [`unary`](Self::unary) which processes data synchronously during
@@ -3332,6 +3403,23 @@ impl<T: Timestamp, D: Clone + Send + 'static> Pipe<T, D> {
             #[allow(unused_variables)]
             let wiring: OutputPortWiring = Box::new(move |mode, wake_handle| {
                 use crate::dataflow::channel_operators::{OutputReceiver, OutputSend};
+                let mode = match mode {
+                    PortWiringMode::Legacy(mode) => mode,
+                    #[cfg(feature = "transport")]
+                    PortWiringMode::Checked(tasks) => {
+                        let wake = wake_handle.ok_or_else(|| {
+                            DataflowError::InvalidConfig(
+                                "checked output requires an executor wake handle".into(),
+                            )
+                        })?;
+                        return checked_producer::wire_output::<T, D>(
+                            sink_name.clone(),
+                            op_idx,
+                            &tasks,
+                            wake,
+                        );
+                    }
+                };
 
                 match mode {
                     ChannelMode::Sync => {
@@ -3363,7 +3451,7 @@ impl<T: Timestamp, D: Clone + Send + 'static> Pipe<T, D> {
                             });
 
                         let receiver_any: Box<dyn std::any::Any + Send> = Box::new(receiver);
-                        (factory, receiver_any)
+                        Ok((factory, receiver_any))
                     }
                     ChannelMode::Async => {
                         use crate::dataflow::channel_operators::AsyncOutputReceiver;
@@ -3397,7 +3485,7 @@ impl<T: Timestamp, D: Clone + Send + 'static> Pipe<T, D> {
                             });
 
                         let receiver_any: Box<dyn std::any::Any + Send> = Box::new(receiver);
-                        (factory, receiver_any)
+                        Ok((factory, receiver_any))
                     }
                 }
             });
@@ -3414,15 +3502,7 @@ impl<T: Timestamp, D: Clone + Send + 'static> Pipe<T, D> {
 
             // Channel factory for the input edge
             let edge_idx = state.graph.edges().len() - 1;
-            let chan_factory: ChannelFactory =
-                ChannelFactory::new(move |_ctx, wake: Option<WakeHandle>| {
-                    let (push, pull) =
-                        bounded_channel_with_wake::<T, D, ()>(capacity, wake.clone(), prealloc);
-                    Ok((
-                        Box::new(push) as Box<dyn Push<T, D>>,
-                        Box::new(pull) as Box<dyn Pull<T, D>>,
-                    ))
-                });
+            let chan_factory = ChannelFactory::pipeline::<T, D>(capacity, prealloc);
             state.channel_factories.push((edge_idx, chan_factory));
         }
 
@@ -3490,6 +3570,16 @@ fn projected_output_wiring<T: Timestamp, D: Send + 'static>(
     };
 
     Box::new(move |mode, wake_handle| {
+        let mode = match mode {
+            PortWiringMode::Legacy(mode) => mode,
+            #[cfg(feature = "transport")]
+            PortWiringMode::Checked(_) => {
+                return Err(DataflowError::InvalidConfig(
+                    "projected output is not supported in a checked run".into(),
+                )
+                .into());
+            }
+        };
         let (sender, receiver_any): (
             OutputSend<ErasedOutputEvent<D>>,
             Box<dyn std::any::Any + Send>,
@@ -3536,7 +3626,7 @@ fn projected_output_wiring<T: Timestamp, D: Send + 'static>(
             )
             .boxed())
         });
-        (factory, receiver_any)
+        Ok((factory, receiver_any))
     })
 }
 
@@ -4250,6 +4340,12 @@ impl<T: Timestamp, D: Clone + Send + 'static> Pipe<T, D> {
                     let name = name_clone.clone();
                     let input = endpoints.take_input::<T, D>(0, &name)?;
                     let output = endpoints.take_output::<T, D>(0, &name)?;
+                    #[cfg(feature = "transport")]
+                    if let Some(tasks) = &endpoints.checked {
+                        return checked_producer::forward(
+                            name, op_idx, stage_id, tasks, input, output,
+                        );
+                    }
                     Ok(wired::unary(name, op_idx, stage_id, wired_logic, input, output).boxed())
                 });
             state.operator_factories.push((op_idx, factory));
@@ -4257,15 +4353,7 @@ impl<T: Timestamp, D: Clone + Send + 'static> Pipe<T, D> {
             // Channel factory — pipeline placeholder for single-worker.
             // spawn_multi replaces this with shared exchange factories.
             let edge_idx = state.graph.edges().len() - 1;
-            let chan_factory: ChannelFactory =
-                ChannelFactory::new(move |_ctx, wake: Option<WakeHandle>| {
-                    let (push, pull) =
-                        bounded_channel_with_wake::<T, D, ()>(capacity, wake.clone(), prealloc);
-                    Ok((
-                        Box::new(push) as Box<dyn Push<T, D>>,
-                        Box::new(pull) as Box<dyn Pull<T, D>>,
-                    ))
-                });
+            let chan_factory = ChannelFactory::pipeline::<T, D>(capacity, prealloc);
             state.channel_factories.push((edge_idx, chan_factory));
 
             // Store exchange factory creator for multi-worker.
@@ -4641,15 +4729,6 @@ impl<T: Timestamp, D: Clone + Send + 'static> Pipe<T, D> {
         }
     }
 
-    /// Internal implementation for `unary_notify`.
-    ///
-    /// This is nearly identical to `add_unary_with_handles`, but:
-    /// 1. Captures a `ProgressReporter<T>` from the subgraph builder's per-operator
-    ///    progress buffers. This reporter is shared with the `ProgressTracker` and
-    ///    enables the operator's `NotifyContext` to create output capabilities.
-    /// 2. Creates a `WiredUnaryNotifyOperator` instead of `WiredUnaryOperator`.
-    ///    The notify variant owns a `Notificator<T>` and manages held capabilities
-    ///    to prevent premature downstream frontier advancement while data is buffered.
     fn add_unary_notify_internal<D2, L>(
         &self,
         name: impl Into<String>,
@@ -4667,7 +4746,49 @@ impl<T: Timestamp, D: Clone + Send + 'static> Pipe<T, D> {
             + Send
             + 'static,
     {
-        let name = name.into();
+        self.add_notify_with_factory(
+            name.into(),
+            capacity,
+            "unary_notify",
+            move |name, index, stage, mut endpoints, reporter| {
+                let input = endpoints.take_input::<T, D>(0, &name)?;
+                let mut output = endpoints.take_output::<T, D2>(0, &name)?;
+                if endpoints.progress_reporter::<T>(index, 0).is_none() {
+                    output.set_reporter(reporter.clone());
+                }
+                Ok(wired::notify(
+                    name,
+                    index,
+                    stage,
+                    logic.clone(),
+                    input,
+                    output,
+                    Antichain::from_elem(T::minimum()),
+                )
+                .boxed())
+            },
+        )
+    }
+
+    fn add_notify_with_factory<D2>(
+        &self,
+        name: String,
+        capacity: usize,
+        kind: &'static str,
+        mut build: impl FnMut(
+            String,
+            usize,
+            StageId,
+            ChannelEndpoints,
+            &ProgressReporter<T>,
+        )
+            -> Result<Box<dyn crate::dataflow::schedulable::SchedulableOperator>>
+        + Send
+        + 'static,
+    ) -> Pipe<T, D2>
+    where
+        D2: Clone + Send + 'static,
+    {
         let op_idx;
         let stage_id = StageId::new(0);
         let prealloc = self.state.borrow().channel_preallocate;
@@ -4683,7 +4804,7 @@ impl<T: Timestamp, D: Clone + Send + 'static> Pipe<T, D> {
                     op_idx, &name, stage_id, 1, 1,
                 ))
                 .unwrap_or_else(|e| state.builder_errors.push(e));
-            state.graph.set_operator_kind(op_idx, "unary_notify");
+            state.graph.set_operator_kind(op_idx, kind);
 
             // Edge from upstream
             state.graph.add_edge(crate::dataflow::graph::EdgeInfo::new(
@@ -4701,15 +4822,7 @@ impl<T: Timestamp, D: Clone + Send + 'static> Pipe<T, D> {
                 1,
                 PortConnectivity::identity(T::Summary::default()),
             ) {
-                Ok(progress) => {
-                    // Clone the ProgressReporter for output port 0.
-                    // This reporter is shared with the ProgressTracker — the tracker drains
-                    // changes from it during `collect_operator_progress()`. The operator uses
-                    // it via `NotifyContext::notify_at()` to create Capability<T> objects that
-                    // write +1/-1 to this reporter, which the tracker sees as pointstamp
-                    // changes that hold downstream frontiers.
-                    progress.reporter(0).clone()
-                }
+                Ok(progress) => progress.reporter(0).clone(),
                 Err(e) => {
                     state.builder_errors.push(e);
                     ProgressReporter::default()
@@ -4721,47 +4834,21 @@ impl<T: Timestamp, D: Clone + Send + 'static> Pipe<T, D> {
                 Location::target(op_idx, 0),
             );
 
-            // Operator factory — creates a WiredUnaryNotifyOperator with the
-            // captured progress reporter. The reporter is moved into the closure
-            // and then into the operator; since ProgressReporter is Arc-based,
-            // the ProgressTracker and operator share the same underlying buffer.
             let name_clone = name.clone();
-            let factory: OperatorFactory =
-                OperatorFactory::new(move |_ctx, mut endpoints: ChannelEndpoints| {
-                    let name = name_clone.clone();
-                    let logic = logic.clone();
-                    let input = endpoints.take_input::<T, D>(0, &name)?;
-                    let mut output = endpoints.take_output::<T, D2>(0, &name)?;
-                    if endpoints.progress_reporter::<T>(op_idx, 0).is_none() {
-                        output.set_reporter(progress_reporter.clone());
-                    }
-                    // The input frontier starts at [T::minimum()]; the executor
-                    // advances it after each progress propagation.
-                    let initial_frontier = Antichain::from_elem(T::minimum());
-                    Ok(wired::notify(
-                        name,
-                        op_idx,
-                        stage_id,
-                        logic,
-                        input,
-                        output,
-                        initial_frontier,
-                    )
-                    .boxed())
-                });
+            let factory = OperatorFactory::new(move |_ctx, endpoints| {
+                build(
+                    name_clone.clone(),
+                    op_idx,
+                    stage_id,
+                    endpoints,
+                    &progress_reporter,
+                )
+            });
             state.operator_factories.push((op_idx, factory));
 
             // Channel factory for the input edge
             let edge_idx = state.graph.edges().len() - 1;
-            let chan_factory: ChannelFactory =
-                ChannelFactory::new(move |_ctx, wake: Option<WakeHandle>| {
-                    let (push, pull) =
-                        bounded_channel_with_wake::<T, D, ()>(capacity, wake.clone(), prealloc);
-                    Ok((
-                        Box::new(push) as Box<dyn Push<T, D>>,
-                        Box::new(pull) as Box<dyn Pull<T, D>>,
-                    ))
-                });
+            let chan_factory = ChannelFactory::pipeline::<T, D>(capacity, prealloc);
             state.channel_factories.push((edge_idx, chan_factory));
         }
 

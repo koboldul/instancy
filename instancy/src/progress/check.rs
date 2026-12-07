@@ -106,7 +106,7 @@ use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
 use crate::dataflow::channels::envelope::{Envelope, Payload};
-use crate::dataflow::channels::pushpull::{Pull, Push};
+use crate::dataflow::channels::pushpull::{Pull, Push, ReceiveLease};
 use crate::dataflow::id::DataflowId;
 use crate::progress::frontier::Antichain;
 use crate::progress::timestamp::Timestamp;
@@ -2498,6 +2498,25 @@ impl<S: Timestamp, D: 'static, M: 'static> Push<S, D, M> for CheckedPush<S, D, M
         }
     }
 
+    #[cfg(feature = "transport")]
+    fn try_push_accounted(
+        &mut self,
+        envelope: Envelope<S, D, M>,
+        storage: crate::dataflow::channels::pushpull::ReceiveLease,
+    ) -> crate::dataflow::channels::pushpull::AccountedPushResult<S, D, M> {
+        self.offer(&envelope);
+        match self.inner.try_push_accounted(envelope, storage) {
+            Ok(()) => {
+                self.retry = None;
+                Ok(())
+            }
+            Err((error, envelope, storage)) => {
+                self.refused(&envelope);
+                Err((error, envelope, storage))
+            }
+        }
+    }
+
     fn flush(&mut self) -> crate::error::Result<()> {
         self.inner.flush()
     }
@@ -2542,11 +2561,15 @@ impl<S: Timestamp, D: 'static, M: 'static> crate::dataflow::channels::pushpull::
 
 impl<S: Timestamp, D: 'static, M: 'static> Pull<S, D, M> for CheckedPull<S, D, M> {
     fn pull(&mut self) -> Option<Envelope<S, D, M>> {
-        let envelope = self.inner.pull()?;
+        self.pull_accounted().map(|(envelope, _)| envelope)
+    }
+
+    fn pull_accounted(&mut self) -> Option<(Envelope<S, D, M>, ReceiveLease)> {
+        let (envelope, lease) = self.inner.pull_accounted()?;
         if let Payload::Data { time, data } = &envelope.payload {
             self.target.consumed(time, data.len() as i64);
         }
-        Some(envelope)
+        Some((envelope, lease))
     }
 
     fn is_exhausted(&self) -> bool {
@@ -2745,6 +2768,11 @@ impl<S: Timestamp, D, M> PendingOutput<S, D, M> {
     pub(crate) fn push_back(&mut self, envelope: Envelope<S, D, M>) {
         self.added(&envelope);
         self.queue.push_back(envelope);
+    }
+
+    #[cfg(feature = "transport")]
+    pub(crate) fn reserve_exact(&mut self, additional: usize) {
+        self.queue.reserve_exact(additional);
     }
 
     pub(crate) fn push_front(&mut self, envelope: Envelope<S, D, M>) {

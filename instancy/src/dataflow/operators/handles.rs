@@ -10,9 +10,16 @@
 //! that buffer data and emit on frontier advance. See the type-level docs for
 //! details on the progress-safety contract.
 
+#[cfg(feature = "transport")]
+use std::collections::LinkedList;
 use std::collections::VecDeque;
 use std::fmt;
 
+#[cfg(feature = "transport")]
+use crate::communication::checked_budget::{BudgetClass, BudgetLease};
+#[cfg(feature = "transport")]
+use crate::communication::checked_tasks::CheckedTasks;
+use crate::dataflow::channels::pushpull::ReceiveLease;
 use crate::error::{Error, Result};
 use crate::progress::capability::Capability;
 use crate::progress::change_batch::ChangeBatch;
@@ -20,6 +27,24 @@ use crate::progress::frontier::Antichain;
 use crate::progress::notificator::Notificator;
 use crate::progress::operate::ProgressReporter;
 use crate::progress::timestamp::Timestamp;
+
+struct InputBatch<T, D> {
+    time: T,
+    data: Vec<D>,
+    storage: ReceiveLease,
+}
+
+pub(crate) struct InputReceipt<T> {
+    pub(crate) consumed: (T, i64),
+    _storage: ReceiveLease,
+}
+
+#[cfg(feature = "transport")]
+impl<T> InputReceipt<T> {
+    pub(crate) fn into_parts(self) -> ((T, i64), ReceiveLease) {
+        (self.consumed, self._storage)
+    }
+}
 
 /// Operator-side handle for reading input data.
 ///
@@ -36,10 +61,15 @@ pub struct InputHandle<T: Timestamp, D> {
     name: String,
     /// Pending batches, stored as (time, data).
     pending: VecDeque<(T, Vec<D>)>,
+    #[cfg(feature = "transport")]
+    accounted: LinkedList<InputBatch<T, D>>,
     /// Whether the input is complete (no more data will arrive).
     exhausted: bool,
     /// The input's frontier in this worker's view.
     frontier: Antichain<T>,
+    /// Prepaid metadata lease for `frontier` in checked cluster runs.
+    #[cfg(feature = "transport")]
+    checked_frontier: Option<(CheckedTasks, BudgetLease)>,
     /// Records taken in the current logic call, not yet committed.
     consumed: ChangeBatch<T>,
     /// The current logic call's justification, and this input's index in it.
@@ -56,8 +86,12 @@ impl<T: Timestamp, D> InputHandle<T, D> {
         Self {
             name: name.into(),
             pending: VecDeque::new(),
+            #[cfg(feature = "transport")]
+            accounted: LinkedList::new(),
             exhausted: false,
             frontier: Antichain::from_elem(T::minimum()),
+            #[cfg(feature = "transport")]
+            checked_frontier: None,
             consumed: ChangeBatch::new(),
             justify: None,
             #[cfg(any(debug_assertions, feature = "progress-check"))]
@@ -89,18 +123,131 @@ impl<T: Timestamp, D> InputHandle<T, D> {
         }
     }
 
+    #[cfg(feature = "transport")]
+    pub(crate) const RECEIVE_SLOT_BYTES: usize =
+        std::mem::size_of::<InputBatch<T, D>>() + 2 * std::mem::size_of::<usize>();
+
+    pub(crate) fn push_accounted(
+        &mut self,
+        time: T,
+        data: Vec<D>,
+        storage: ReceiveLease,
+    ) -> Result<()> {
+        #[cfg(feature = "transport")]
+        {
+            if data.is_empty() {
+                return Ok(());
+            }
+            if (storage.is_accounted() && !self.pending.is_empty())
+                || (!storage.is_accounted() && !self.accounted.is_empty())
+            {
+                return Err(crate::error::CommunicationError::InvalidSetup(
+                    "input mixed checked and unchecked receive storage".into(),
+                )
+                .into());
+            }
+            if storage.is_accounted() {
+                #[cfg(any(debug_assertions, feature = "progress-check"))]
+                if let Some(check) = &self.check {
+                    check.add(&time, data.len());
+                }
+                // Free the queue node together with its reservation; a deque
+                // would keep its backing capacity after the last pop.
+                self.accounted.push_back(InputBatch {
+                    time,
+                    data,
+                    storage,
+                });
+                return Ok(());
+            }
+        }
+        #[cfg(not(feature = "transport"))]
+        let _ = storage;
+        self.push_vec(time, data);
+        Ok(())
+    }
+
+    fn pop_batch(&mut self) -> Option<InputBatch<T, D>> {
+        #[cfg(feature = "transport")]
+        if let Some(batch) = self.accounted.pop_front() {
+            return Some(batch);
+        }
+        self.pending.pop_front().map(|(time, data)| InputBatch {
+            time,
+            data,
+            storage: ReceiveLease::default(),
+        })
+    }
+
+    #[cfg(feature = "transport")]
+    pub(crate) fn peek_time(&self) -> Option<&T> {
+        self.accounted
+            .front()
+            .map(|batch| &batch.time)
+            .or_else(|| self.pending.front().map(|(time, _)| time))
+    }
+
     /// Mark this input as exhausted — no more data will arrive.
     pub(crate) fn mark_exhausted(&mut self) {
         self.exhausted = true;
     }
 
+    /// Reserve fixed frontier storage for checked cluster runs so updates
+    /// copy in place without allocating or growing.
+    #[cfg(feature = "transport")]
+    pub(crate) fn prepare_checked_frontier(
+        &mut self,
+        tasks: &CheckedTasks,
+        slots: usize,
+    ) -> Result<()> {
+        let slots = slots.max(1);
+        let bytes = slots
+            .checked_mul(std::mem::size_of::<T>())
+            .filter(|&bytes| bytes <= isize::MAX as usize)
+            .ok_or_else(|| {
+                Error::Communication(crate::error::CommunicationError::InvalidSetup(
+                    "checked input frontier storage overflow".into(),
+                ))
+            })?;
+        let lease = tasks
+            .budget()
+            .try_reserve(bytes, BudgetClass::Metadata)
+            .map_err(|error| {
+                Error::Communication(crate::error::CommunicationError::InvalidSetup(
+                    error.to_string(),
+                ))
+            })?;
+        let mut frontier = Antichain::with_capacity(slots);
+        let _ = frontier.insert_prepaid(T::minimum()).map_err(|error| {
+            Error::Communication(crate::error::CommunicationError::InvalidSetup(
+                error.to_string(),
+            ))
+        })?;
+        self.frontier = frontier;
+        self.checked_frontier = Some((tasks.clone(), lease));
+        Ok(())
+    }
+
     /// Set the input's frontier (the operator shell does, after each
     /// progress propagation). Returns whether it changed.
-    pub(crate) fn set_frontier(&mut self, frontier: Antichain<T>) -> bool {
-        if self.frontier == frontier {
+    pub(crate) fn set_frontier(&mut self, frontier: &Antichain<T>) -> bool {
+        #[cfg(feature = "transport")]
+        if let Some((tasks, _)) = &self.checked_frontier {
+            return match self
+                .frontier
+                .replace_sorted_slice_prepaid(frontier.elements())
+            {
+                Ok(changed) => changed,
+                Err(error) => {
+                    tasks.fail(error);
+                    false
+                }
+            };
+        }
+        if self.frontier == *frontier {
             return false;
         }
-        self.frontier = frontier;
+        self.frontier = frontier.clone();
         true
     }
 
@@ -123,13 +270,20 @@ impl<T: Timestamp, D> InputHandle<T, D> {
     /// must redeem the returned credit, with
     /// [`Credit::redeem`](crate::dataflow::shell::Credit::redeem), once the
     /// data is handed over or explicitly discarded.
-    pub(crate) fn next_on_credit(&mut self) -> Option<(T, Vec<D>, (T, i64))> {
-        let (time, data) = self.pending.pop_front()?;
+    pub(crate) fn next_on_credit(&mut self) -> Option<(T, Vec<D>, InputReceipt<T>)> {
+        let InputBatch {
+            time,
+            data,
+            storage,
+        } = self.pop_batch()?;
         #[cfg(any(debug_assertions, feature = "progress-check"))]
         if let Some(check) = &self.check {
             check.remove(&time, data.len());
         }
-        let credit = (time.clone(), data.len() as i64);
+        let credit = InputReceipt {
+            consumed: (time.clone(), data.len() as i64),
+            _storage: storage,
+        };
         Some((time, data, credit))
     }
 
@@ -140,33 +294,35 @@ impl<T: Timestamp, D> InputHandle<T, D> {
     /// from now on, the operator's logic is responsible for it.
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Option<(T, Vec<D>)> {
-        let batch = self.pending.pop_front();
-        if let Some((time, data)) = &batch {
-            #[cfg(any(debug_assertions, feature = "progress-check"))]
-            if let Some(check) = &self.check {
-                check.remove(time, data.len());
-            }
-            self.consumed.update(time.clone(), data.len() as i64);
-            if let Some((input, justify)) = &self.justify {
-                justify.consumed(*input, time);
-            }
+        let InputBatch { time, data, .. } = self.pop_batch()?;
+        #[cfg(any(debug_assertions, feature = "progress-check"))]
+        if let Some(check) = &self.check {
+            check.remove(&time, data.len());
         }
-        batch
+        self.consumed.update(time.clone(), data.len() as i64);
+        if let Some((input, justify)) = &self.justify {
+            justify.consumed(*input, &time);
+        }
+        Some((time, data))
     }
 
     /// Check if there are any pending batches.
     pub fn has_pending(&self) -> bool {
-        !self.pending.is_empty()
+        self.pending_count() != 0
     }
 
     /// Number of pending batches.
     pub fn pending_count(&self) -> usize {
-        self.pending.len()
+        #[cfg(feature = "transport")]
+        let accounted = self.accounted.len();
+        #[cfg(not(feature = "transport"))]
+        let accounted = 0;
+        self.pending.len() + accounted
     }
 
     /// Whether the input is complete (exhausted and no pending data).
     pub fn is_done(&self) -> bool {
-        self.exhausted && self.pending.is_empty()
+        self.exhausted && !self.has_pending()
     }
 
     /// Whether the input has been marked as exhausted: its channel has
@@ -192,7 +348,7 @@ impl<T: Timestamp + fmt::Debug, D: fmt::Debug> fmt::Debug for InputHandle<T, D> 
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("InputHandle")
             .field("name", &self.name)
-            .field("pending", &self.pending.len())
+            .field("pending", &self.pending_count())
             .field("exhausted", &self.exhausted)
             .finish()
     }

@@ -25,6 +25,11 @@
 //! or explicitly when data is read (via `iter()`, `drain()`, etc.). This amortizes
 //! the O(n log n) sort cost across many O(1) appends.
 
+#[cfg(feature = "transport")]
+use crate::communication::checked_budget::BudgetError;
+#[cfg(feature = "transport")]
+use crate::communication::checked_tasks::CheckedFailure;
+
 /// A collection of `(T, i64)` updates with lazy compaction.
 ///
 /// Updates are appended eagerly but compaction (sorting + consolidation) is deferred
@@ -57,6 +62,11 @@ impl<T> ChangeBatch<T> {
             updates: Vec::with_capacity(capacity),
             clean: 0,
         }
+    }
+
+    #[cfg(feature = "transport")]
+    pub(super) fn capacity(&self) -> usize {
+        self.updates.capacity()
     }
 
     /// Removes all updates.
@@ -102,6 +112,76 @@ impl<T: Ord> ChangeBatch<T> {
     pub fn extend<I: IntoIterator<Item = (T, i64)>>(&mut self, iter: I) {
         self.updates.extend(iter);
         self.maintain_bounds();
+    }
+
+    #[cfg(feature = "transport")]
+    pub(super) fn merge_prepaid(
+        &mut self,
+        changes: &mut [(T, i64)],
+        slots: usize,
+    ) -> Result<(), CheckedFailure>
+    where
+        T: Clone,
+    {
+        debug_assert_eq!(self.clean, self.updates.len());
+        debug_assert!(slots <= self.updates.capacity());
+        if changes.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
+            return Err(CheckedFailure::Protocol(
+                "checked progress deltas must be ordered and coalesced",
+            ));
+        }
+
+        let mut added = 0;
+        let mut removed = 0;
+        for (time, delta) in changes.iter() {
+            match self
+                .updates
+                .binary_search_by(|(existing, _)| existing.cmp(time))
+            {
+                Ok(index) => {
+                    let count = self.updates[index]
+                        .1
+                        .checked_add(*delta)
+                        .ok_or(CheckedFailure::Protocol("checked progress count overflow"))?;
+                    removed += usize::from(count == 0);
+                }
+                Err(_) => added += usize::from(*delta != 0),
+            }
+        }
+        let required = (self.updates.len() - removed).saturating_add(added);
+        if required > slots {
+            let entry_bytes = std::mem::size_of::<(T, i64)>();
+            return Err(BudgetError::TooLarge {
+                requested: required.saturating_mul(entry_bytes),
+                limit: slots * entry_bytes,
+            }
+            .into());
+        }
+
+        // Retire zero counts before inserting new ones. A full table can still
+        // apply a commit that moves a hold from one timestamp to another.
+        for (time, delta) in changes.iter_mut() {
+            if let Ok(index) = self
+                .updates
+                .binary_search_by(|(existing, _)| existing.cmp(time))
+            {
+                self.updates[index].1 += std::mem::take(delta);
+            }
+        }
+        if removed != 0 {
+            self.updates.retain(|(_, count)| *count != 0);
+        }
+        if added != 0 {
+            for (time, delta) in changes {
+                let count = std::mem::take(delta);
+                if count != 0 {
+                    self.updates.push((time.clone(), count));
+                }
+            }
+            self.updates.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        }
+        self.clean = self.updates.len();
+        Ok(())
     }
 
     /// Compacts the internal representation.

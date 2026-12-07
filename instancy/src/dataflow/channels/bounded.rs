@@ -54,6 +54,15 @@ pub fn bounded_channel<T: Timestamp, D: Send + 'static, M: Send + 'static>(
     bounded_channel_with_wake(capacity, None, None)
 }
 
+#[cfg(feature = "transport")]
+pub(crate) fn preallocated_storage_bytes<T: Timestamp, D, M>(capacity: usize) -> Option<usize> {
+    capacity
+        .checked_mul(std::mem::size_of::<Envelope<T, D, M>>())?
+        .checked_add(std::mem::size_of::<Mutex<SharedState<T, D, M>>>())?
+        .checked_add(std::mem::size_of::<AtomicBool>())?
+        .checked_add(4 * std::mem::size_of::<usize>())
+}
+
 /// Creates a bounded channel pair with a [`WakeHandle`] for executor notification.
 ///
 /// The `WakeHandle` is notified when:

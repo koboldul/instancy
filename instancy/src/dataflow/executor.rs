@@ -349,13 +349,22 @@ pub(crate) struct FusedStageTask {
     /// Operator positions (in the executor's `operators` vec) in topological order.
     /// These are physical positions, not logical operator indices.
     pub operator_positions: Vec<usize>,
+    checked_cursor: usize,
 }
 
 impl FusedStageTask {
+    fn new(operator_positions: Vec<usize>) -> Self {
+        Self {
+            operator_positions,
+            checked_cursor: 0,
+        }
+    }
+
     /// Activate all non-done operators in this stage in fused topological order.
     ///
-    /// Uses multi-pass semantics: keeps iterating until no operator makes progress
-    /// or the budget is exhausted. This matches the existing fused activation behavior.
+    /// Legacy stages repeat until no operator makes progress or the budget is
+    /// exhausted. A checked stage runs one pass per commit and resumes at its
+    /// first skipped operator if it uses the sweep budget.
     ///
     /// An operator that returns `BlockedOnBackpressure` keeps the dataflow alive
     /// (`any_progress`), but it neither starts another pass nor uses up the budget.
@@ -372,7 +381,7 @@ impl FusedStageTask {
     /// Returns `(any_progress, productive_activations, async_waiting_positions)`.
     #[allow(clippy::too_many_arguments)]
     fn activate(
-        &self,
+        &mut self,
         operators: &mut [Box<dyn SchedulableOperator>],
         done: &mut [bool],
         budget: usize,
@@ -381,6 +390,7 @@ impl FusedStageTask {
         catch_panics: bool,
         op_collectors: &[Option<Arc<OperatorMetricsCollector>>],
         timeline_collector: Option<&crate::metrics::TimelineCollector>,
+        checked: bool,
         should_stop: &dyn Fn() -> bool,
     ) -> Result<(bool, usize, Vec<usize>)> {
         let mut any_progress = false;
@@ -399,16 +409,26 @@ impl FusedStageTask {
             made_progress_this_pass = false;
             // Let cancellation take effect between passes rather than only
             // after the whole sweep budget is spent.
-            if !first_pass && should_stop() {
+            if !first_pass && (checked || should_stop()) {
                 break;
             }
             first_pass = false;
 
-            for &pos in &self.operator_positions {
+            let len = self.operator_positions.len();
+            let start = if checked {
+                std::mem::take(&mut self.checked_cursor)
+            } else {
+                0
+            };
+            for index in (start..len).chain(0..start) {
+                let pos = self.operator_positions[index];
                 if done[pos] {
                     continue;
                 }
                 if productive_activations >= budget {
+                    if checked {
+                        self.checked_cursor = index;
+                    }
                     return Ok((
                         any_progress,
                         productive_activations,
@@ -462,7 +482,7 @@ impl FusedStageTask {
                     }
                     ActivationOutcome::BlockedOnBackpressure => {
                         // Not progress on its own; see the method docs.
-                        any_progress = true;
+                        any_progress |= !checked;
                     }
                     ActivationOutcome::Done => {
                         productive_activations += 1;
@@ -647,7 +667,31 @@ impl<T: Timestamp> DataflowExecutor<T> {
         worker_context: WorkerContext,
         progress_reporters: Option<Arc<dyn std::any::Any + Send + Sync>>,
         check: crate::progress::CheckCtx,
+        #[cfg(feature = "transport")] checked: Option<
+            &crate::communication::checked_tasks::CheckedTasks,
+        >,
     ) -> Result<Self> {
+        #[cfg(feature = "transport")]
+        if checked.is_some() {
+            for op in graph.operators() {
+                if !matches!(
+                    graph.operator_kind(op.index),
+                    Some(
+                        "input"
+                            | "unary_notify_checked"
+                            | "exchange"
+                            | "exchange_by_hash"
+                            | "output"
+                    )
+                ) {
+                    return Err(DataflowError::InvalidConfig(format!(
+                        "operator `{}` does not support checked producer admission",
+                        op.name,
+                    ))
+                    .into());
+                }
+            }
+        }
         let edges = graph.edges();
         let feedback_edges = graph.feedback_edges();
         let total_edge_count = edges.len() + feedback_edges.len();
@@ -725,6 +769,8 @@ impl<T: Timestamp> DataflowExecutor<T> {
                     &check,
                     edge.source,
                     edge.target,
+                    #[cfg(feature = "transport")]
+                    checked,
                 )?;
                 op_input_pullers
                     .entry(edge.target.operator_index)
@@ -738,6 +784,8 @@ impl<T: Timestamp> DataflowExecutor<T> {
                 &check,
                 edge.source,
                 edge.target,
+                #[cfg(feature = "transport")]
+                checked,
             )?;
             // An exchange end whose operator does not run here holds no
             // channels of this worker and is dropped.
@@ -797,9 +845,19 @@ impl<T: Timestamp> DataflowExecutor<T> {
                 output_pushers,
                 wake_handle: Some(wake_handle.clone()),
                 progress_reporters: progress_reporters.clone(),
+                #[cfg(feature = "transport")]
+                checked: checked.cloned(),
             };
 
             let operator = factory.build(&plan.operator_context(worker, op_idx)?, endpoints)?;
+            #[cfg(feature = "transport")]
+            if checked.is_some() && !operator.supports_checked_producer() {
+                return Err(DataflowError::InvalidConfig(format!(
+                    "operator `{}` was not materialized as a checked producer",
+                    operator.name(),
+                ))
+                .into());
+            }
             let pos = operators.len();
             if op_idx < index_to_pos.len() {
                 index_to_pos[op_idx] = pos;
@@ -944,8 +1002,8 @@ impl<T: Timestamp> DataflowExecutor<T> {
     /// When an external `WakeHandle` is passed to `materialize()`, this returns
     /// that same handle — ensuring InputSenders, CancellationTokens, and
     /// internal channels all share a single notification path.
-    #[cfg(test)]
-    pub fn wake_handle(&self) -> WakeHandle {
+    #[cfg(any(test, feature = "transport"))]
+    pub(crate) fn wake_handle(&self) -> WakeHandle {
         self.wake_handle.clone()
     }
 
@@ -1316,9 +1374,7 @@ impl<T: Timestamp> DataflowExecutor<T> {
                 op_pos_to_task[pos] = task_idx;
             }
 
-            tasks.push(FusedStageTask {
-                operator_positions: positions,
-            });
+            tasks.push(FusedStageTask::new(positions));
         }
 
         let num_tasks = tasks.len();
@@ -1361,10 +1417,165 @@ impl<T: Timestamp> DataflowExecutor<T> {
     /// 2. Runs the reachability tracker to compute new frontiers.
     /// 3. Delivers frontier updates to the executor's per-operator notificators
     ///    and to notify-capable operators via `update_input_frontier()`.
+    /// Reserve prepaid frontier copies on every operator input port matching
+    /// the checked tracker's compiled implication slot widths, plus this
+    /// executor's own structural backing.
+    #[cfg(feature = "transport")]
+    pub(crate) fn prepare_checked_frontiers(
+        &mut self,
+        tasks: &crate::communication::checked_tasks::CheckedTasks,
+        tracker: &mut ProgressTracker<T>,
+    ) -> Result<()> {
+        for (op_idx, &pos) in self.index_to_pos.iter().enumerate() {
+            if pos == usize::MAX || pos >= self.operators.len() {
+                continue;
+            }
+            let ports = tracker.checked_input_port_count(op_idx);
+            for port in 0..ports {
+                if let Some(slots) = tracker.checked_input_frontier_slots(op_idx, port) {
+                    self.operators[pos].prepare_checked_port_frontier(tasks, port, slots)?;
+                }
+            }
+        }
+        self.operators.shrink_to_fit();
+        self.in_queue.shrink_to_fit();
+        self.done.shrink_to_fit();
+        self.async_waiting.shrink_to_fit();
+        self.index_to_pos.shrink_to_fit();
+        self.op_pos_to_task.shrink_to_fit();
+        self.task_in_queue.shrink_to_fit();
+        self.stage_tasks.shrink_to_fit();
+        for task in &mut self.stage_tasks {
+            task.operator_positions.shrink_to_fit();
+        }
+        self.successors_by_pos.shrink_to_fit();
+        self.predecessors_by_pos.shrink_to_fit();
+        for list in self
+            .successors_by_pos
+            .iter_mut()
+            .chain(self.predecessors_by_pos.iter_mut())
+        {
+            list.shrink_to_fit();
+        }
+        let overflow = || {
+            Error::Communication(crate::error::CommunicationError::InvalidSetup(
+                "checked executor backing overflow".into(),
+            ))
+        };
+        // Exclude inline `Option<ProgressTracker<T>>`, which is already charged
+        // by `ProgressTracker::prepare_checked_scope` and `Tracker::prepare_checked`.
+        let mut bytes = std::mem::size_of::<Self>()
+            .saturating_sub(std::mem::size_of::<Option<ProgressTracker<T>>>())
+            .checked_add(
+                self.operators
+                    .capacity()
+                    .checked_mul(std::mem::size_of::<Box<dyn SchedulableOperator>>())
+                    .ok_or_else(overflow)?,
+            )
+            .and_then(|b| {
+                b.checked_add(
+                    self.ready_queue
+                        .capacity()
+                        .checked_mul(std::mem::size_of::<usize>())?,
+                )
+            })
+            .and_then(|b| b.checked_add(self.in_queue.capacity()))
+            .and_then(|b| b.checked_add(self.done.capacity()))
+            .and_then(|b| b.checked_add(self.async_waiting.capacity()))
+            .and_then(|b| b.checked_add(self.task_in_queue.capacity()))
+            .and_then(|b| {
+                b.checked_add(
+                    self.index_to_pos
+                        .capacity()
+                        .checked_mul(std::mem::size_of::<usize>())?,
+                )
+            })
+            .and_then(|b| {
+                b.checked_add(
+                    self.op_pos_to_task
+                        .capacity()
+                        .checked_mul(std::mem::size_of::<usize>())?,
+                )
+            })
+            .and_then(|b| {
+                b.checked_add(
+                    self.stage_tasks
+                        .capacity()
+                        .checked_mul(std::mem::size_of::<FusedStageTask>())?,
+                )
+            })
+            .and_then(|b| {
+                b.checked_add(
+                    self.successors_by_pos
+                        .capacity()
+                        .checked_mul(std::mem::size_of::<Vec<usize>>())?,
+                )
+            })
+            .and_then(|b| {
+                b.checked_add(
+                    self.predecessors_by_pos
+                        .capacity()
+                        .checked_mul(std::mem::size_of::<Vec<usize>>())?,
+                )
+            })
+            .ok_or_else(overflow)?;
+        for task in &self.stage_tasks {
+            bytes = bytes
+                .checked_add(
+                    task.operator_positions
+                        .capacity()
+                        .checked_mul(std::mem::size_of::<usize>())
+                        .ok_or_else(overflow)?,
+                )
+                .ok_or_else(overflow)?;
+        }
+        for list in self
+            .successors_by_pos
+            .iter()
+            .chain(self.predecessors_by_pos.iter())
+        {
+            bytes = bytes
+                .checked_add(
+                    list.capacity()
+                        .checked_mul(std::mem::size_of::<usize>())
+                        .ok_or_else(overflow)?,
+                )
+                .ok_or_else(overflow)?;
+        }
+        let lease = tasks
+            .budget()
+            .try_reserve(
+                bytes,
+                crate::communication::checked_budget::BudgetClass::Metadata,
+            )
+            .map_err(|error| {
+                Error::Communication(crate::error::CommunicationError::InvalidSetup(
+                    error.to_string(),
+                ))
+            })?;
+        tracker
+            .attach_checked_executor_backing(lease)
+            .map_err(|error| {
+                Error::Communication(crate::error::CommunicationError::InvalidSetup(
+                    error.to_string(),
+                ))
+            })?;
+        Ok(())
+    }
+
     /// 4. Re-enqueues operators that have ready notifications.
     ///
     /// Returns true if any operator was newly activated.
     fn propagate_progress(&mut self) -> Result<bool> {
+        #[cfg(feature = "transport")]
+        if self
+            .progress_tracker
+            .as_ref()
+            .is_some_and(ProgressTracker::is_checked)
+        {
+            return self.propagate_progress_checked();
+        }
+
         let tracker = match &mut self.progress_tracker {
             Some(t) => t,
             None => return Ok(false),
@@ -1520,6 +1731,113 @@ impl<T: Timestamp> DataflowExecutor<T> {
         Ok(activated)
     }
 
+    #[cfg(feature = "transport")]
+    fn propagate_progress_checked(&mut self) -> Result<bool> {
+        let Some(tracker) = &mut self.progress_tracker else {
+            return Ok(false);
+        };
+        let _ = tracker.propagate()?;
+
+        let operators = &mut self.operators;
+        let notificators = &mut self.notificators;
+        let index_to_pos = &self.index_to_pos;
+        let dirty_len = tracker.dirty_operators().len();
+        for dirty_idx in 0..dirty_len {
+            let op_idx = tracker.dirty_operators()[dirty_idx];
+            if op_idx >= index_to_pos.len() {
+                continue;
+            }
+            let pos = index_to_pos[op_idx];
+            if pos == usize::MAX || pos >= operators.len() {
+                continue;
+            }
+            let operator = &mut operators[pos];
+            let mut notificator = notificators.get_mut(pos).and_then(Option::as_mut);
+            tracker
+                .visit_checked_input_frontiers(op_idx, &mut |port, frontier| match port {
+                    Some(port) => operator.update_port_frontier(port, frontier),
+                    None => {
+                        if let Some(antichain) = frontier.downcast_ref::<Antichain<T>>() {
+                            if let Some(notificator) = notificator.as_deref_mut() {
+                                notificator.update_frontier(antichain);
+                            }
+                        }
+                        operator.update_input_frontier(frontier);
+                    }
+                })
+                .map_err(|error| {
+                    Error::Communication(crate::error::CommunicationError::InvalidSetup(
+                        error.to_string(),
+                    ))
+                })?;
+        }
+
+        let mut activated = false;
+        if !self.stage_tasks.is_empty() {
+            for &op_idx in tracker.dirty_operators() {
+                if op_idx < index_to_pos.len() {
+                    let pos = index_to_pos[op_idx];
+                    if pos != usize::MAX && !self.done[pos] && pos < self.op_pos_to_task.len() {
+                        let task_idx = self.op_pos_to_task[pos];
+                        if task_idx != usize::MAX && !self.task_in_queue[task_idx] {
+                            self.ready_queue.push_back(task_idx);
+                            self.task_in_queue[task_idx] = true;
+                            activated = true;
+                        }
+                    }
+                }
+            }
+            for pos in 0..operators.len() {
+                if self.done[pos] {
+                    continue;
+                }
+                let executor_has_ready = pos < notificators.len()
+                    && notificators
+                        .get(pos)
+                        .and_then(|n| n.as_ref())
+                        .is_some_and(|n| n.has_ready());
+                let operator_has_ready = operators[pos].has_ready_notifications();
+                if (executor_has_ready || operator_has_ready) && pos < self.op_pos_to_task.len() {
+                    let task_idx = self.op_pos_to_task[pos];
+                    if task_idx != usize::MAX && !self.task_in_queue[task_idx] {
+                        self.ready_queue.push_back(task_idx);
+                        self.task_in_queue[task_idx] = true;
+                        activated = true;
+                    }
+                }
+            }
+        } else {
+            for &op_idx in tracker.dirty_operators() {
+                if op_idx < index_to_pos.len() {
+                    let pos = index_to_pos[op_idx];
+                    if pos != usize::MAX && !self.done[pos] && !self.in_queue[pos] {
+                        self.ready_queue.push_back(pos);
+                        self.in_queue[pos] = true;
+                        activated = true;
+                    }
+                }
+            }
+            for pos in 0..operators.len() {
+                if self.done[pos] || self.in_queue[pos] {
+                    continue;
+                }
+                let executor_has_ready = pos < notificators.len()
+                    && notificators
+                        .get(pos)
+                        .and_then(|n| n.as_ref())
+                        .is_some_and(|n| n.has_ready());
+                let operator_has_ready = operators[pos].has_ready_notifications();
+                if executor_has_ready || operator_has_ready {
+                    self.ready_queue.push_back(pos);
+                    self.in_queue[pos] = true;
+                    activated = true;
+                }
+            }
+        }
+
+        Ok(activated)
+    }
+
     /// The decision module: the only place that shuts operators down (S2a)
     /// and the only place that reports this worker's success (S2b). Runs
     /// right after a commit ([`propagate_progress`](Self::propagate_progress)),
@@ -1536,6 +1854,12 @@ impl<T: Timestamp> DataflowExecutor<T> {
     /// shuts down and the worker succeeds once all have.
     fn decide(&mut self) -> Result<Decision> {
         let mut shut_down = false;
+        #[cfg(feature = "transport")]
+        if let Some(tracker) = &mut self.progress_tracker {
+            if !tracker.can_close_checked_outputs()? {
+                return Ok(Decision::NotReady);
+            }
+        }
         for pos in 0..self.operators.len() {
             if self.done[pos] || !self.operators[pos].can_shut_down() {
                 continue;
@@ -1579,7 +1903,7 @@ impl<T: Timestamp> DataflowExecutor<T> {
                         uncollected = true;
                     }
                 } else {
-                    tracker.seal();
+                    tracker.try_seal()?;
                 }
             }
         }
@@ -1589,7 +1913,14 @@ impl<T: Timestamp> DataflowExecutor<T> {
             .progress_tracker
             .as_ref()
             .is_none_or(ProgressTracker::is_completed);
-        if !all_done || !scope_zero {
+        #[cfg(feature = "transport")]
+        let awaiting_checked_seals = self
+            .progress_tracker
+            .as_ref()
+            .is_some_and(ProgressTracker::awaiting_checked_seals);
+        #[cfg(not(feature = "transport"))]
+        let awaiting_checked_seals = false;
+        if !all_done || !scope_zero || awaiting_checked_seals {
             // Once every worker's seal is applied (its own included), no
             // further progress update can arrive: a non-zero raw count in
             // this worker's scope is an accounting bug, never a wait.
@@ -1783,6 +2114,7 @@ impl<T: Timestamp> DataflowExecutor<T> {
     /// itself every sweep while the consumer that would drain that channel,
     /// idle when last run, never ran again (a livelock).
     fn run_unfused_activation(&mut self) -> Result<bool> {
+        let checked = self.checked_producers();
         for pos in 0..self.operators.len() {
             if !self.done[pos] && !self.in_queue[pos] {
                 self.ready_queue.push_back(pos);
@@ -1835,7 +2167,7 @@ impl<T: Timestamp> DataflowExecutor<T> {
                 ActivationOutcome::BlockedOnBackpressure => {
                     self.ready_queue.push_back(pos);
                     self.in_queue[pos] = true;
-                    any_progress = true;
+                    any_progress |= !checked;
                 }
                 ActivationOutcome::Done => {
                     self.done[pos] = true;
@@ -1860,6 +2192,7 @@ impl<T: Timestamp> DataflowExecutor<T> {
     /// activations (BlockedOnBackpressure) are also free, and they don't start
     /// another pass on their own. See [`FusedStageTask::activate`] for why.
     fn run_fused_activation(&mut self) -> Result<bool> {
+        let checked = self.checked_producers();
         // Clear queue state at the start — fused mode ignores the ready_queue
         // but propagate_progress() uses in_queue to gate enqueuing. Keep state
         // consistent regardless of how we exit (normal or early budget return).
@@ -1890,16 +2223,27 @@ impl<T: Timestamp> DataflowExecutor<T> {
         let mut first_pass = true;
         while made_progress_this_pass {
             made_progress_this_pass = false;
-            if !first_pass && sweep_should_stop(&self.cancel, self.draining, self.drain_deadline) {
+            if !first_pass
+                && (checked || sweep_should_stop(&self.cancel, self.draining, self.drain_deadline))
+            {
                 break;
             }
             first_pass = false;
 
-            for &pos in &positions {
+            let start = if checked {
+                self.stage_task_cursor.min(positions.len())
+            } else {
+                0
+            };
+            for index in (start..positions.len()).chain(0..start) {
+                let pos = positions[index];
                 if self.done[pos] {
                     continue;
                 }
                 if productive_activations >= budget {
+                    if checked {
+                        self.stage_task_cursor = index;
+                    }
                     // Budget exhausted — report progress so we get another sweep.
                     return Ok(any_progress);
                 }
@@ -1919,7 +2263,7 @@ impl<T: Timestamp> DataflowExecutor<T> {
                         self.async_waiting[pos] = true;
                     }
                     ActivationOutcome::BlockedOnBackpressure => {
-                        any_progress = true;
+                        any_progress |= !checked;
                     }
                     ActivationOutcome::Done => {
                         productive_activations += 1;
@@ -1948,6 +2292,7 @@ impl<T: Timestamp> DataflowExecutor<T> {
     /// task therefore runs within a bounded number of sweeps, even if a task
     /// ahead of it keeps using up the whole budget.
     fn run_stage_task_activation(&mut self) -> Result<bool> {
+        let checked = self.checked_producers();
         // Always repopulate with all non-done tasks at the start of each sweep.
         // This ensures downstream stages are activated even when upstream stages
         // keep making progress (preventing starvation via bounded channels).
@@ -2016,6 +2361,7 @@ impl<T: Timestamp> DataflowExecutor<T> {
                 self.config.catch_panics,
                 &self.op_collectors,
                 self.timeline_collector.as_deref(),
+                checked,
                 &should_stop,
             )?;
 
@@ -2035,6 +2381,16 @@ impl<T: Timestamp> DataflowExecutor<T> {
         }
 
         Ok(any_progress)
+    }
+
+    fn checked_producers(&self) -> bool {
+        #[cfg(feature = "transport")]
+        return self
+            .progress_tracker
+            .as_ref()
+            .is_some_and(ProgressTracker::is_checked);
+        #[cfg(not(feature = "transport"))]
+        false
     }
 
     /// Execute one sweep of the activation loop.
@@ -2163,8 +2519,18 @@ impl<T: Timestamp> DataflowExecutor<T> {
             }
         }
 
-        // Activate operators — stage-task, fused, or unfused path.
-        let any_progress = if !self.stage_tasks.is_empty() {
+        // The prepaid commit covers at most one call of each producer in
+        // this sweep, regardless of how its activations are grouped.
+        #[cfg(feature = "transport")]
+        let admitted = match &mut self.progress_tracker {
+            Some(tracker) => tracker.admit_checked_sweep()?,
+            None => true,
+        };
+        #[cfg(not(feature = "transport"))]
+        let admitted = true;
+        let any_progress = if !admitted {
+            false
+        } else if !self.stage_tasks.is_empty() {
             self.run_stage_task_activation()?
         } else if self.fused_order.is_some() {
             self.run_fused_activation()?
@@ -3693,14 +4059,7 @@ mod tests {
         executor.predecessors_by_pos = vec![Vec::new(), vec![0]];
 
         // Set up stage tasks: op 0 in task 0, op 1 in task 1.
-        executor.stage_tasks = vec![
-            FusedStageTask {
-                operator_positions: vec![0],
-            },
-            FusedStageTask {
-                operator_positions: vec![1],
-            },
-        ];
+        executor.stage_tasks = vec![FusedStageTask::new(vec![0]), FusedStageTask::new(vec![1])];
         executor.op_pos_to_task = vec![0, 1];
         executor.task_in_queue = vec![false, false];
 
@@ -4994,9 +5353,7 @@ mod tests {
             activations: Arc::clone(&activations),
         })];
         let mut done = vec![false];
-        let task = FusedStageTask {
-            operator_positions: vec![0],
-        };
+        let mut task = FusedStageTask::new(vec![0]);
         let (any_progress, productive, async_waiting) = task
             .activate(
                 &mut operators,
@@ -5007,6 +5364,7 @@ mod tests {
                 false,
                 &[],
                 None,
+                false,
                 &|| false,
             )
             .unwrap();
@@ -5015,6 +5373,48 @@ mod tests {
         assert_eq!(productive, 0);
         assert!(async_waiting.is_empty());
         assert_eq!(activations.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[cfg(feature = "transport")]
+    #[test]
+    fn checked_stage_resumes_at_the_operator_skipped_by_the_budget() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let activations = [Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0))];
+        let mut operators: Vec<Box<dyn SchedulableOperator>> = activations
+            .iter()
+            .enumerate()
+            .map(|(index, count)| -> Box<dyn SchedulableOperator> {
+                Box::new(QueueProducer {
+                    index,
+                    queue: Arc::new(SharedQueue::default()),
+                    capacity: 4,
+                    remaining: 4,
+                    activations: Arc::clone(count),
+                })
+            })
+            .collect();
+        let mut task = FusedStageTask::new(vec![0, 1]);
+        let mut done = [false; 2];
+        for _ in 0..2 {
+            task.activate(
+                &mut operators,
+                &mut done,
+                1,
+                0,
+                None,
+                false,
+                &[],
+                None,
+                true,
+                &|| false,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            activations.map(|count| count.load(Ordering::SeqCst)),
+            [1, 1]
+        );
     }
 
     #[test]

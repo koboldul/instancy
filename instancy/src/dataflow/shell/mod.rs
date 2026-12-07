@@ -27,7 +27,13 @@ use std::any::Any;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+#[cfg(feature = "transport")]
+use crate::communication::checked_budget::{BudgetClass, BudgetLease};
+#[cfg(feature = "transport")]
+use crate::communication::checked_tasks::{CheckedFailure, CheckedTasks};
 use crate::dataflow::channels::envelope::{ControlSignal, Envelope, Payload};
+#[cfg(feature = "transport")]
+use crate::dataflow::channels::pushpull::ReceiveLease;
 use crate::dataflow::channels::pushpull::{Pull, Push};
 use crate::dataflow::channels::wake::WakeHandle;
 use crate::dataflow::operators::handles::{InputHandle, OutputHandle};
@@ -290,6 +296,8 @@ pub(crate) struct CountedInput<T: Timestamp, D: Send + 'static> {
     pull: Box<dyn Pull<T, D>>,
     handle: InputHandle<T, D>,
     ledger: PortLedger<T>,
+    #[cfg(feature = "transport")]
+    checked: bool,
     /// `(operator, port)`, for the flight recorder (`progress::trace`).
     #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
     trace_at: Option<(usize, usize)>,
@@ -314,6 +322,8 @@ impl<T: Timestamp, D: Send + 'static> CountedInput<T, D> {
             pull,
             handle,
             ledger,
+            #[cfg(feature = "transport")]
+            checked: false,
             #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
             trace_at: None,
         }
@@ -328,6 +338,20 @@ impl<T: Timestamp, D: Send + 'static> CountedInput<T, D> {
     /// The logic's view of the port.
     pub(crate) fn handle(&mut self) -> &mut InputHandle<T, D> {
         &mut self.handle
+    }
+
+    #[cfg(feature = "transport")]
+    pub(crate) fn prepare_checked(&mut self, tasks: &CheckedTasks) -> Result<()> {
+        self.ledger
+            .prepare_checked(tasks)
+            .map_err(checked_setup_error)?;
+        self.checked = true;
+        Ok(())
+    }
+
+    #[cfg(feature = "transport")]
+    pub(crate) fn consume_checked(&self, (time, count): (T, i64)) -> Result<()> {
+        self.ledger.record_step(time, count)
     }
 
     /// Whether data is waiting for the logic.
@@ -355,10 +379,20 @@ impl<T: Timestamp, D: Send + 'static> CountedInput<T, D> {
     /// Move what the channel delivered into the handle. An error envelope
     /// is fatal; a watermark is advisory and ignored.
     fn pull(&mut self, _: &ShellToken) -> Result<bool> {
+        #[cfg(feature = "transport")]
+        if self.checked && self.handle.has_pending() {
+            return Ok(false);
+        }
         let mut pulled = false;
-        while let Some(envelope) = self.pull.pull() {
+        while let Some((envelope, storage)) = self.pull.pull_accounted() {
             match envelope.payload {
                 Payload::Data { time, data } => {
+                    #[cfg(feature = "transport")]
+                    if self.checked && !storage.is_accounted() {
+                        return Err(checked_setup_error(CheckedFailure::Protocol(
+                            "checked input received unaccounted data",
+                        )));
+                    }
                     traced! {
                         if let Some((operator, port)) = self.trace_at {
                             use crate::progress::trace::{self, Ev, Kind, Site};
@@ -373,8 +407,12 @@ impl<T: Timestamp, D: Send + 'static> CountedInput<T, D> {
                             });
                         }
                     }
-                    self.handle.push_vec(time, data);
+                    self.handle.push_accounted(time, data, storage)?;
                     pulled = true;
+                    #[cfg(feature = "transport")]
+                    if self.checked {
+                        break;
+                    }
                 }
                 Payload::Control(ControlSignal::Watermark(_)) => {}
                 Payload::Control(ControlSignal::Error {
@@ -413,6 +451,8 @@ impl<T: Timestamp, D: Send + 'static> CountedInput<T, D> {
 pub(crate) struct CountedOutput<T: Timestamp, D: Send + 'static> {
     handle: OutputHandle<T, D>,
     retry: PendingOutput<T, D>,
+    #[cfg(feature = "transport")]
+    checked: Option<CheckedOutputStorage>,
     push: Box<dyn Push<T, D>>,
     ledger: PortLedger<T>,
     reporter: ProgressReporter<T>,
@@ -423,6 +463,18 @@ pub(crate) struct CountedOutput<T: Timestamp, D: Send + 'static> {
     /// `(operator, port)`, for the flight recorder (`progress::trace`).
     #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
     trace_at: Option<(usize, usize)>,
+}
+
+#[cfg(feature = "transport")]
+struct CheckedOutputStorage {
+    max_records: usize,
+    forwarded: ReceiveLease,
+    _prepaid: BudgetLease,
+}
+
+#[cfg(feature = "transport")]
+fn checked_setup_error(error: CheckedFailure) -> Error {
+    crate::error::CommunicationError::InvalidSetup(error.to_string()).into()
 }
 
 impl<T: Timestamp, D: Send + 'static> CountedOutput<T, D> {
@@ -452,6 +504,8 @@ impl<T: Timestamp, D: Send + 'static> CountedOutput<T, D> {
         Self {
             handle,
             retry,
+            #[cfg(feature = "transport")]
+            checked: None,
             push,
             ledger,
             reporter,
@@ -478,6 +532,68 @@ impl<T: Timestamp, D: Send + 'static> CountedOutput<T, D> {
     /// capabilities on it.
     pub(crate) fn reporter(&self) -> &ProgressReporter<T> {
         &self.reporter
+    }
+
+    #[cfg(feature = "transport")]
+    pub(crate) fn prepare_checked(
+        &mut self,
+        tasks: &CheckedTasks,
+        max_records: usize,
+        capability_slots: usize,
+    ) -> Result<()> {
+        let bytes = max_records
+            .checked_mul(std::mem::size_of::<D>())
+            .and_then(|bytes| bytes.checked_add(std::mem::size_of::<Envelope<T, D>>()))
+            .filter(|&bytes| bytes <= isize::MAX as usize && i64::try_from(max_records).is_ok())
+            .ok_or_else(|| {
+                checked_setup_error(CheckedFailure::Protocol("checked output storage overflow"))
+            })?;
+        let prepaid = tasks
+            .budget()
+            .try_reserve(bytes, BudgetClass::Metadata)
+            .map_err(|error| checked_setup_error(error.into()))?;
+        self.ledger
+            .prepare_checked(tasks)
+            .map_err(checked_setup_error)?;
+        self.reporter
+            .prepare_checked(tasks, capability_slots)
+            .map_err(checked_setup_error)?;
+        self.retry.reserve_exact(1);
+        self.checked = Some(CheckedOutputStorage {
+            max_records,
+            forwarded: ReceiveLease::default(),
+            _prepaid: prepaid,
+        });
+        Ok(())
+    }
+
+    #[cfg(feature = "transport")]
+    pub(crate) fn queue_checked(&mut self, time: T, batch: (Vec<D>, ReceiveLease)) -> Result<()> {
+        let checked = self.checked.as_mut().ok_or_else(|| {
+            checked_setup_error(CheckedFailure::Protocol(
+                "checked output storage not prepared",
+            ))
+        })?;
+        let (data, storage) = (&batch.0, &batch.1);
+        if !self.retry.is_empty()
+            || (!storage.is_accounted()
+                && (data.len() > checked.max_records
+                    || (std::mem::size_of::<D>() != 0 && data.capacity() > checked.max_records)))
+        {
+            return Err(checked_setup_error(CheckedFailure::Protocol(
+                "checked output exceeds its prepaid slot",
+            )));
+        }
+        if !data.is_empty() {
+            let count = i64::try_from(data.len()).map_err(|_| {
+                checked_setup_error(CheckedFailure::Protocol("checked record count overflow"))
+            })?;
+            self.ledger.record_step(time.clone(), count)?;
+            let (data, storage) = batch;
+            checked.forwarded = storage;
+            self.retry.push_back(Envelope::data(time, data));
+        }
+        Ok(())
     }
 
     /// Use `reporter` for this output's capabilities instead (during
@@ -511,6 +627,12 @@ impl<T: Timestamp, D: Send + 'static> CountedOutput<T, D> {
     ) -> Result<()> {
         if !self.handle.has_output() {
             return Ok(());
+        }
+        #[cfg(feature = "transport")]
+        if self.checked.is_some() {
+            return Err(checked_setup_error(CheckedFailure::Protocol(
+                "unbounded output reached a checked producer",
+            )));
         }
         if let Some((justify, output)) = justify {
             for time in self.handle.buffered_times() {
@@ -563,6 +685,18 @@ impl<T: Timestamp, D: Send + 'static> CountedOutput<T, D> {
                 }
                 Payload::Control(_) => None,
             });
+            #[cfg(feature = "transport")]
+            let result = if let Some(checked) = &mut self.checked {
+                self.push
+                    .try_push_accounted(envelope, std::mem::take(&mut checked.forwarded))
+                    .map_err(|(error, envelope, storage)| {
+                        checked.forwarded = storage;
+                        (error, envelope)
+                    })
+            } else {
+                self.push.try_push(envelope)
+            };
+            #[cfg(not(feature = "transport"))]
             let result = self.push.try_push(envelope);
             traced! {
                 if let Some(((operator, port), time, records)) = pushed {
@@ -631,6 +765,14 @@ pub(crate) trait InputPorts: Send + 'static {
     /// Set input `port`'s frontier (an `Antichain` of the port's time).
     /// Returns whether it changed.
     fn set_frontier(&mut self, tok: &ShellToken, port: usize, frontier: &dyn Any) -> bool;
+    #[cfg(feature = "transport")]
+    fn prepare_checked_frontier(
+        &mut self,
+        tok: &ShellToken,
+        tasks: &CheckedTasks,
+        port: usize,
+        slots: usize,
+    ) -> Result<()>;
     /// Connect inputs `first..` to the call's justification (a `Justify` of
     /// the port's time; ports of another time are left out).
     fn attach(&mut self, tok: &ShellToken, justify: &dyn Any, first: usize);
@@ -657,6 +799,16 @@ impl InputPorts for () {
     }
     fn set_frontier(&mut self, _: &ShellToken, _: usize, _: &dyn Any) -> bool {
         false
+    }
+    #[cfg(feature = "transport")]
+    fn prepare_checked_frontier(
+        &mut self,
+        _: &ShellToken,
+        _: &CheckedTasks,
+        _: usize,
+        _: usize,
+    ) -> Result<()> {
+        Ok(())
     }
     fn attach(&mut self, _: &ShellToken, _: &dyn Any, _: usize) {}
 }
@@ -688,7 +840,20 @@ impl<T: Timestamp, D: Send + 'static> InputPorts for CountedInput<T, D> {
         port == 0
             && frontier
                 .downcast_ref::<Antichain<T>>()
-                .is_some_and(|frontier| self.handle.set_frontier(frontier.clone()))
+                .is_some_and(|frontier| self.handle.set_frontier(frontier))
+    }
+    #[cfg(feature = "transport")]
+    fn prepare_checked_frontier(
+        &mut self,
+        _: &ShellToken,
+        tasks: &CheckedTasks,
+        port: usize,
+        slots: usize,
+    ) -> Result<()> {
+        if port == 0 {
+            self.handle.prepare_checked_frontier(tasks, slots)?;
+        }
+        Ok(())
     }
     fn attach(&mut self, _: &ShellToken, justify: &dyn Any, first: usize) {
         if let Some(justify) = justify.downcast_ref::<Justify<T>>() {
@@ -732,6 +897,22 @@ impl<A: InputPorts, B: InputPorts> InputPorts for (A, B) {
             self.1.set_frontier(tok, port - split, frontier)
         }
     }
+    #[cfg(feature = "transport")]
+    fn prepare_checked_frontier(
+        &mut self,
+        tok: &ShellToken,
+        tasks: &CheckedTasks,
+        port: usize,
+        slots: usize,
+    ) -> Result<()> {
+        let split = self.0.len();
+        if port < split {
+            self.0.prepare_checked_frontier(tok, tasks, port, slots)
+        } else {
+            self.1
+                .prepare_checked_frontier(tok, tasks, port - split, slots)
+        }
+    }
     fn attach(&mut self, tok: &ShellToken, justify: &dyn Any, first: usize) {
         let split = self.0.len();
         self.0.attach(tok, justify, first);
@@ -771,6 +952,19 @@ impl<T: Timestamp, D: Send + 'static> InputPorts for Vec<CountedInput<T, D>> {
     fn set_frontier(&mut self, tok: &ShellToken, port: usize, frontier: &dyn Any) -> bool {
         self.get_mut(port)
             .is_some_and(|input| InputPorts::set_frontier(input, tok, 0, frontier))
+    }
+    #[cfg(feature = "transport")]
+    fn prepare_checked_frontier(
+        &mut self,
+        tok: &ShellToken,
+        tasks: &CheckedTasks,
+        port: usize,
+        slots: usize,
+    ) -> Result<()> {
+        if let Some(input) = self.get_mut(port) {
+            InputPorts::prepare_checked_frontier(input, tok, tasks, 0, slots)?;
+        }
+        Ok(())
     }
     fn attach(&mut self, tok: &ShellToken, justify: &dyn Any, first: usize) {
         for (i, input) in self.iter_mut().enumerate() {
@@ -1047,6 +1241,8 @@ pub(crate) struct OperatorShell<L: OperatorLogic> {
     /// executor unit tests without one).
     frontier_known: bool,
     shut_down: bool,
+    #[cfg(feature = "transport")]
+    checked: bool,
 }
 
 impl<L: OperatorLogic> OperatorShell<L> {
@@ -1078,7 +1274,15 @@ impl<L: OperatorLogic> OperatorShell<L> {
             final_called: false,
             frontier_known: false,
             shut_down: false,
+            #[cfg(feature = "transport")]
+            checked: false,
         }
+    }
+
+    #[cfg(feature = "transport")]
+    pub(crate) fn checked(mut self) -> Self {
+        self.checked = true;
+        self
     }
 
     /// Box the shell as the executor's operator.
@@ -1165,6 +1369,10 @@ impl<L: OperatorLogic> SchedulableOperator for OperatorShell<L> {
         let mut did = false;
         if self.logic.blocked() {
             did = self.run_call(&tok)?;
+            #[cfg(feature = "transport")]
+            if self.checked && did {
+                return Ok(ActivationOutcome::MadeProgress);
+            }
             if self.logic.blocked() {
                 return Ok(if did {
                     ActivationOutcome::MadeProgress
@@ -1213,6 +1421,11 @@ impl<L: OperatorLogic> SchedulableOperator for OperatorShell<L> {
 
     fn is_done(&self) -> bool {
         self.shut_down
+    }
+
+    #[cfg(feature = "transport")]
+    fn supports_checked_producer(&self) -> bool {
+        self.checked
     }
 
     fn name(&self) -> &str {
@@ -1272,6 +1485,18 @@ impl<L: OperatorLogic> SchedulableOperator for OperatorShell<L> {
         if self.inputs.set_frontier(&tok, port, frontier) {
             self.frontier_changed = true;
         }
+    }
+
+    #[cfg(feature = "transport")]
+    fn prepare_checked_port_frontier(
+        &mut self,
+        tasks: &CheckedTasks,
+        port: usize,
+        slots: usize,
+    ) -> Result<()> {
+        let tok = ShellToken(());
+        self.inputs
+            .prepare_checked_frontier(&tok, tasks, port, slots)
     }
 
     fn has_ready_notifications(&self) -> bool {

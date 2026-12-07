@@ -47,10 +47,16 @@
 #[cfg(feature = "transport")]
 use std::collections::HashMap;
 #[cfg(feature = "transport")]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "transport")]
 use std::sync::{Arc, Mutex};
 
 #[cfg(feature = "transport")]
+use futures_util::stream::{FuturesUnordered, StreamExt};
+#[cfg(feature = "transport")]
 use tokio::sync::mpsc as tokio_mpsc;
+#[cfg(feature = "transport")]
+use tokio::sync::watch;
 
 #[cfg(feature = "transport")]
 use crate::communication::codec::{Codec, CodecError, ExchangeData};
@@ -61,6 +67,14 @@ use crate::communication::peer_link::{
 #[cfg(feature = "transport")]
 use crate::communication::transport::Frame;
 #[cfg(feature = "transport")]
+use crate::communication::{
+    checked_budget::{BudgetClass, BudgetError, BudgetLease},
+    checked_tasks::{CheckedFailure, CheckedTasks},
+    checked_transport::{
+        CheckedLane, CheckedReceiver, CheckedReceivers, CheckedSender, CheckedSession,
+    },
+};
+#[cfg(feature = "transport")]
 use crate::dataflow::channels::wake::WakeHandle;
 #[cfg(feature = "transport")]
 use crate::dataflow::id::DataflowId;
@@ -68,8 +82,8 @@ use crate::dataflow::id::DataflowId;
 use crate::error::LockResultExt;
 #[cfg(feature = "transport")]
 use crate::progress::progress_channel::{
-    ProgressBatch, ProgressChange, ProgressKind, ProgressReceiver, ProgressSender, SharedBuffer,
-    WorkerProgressChannels,
+    CheckedProgressCommit, ProgressBatch, ProgressChange, ProgressKind, ProgressReceiver,
+    ProgressSender, SenderInner, SharedBuffer, WorkerProgressChannels,
 };
 #[cfg(feature = "transport")]
 use crate::progress::timestamp::Timestamp;
@@ -96,6 +110,8 @@ pub const DEFAULT_MAX_BATCH_SIZE: usize = 1_000_000;
 pub(crate) trait TimeCodec<S>: Send + Sync {
     fn encode(&self, time: &S, buf: &mut Vec<u8>) -> Result<(), CodecError>;
     fn decode(&self, buf: &[u8]) -> Result<(S, usize), CodecError>;
+    fn fixed_size(&self) -> Option<usize>;
+    fn encode_fixed(&self, time: &S, dst: &mut [u8]) -> Result<usize, CodecError>;
 }
 
 #[cfg(feature = "transport")]
@@ -108,6 +124,12 @@ impl<S: ExchangeData> TimeCodec<S> for ExchangeTimeCodec<S> {
     }
     fn decode(&self, buf: &[u8]) -> Result<(S, usize), CodecError> {
         self.0.decode(buf)
+    }
+    fn fixed_size(&self) -> Option<usize> {
+        self.0.fixed_size()
+    }
+    fn encode_fixed(&self, time: &S, dst: &mut [u8]) -> Result<usize, CodecError> {
+        self.0.encode_fixed(time, dst)
     }
 }
 
@@ -139,6 +161,46 @@ impl<P: 'static, I: ExchangeData> TimeCodec<crate::order::Product<P, I>>
         let (outer, used) = self.outer.decode(buf)?;
         let (inner, more) = self.inner.decode(&buf[used..])?;
         Ok((crate::order::Product::new(outer, inner), used + more))
+    }
+    fn fixed_size(&self) -> Option<usize> {
+        self.outer
+            .fixed_size()?
+            .checked_add(self.inner.fixed_size()?)
+    }
+    fn encode_fixed(
+        &self,
+        time: &crate::order::Product<P, I>,
+        dst: &mut [u8],
+    ) -> Result<usize, CodecError> {
+        let outer = self
+            .outer
+            .fixed_size()
+            .ok_or_else(|| CodecError::InvalidData("variable checked outer time".into()))?;
+        let inner = self
+            .inner
+            .fixed_size()
+            .ok_or_else(|| CodecError::InvalidData("variable checked inner time".into()))?;
+        let total = outer
+            .checked_add(inner)
+            .ok_or_else(|| CodecError::InvalidData("checked time width overflow".into()))?;
+        if dst.len() < total {
+            return Err(CodecError::InsufficientData {
+                needed: total,
+                available: dst.len(),
+            });
+        }
+        let (outer_dst, inner_dst) = dst.split_at_mut(outer);
+        if self.outer.encode_fixed(&time.outer, outer_dst)? != outer
+            || self
+                .inner
+                .encode_fixed(&time.inner, &mut inner_dst[..inner])?
+                != inner
+        {
+            return Err(CodecError::InvalidData(
+                "checked product time width changed".into(),
+            ));
+        }
+        Ok(total)
     }
 }
 
@@ -172,6 +234,32 @@ pub(crate) trait SectionCodec: Send + Sync {
     ) -> Result<usize, CodecError>;
     /// An empty section.
     fn new_section(&self) -> Box<dyn std::any::Any + Send + Sync>;
+    /// Fixed timestamp and typed-change widths for checked progress.
+    fn checked_widths(&self) -> Option<(usize, usize)>;
+    fn checked_count(
+        &self,
+        section: &(dyn std::any::Any + Send + Sync),
+    ) -> Result<usize, CodecError>;
+    fn checked_diff(
+        &self,
+        section: &(dyn std::any::Any + Send + Sync),
+        index: usize,
+    ) -> Result<i64, CodecError>;
+    fn checked_encode(
+        &self,
+        section: &(dyn std::any::Any + Send + Sync),
+        index: usize,
+        dst: &mut [u8],
+    ) -> Result<(), CodecError>;
+    fn checked_section(
+        &self,
+        count: usize,
+    ) -> Result<Box<dyn std::any::Any + Send + Sync>, CodecError>;
+    fn checked_decode_into(
+        &self,
+        data: &[u8],
+        section: &mut (dyn std::any::Any + Send + Sync),
+    ) -> Result<(), CodecError>;
 }
 
 #[cfg(feature = "transport")]
@@ -211,6 +299,78 @@ impl<S: Timestamp> SectionCodec for TypedSection<S> {
     fn new_section(&self) -> Box<dyn std::any::Any + Send + Sync> {
         Box::new(Vec::<ProgressChange<S>>::new())
     }
+
+    fn checked_widths(&self) -> Option<(usize, usize)> {
+        Some((
+            self.0.fixed_size()?,
+            std::mem::size_of::<ProgressChange<S>>(),
+        ))
+    }
+
+    fn checked_count(
+        &self,
+        section: &(dyn std::any::Any + Send + Sync),
+    ) -> Result<usize, CodecError> {
+        section
+            .downcast_ref::<Vec<ProgressChange<S>>>()
+            .map(Vec::len)
+            .ok_or_else(|| CodecError::InvalidData("wrong checked progress section".into()))
+    }
+
+    fn checked_diff(
+        &self,
+        section: &(dyn std::any::Any + Send + Sync),
+        index: usize,
+    ) -> Result<i64, CodecError> {
+        section
+            .downcast_ref::<Vec<ProgressChange<S>>>()
+            .and_then(|changes| changes.get(index))
+            .map(|change| change.diff)
+            .ok_or_else(|| CodecError::InvalidData("wrong checked progress change".into()))
+    }
+
+    fn checked_encode(
+        &self,
+        section: &(dyn std::any::Any + Send + Sync),
+        index: usize,
+        dst: &mut [u8],
+    ) -> Result<(), CodecError> {
+        let change = section
+            .downcast_ref::<Vec<ProgressChange<S>>>()
+            .and_then(|changes| changes.get(index))
+            .ok_or_else(|| CodecError::InvalidData("wrong checked progress change".into()))?;
+        encode_checked_change(&*self.0, change, dst)
+    }
+
+    fn checked_section(
+        &self,
+        count: usize,
+    ) -> Result<Box<dyn std::any::Any + Send + Sync>, CodecError> {
+        let changes = Vec::<ProgressChange<S>>::with_capacity(count);
+        if changes.capacity() != count {
+            return Err(CodecError::InvalidData(
+                "checked progress section capacity changed".into(),
+            ));
+        }
+        Ok(Box::new(changes))
+    }
+
+    fn checked_decode_into(
+        &self,
+        data: &[u8],
+        section: &mut (dyn std::any::Any + Send + Sync),
+    ) -> Result<(), CodecError> {
+        let changes = section
+            .downcast_mut::<Vec<ProgressChange<S>>>()
+            .ok_or_else(|| CodecError::InvalidData("wrong checked progress section".into()))?;
+        if changes.len() == changes.capacity() {
+            return Err(CodecError::InvalidData(
+                "checked progress section exceeded its reservation".into(),
+            ));
+        }
+        changes.push(decode_checked_change(&*self.0, data)?);
+        Ok(())
+    }
 }
 
 /// The section codec of a scope whose times `codec` encodes.
@@ -240,6 +400,29 @@ impl<T> Clone for ProgressCodecs<T> {
             root: Arc::clone(&self.root),
             scopes: self.scopes.clone(),
         }
+    }
+}
+
+#[cfg(feature = "transport")]
+impl<T> ProgressCodecs<T> {
+    /// Validate every erased scope before checked workers are activated.
+    pub(crate) fn validate_checked(&self) -> Result<(), CodecError> {
+        if self.root.fixed_size().is_none_or(|width| width == 0) {
+            return Err(CodecError::InvalidData(
+                "checked progress requires a fixed root timestamp".into(),
+            ));
+        }
+        for (scope, codec) in &self.scopes {
+            if *scope == 0
+                || u32::try_from(*scope).is_err()
+                || codec.checked_widths().is_none_or(|(width, _)| width == 0)
+            {
+                return Err(CodecError::InvalidData(
+                    "checked progress requires fixed nested timestamps".into(),
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -278,6 +461,91 @@ fn encode_change<S>(
     codec.encode(&change.time, buf)?;
     buf.extend_from_slice(&change.diff.to_le_bytes());
     Ok(())
+}
+
+#[cfg(feature = "transport")]
+fn encode_checked_change<S>(
+    codec: &dyn TimeCodec<S>,
+    change: &ProgressChange<S>,
+    dst: &mut [u8],
+) -> Result<(), CodecError> {
+    let time_width = codec
+        .fixed_size()
+        .filter(|width| *width != 0)
+        .ok_or_else(|| CodecError::InvalidData("variable checked progress time".into()))?;
+    let total = 25usize
+        .checked_add(time_width)
+        .ok_or_else(|| CodecError::InvalidData("checked progress width overflow".into()))?;
+    if dst.len() != total {
+        return Err(CodecError::InvalidData(
+            "checked progress destination width mismatch".into(),
+        ));
+    }
+    dst[0] = match change.kind {
+        ProgressKind::Source => 0,
+        ProgressKind::Target => 1,
+    };
+    let node = u64::try_from(change.node)
+        .map_err(|_| CodecError::InvalidData("checked progress node overflow".into()))?;
+    let port = u64::try_from(change.port)
+        .map_err(|_| CodecError::InvalidData("checked progress port overflow".into()))?;
+    dst[1..9].copy_from_slice(&node.to_le_bytes());
+    dst[9..17].copy_from_slice(&port.to_le_bytes());
+    if codec.encode_fixed(&change.time, &mut dst[17..17 + time_width])? != time_width {
+        return Err(CodecError::InvalidData(
+            "checked progress time width changed".into(),
+        ));
+    }
+    dst[17 + time_width..].copy_from_slice(&change.diff.to_le_bytes());
+    Ok(())
+}
+
+#[cfg(feature = "transport")]
+fn decode_checked_change<S>(
+    codec: &dyn TimeCodec<S>,
+    data: &[u8],
+) -> Result<ProgressChange<S>, CodecError> {
+    let width = codec
+        .fixed_size()
+        .filter(|width| *width != 0)
+        .ok_or_else(|| CodecError::InvalidData("variable checked progress time".into()))?;
+    if 25usize.checked_add(width) != Some(data.len()) {
+        return Err(CodecError::InvalidData(
+            "checked progress change width mismatch".into(),
+        ));
+    }
+    let kind = match data[0] {
+        0 => ProgressKind::Source,
+        1 => ProgressKind::Target,
+        _ => {
+            return Err(CodecError::InvalidData(
+                "invalid checked progress kind".into(),
+            ));
+        }
+    };
+    let node = usize::try_from(
+        wire::read_u64(data, 1).map_err(|e| CodecError::InvalidData(e.to_string()))?,
+    )
+    .map_err(|_| CodecError::InvalidData("checked progress node overflow".into()))?;
+    let port = usize::try_from(
+        wire::read_u64(data, 9).map_err(|e| CodecError::InvalidData(e.to_string()))?,
+    )
+    .map_err(|_| CodecError::InvalidData("checked progress port overflow".into()))?;
+    let (time, used) = codec.decode(&data[17..17 + width])?;
+    if used != width {
+        return Err(CodecError::InvalidData(
+            "checked progress time width changed".into(),
+        ));
+    }
+    let diff =
+        wire::read_i64(data, 17 + width).map_err(|e| CodecError::InvalidData(e.to_string()))?;
+    Ok(ProgressChange {
+        kind,
+        node,
+        port,
+        time,
+        diff,
+    })
 }
 
 /// Decode one change (see [`encode_change`]); returns the bytes consumed.
@@ -436,6 +704,297 @@ pub(crate) fn encode_progress_commit<T: Timestamp>(
     Ok(())
 }
 
+/// Emit one already-sized progress frame into a leased slice.
+#[cfg(feature = "transport")]
+fn send_checked_progress_frame<F>(
+    sender: &CheckedSender,
+    channel_id: u64,
+    count: u32,
+    length: usize,
+    typed_bytes: usize,
+    fill: F,
+) -> Result<(), CheckedFailure>
+where
+    F: FnOnce(&mut [u8]) -> Result<(), CodecError>,
+{
+    let limit = sender.max_progress_decoded()?;
+    if typed_bytes > limit {
+        return Err(CheckedFailure::Budget(BudgetError::TooLarge {
+            requested: typed_bytes,
+            limit,
+        }));
+    }
+    let mut bytes = sender.try_bytes(length, CheckedLane::Progress)?;
+    let dst = bytes.as_mut_slice();
+    dst[..4].copy_from_slice(&count.to_le_bytes());
+    fill(&mut dst[4..length - 4])
+        .map_err(|_| CheckedFailure::Protocol("checked progress encoding failed"))?;
+    let crc = crc32fast::hash(&dst[..length - 4]);
+    dst[length - 4..].copy_from_slice(&crc.to_le_bytes());
+    sender
+        .enqueue(channel_id, bytes, CheckedLane::Progress, false)
+        .map(|_| ())
+}
+
+#[cfg(feature = "transport")]
+fn try_send_whole_checked_commit<T: Timestamp>(
+    sender: &CheckedSender,
+    channel_id: u64,
+    batch: &ProgressBatch<T>,
+    codecs: &ProgressCodecs<T>,
+    max_batch_size: usize,
+) -> Result<bool, CheckedFailure> {
+    let root_width = codecs
+        .root
+        .fixed_size()
+        .and_then(|width| width.checked_add(29))
+        .ok_or(CheckedFailure::Protocol("invalid checked root time width"))?;
+    let mut count = batch.root.len();
+    let mut typed_bytes = count
+        .checked_mul(std::mem::size_of::<ProgressChange<T>>())
+        .ok_or(CheckedFailure::Protocol(
+            "checked progress decoded size overflow",
+        ))?;
+    let mut length = count
+        .checked_mul(root_width)
+        .and_then(|size| size.checked_add(8))
+        .ok_or(CheckedFailure::Protocol("checked progress size overflow"))?;
+    for (index, (scope, section)) in batch.scopes.iter().enumerate() {
+        if batch.scopes[..index]
+            .iter()
+            .any(|(prior, _)| prior == scope)
+        {
+            return Err(CheckedFailure::Protocol("duplicate checked progress scope"));
+        }
+        let codec = codecs
+            .scopes
+            .get(scope)
+            .ok_or(CheckedFailure::Protocol("unknown checked progress scope"))?;
+        let (time_width, typed_width) = codec
+            .checked_widths()
+            .ok_or(CheckedFailure::Protocol("invalid checked scope time width"))?;
+        let width = time_width
+            .checked_add(29)
+            .ok_or(CheckedFailure::Protocol("invalid checked scope time width"))?;
+        let section_count = codec
+            .checked_count(section.as_ref())
+            .map_err(|_| CheckedFailure::Protocol("invalid checked progress section"))?;
+        count = count
+            .checked_add(section_count)
+            .ok_or(CheckedFailure::Protocol("checked progress count overflow"))?;
+        length = section_count
+            .checked_mul(width)
+            .and_then(|size| length.checked_add(size))
+            .ok_or(CheckedFailure::Protocol("checked progress size overflow"))?;
+        typed_bytes = section_count
+            .checked_mul(typed_width)
+            .and_then(|size| typed_bytes.checked_add(size))
+            .ok_or(CheckedFailure::Protocol(
+                "checked progress decoded size overflow",
+            ))?;
+    }
+    typed_bytes = count
+        .min(codecs.scopes.len())
+        .checked_mul(512)
+        .and_then(|overhead| typed_bytes.checked_add(overhead))
+        .ok_or(CheckedFailure::Protocol(
+            "checked progress decoded size overflow",
+        ))?;
+    let effective_max = max_batch_size
+        .min(PROGRESS_ABANDON_COUNT as usize - 1)
+        .max(1);
+    if count <= effective_max
+        && length <= sender.max_progress_frame()
+        && typed_bytes <= sender.max_progress_decoded()?
+    {
+        send_checked_progress_frame(
+            sender,
+            channel_id,
+            count as u32,
+            length,
+            typed_bytes,
+            |dst| {
+                let mut offset = 0;
+                for change in &batch.root {
+                    dst[offset..offset + 4].copy_from_slice(&0u32.to_le_bytes());
+                    encode_checked_change(
+                        &*codecs.root,
+                        change,
+                        &mut dst[offset + 4..offset + root_width],
+                    )?;
+                    offset += root_width;
+                }
+                for (scope, section) in &batch.scopes {
+                    let codec = &codecs.scopes[scope];
+                    let width = codec
+                        .checked_widths()
+                        .and_then(|(width, _)| width.checked_add(29))
+                        .ok_or_else(|| {
+                            CodecError::InvalidData("checked scope width changed".into())
+                        })?;
+                    let scope = u32::try_from(*scope)
+                        .map_err(|_| CodecError::InvalidData("checked scope overflow".into()))?;
+                    let section_count = codec.checked_count(section.as_ref())?;
+                    for index in 0..section_count {
+                        dst[offset..offset + 4].copy_from_slice(&scope.to_le_bytes());
+                        codec.checked_encode(
+                            section.as_ref(),
+                            index,
+                            &mut dst[offset + 4..offset + width],
+                        )?;
+                        offset += width;
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+#[cfg(feature = "transport")]
+#[derive(Default)]
+pub(crate) enum CheckedProgressCursor {
+    #[default]
+    Start,
+    Fragment {
+        positive: bool,
+        section: usize,
+        entry: usize,
+    },
+    Complete,
+}
+
+/// Keep the cursor at the first unaccepted frame if the shared FIFO is full.
+#[cfg(feature = "transport")]
+fn send_checked_progress_commit<T: Timestamp>(
+    sender: &CheckedSender,
+    channel_id: u64,
+    batch: &ProgressBatch<T>,
+    codecs: &ProgressCodecs<T>,
+    max_batch_size: usize,
+    cursor: &mut CheckedProgressCursor,
+) -> Result<(), CheckedFailure> {
+    if matches!(cursor, CheckedProgressCursor::Start) {
+        if batch.is_empty()
+            || try_send_whole_checked_commit(sender, channel_id, batch, codecs, max_batch_size)?
+        {
+            *cursor = CheckedProgressCursor::Complete;
+            return Ok(());
+        }
+        *cursor = CheckedProgressCursor::Fragment {
+            positive: true,
+            section: 0,
+            entry: 0,
+        };
+    }
+
+    while let CheckedProgressCursor::Fragment {
+        positive,
+        section,
+        entry,
+    } = cursor
+    {
+        if *section == 0 {
+            let Some(change) = batch.root.get(*entry) else {
+                *section += 1;
+                *entry = 0;
+                continue;
+            };
+            if (change.diff > 0) == *positive {
+                let frame_len = codecs
+                    .root
+                    .fixed_size()
+                    .and_then(|width| width.checked_add(37))
+                    .ok_or(CheckedFailure::Protocol("checked progress frame overflow"))?;
+                let typed_bytes = std::mem::size_of::<ProgressChange<T>>()
+                    + if codecs.scopes.is_empty() { 0 } else { 512 };
+                send_checked_progress_frame(
+                    sender,
+                    channel_id,
+                    1,
+                    frame_len,
+                    typed_bytes,
+                    |dst| {
+                        dst[..4].copy_from_slice(&0u32.to_le_bytes());
+                        encode_checked_change(&*codecs.root, change, &mut dst[4..])
+                    },
+                )?;
+            }
+        } else if let Some((scope, changes)) = batch.scopes.get(*section - 1) {
+            let codec = &codecs.scopes[scope];
+            let (time_width, typed_width) = codec
+                .checked_widths()
+                .ok_or(CheckedFailure::Protocol("checked scope width changed"))?;
+            let count = codec
+                .checked_count(changes.as_ref())
+                .map_err(|_| CheckedFailure::Protocol("invalid checked progress section"))?;
+            if *entry >= count {
+                *section += 1;
+                *entry = 0;
+                continue;
+            }
+            let diff = codec
+                .checked_diff(changes.as_ref(), *entry)
+                .map_err(|_| CheckedFailure::Protocol("invalid checked progress change"))?;
+            if (diff > 0) == *positive {
+                let frame_len = time_width
+                    .checked_add(37)
+                    .ok_or(CheckedFailure::Protocol("checked progress frame overflow"))?;
+                let typed_bytes = typed_width
+                    .checked_add(512)
+                    .ok_or(CheckedFailure::Protocol(
+                        "checked progress decoded size overflow",
+                    ))?;
+                let scope = u32::try_from(*scope)
+                    .map_err(|_| CheckedFailure::Protocol("checked scope overflow"))?;
+                send_checked_progress_frame(
+                    sender,
+                    channel_id,
+                    1,
+                    frame_len,
+                    typed_bytes,
+                    |dst| {
+                        dst[..4].copy_from_slice(&scope.to_le_bytes());
+                        codec.checked_encode(changes.as_ref(), *entry, &mut dst[4..])
+                    },
+                )?;
+            }
+        } else if *positive {
+            *positive = false;
+            *section = 0;
+            *entry = 0;
+            continue;
+        } else {
+            break;
+        }
+        *entry += 1;
+    }
+    *cursor = CheckedProgressCursor::Complete;
+    Ok(())
+}
+
+#[cfg(feature = "transport")]
+fn send_checked_progress_marker(
+    sender: &CheckedSender,
+    channel_id: u64,
+    count: u32,
+) -> Result<(), CheckedFailure> {
+    let mut bytes = sender.try_bytes(8, CheckedLane::FifoMarker)?;
+    write_checked_progress_marker(bytes.as_mut_slice(), count);
+    sender
+        .enqueue(channel_id, bytes, CheckedLane::FifoMarker, false)
+        .map(|_| ())
+}
+
+#[cfg(feature = "transport")]
+fn write_checked_progress_marker(bytes: &mut [u8], count: u32) {
+    bytes[..4].copy_from_slice(&count.to_le_bytes());
+    let crc = crc32fast::hash(&bytes[..4]);
+    bytes[4..].copy_from_slice(&crc.to_le_bytes());
+}
+
 /// One frame: `[count]` + the encoded entries + CRC32.
 #[cfg(feature = "transport")]
 fn encode_frame<'a>(entries: impl ExactSizeIterator<Item = &'a Vec<u8>>) -> Vec<u8> {
@@ -536,6 +1095,199 @@ pub(crate) fn decode_progress_commit<T: Timestamp>(
             .map(|(scope, section)| (scope, Arc::from(section)))
             .collect(),
     })
+}
+
+#[cfg(feature = "transport")]
+struct CheckedProgressLayout {
+    root_count: usize,
+    scope_capacity: usize,
+    typed_bytes: usize,
+}
+
+/// Walk a fixed-width progress frame without allocating or decoding records.
+#[cfg(feature = "transport")]
+fn walk_checked_progress<T, F>(
+    payload: &[u8],
+    codecs: &ProgressCodecs<T>,
+    max_batch_size: usize,
+    mut visit: F,
+) -> Result<usize, CodecError>
+where
+    F: FnMut(usize, &[u8]) -> Result<(), CodecError>,
+{
+    if payload.len() < 4 {
+        return Err(CodecError::InvalidData(
+            "checked progress count is missing".into(),
+        ));
+    }
+    let count =
+        wire::read_u32(payload, 0).map_err(|e| CodecError::InvalidData(e.to_string()))? as usize;
+    if count > max_batch_size || count >= PROGRESS_ABANDON_COUNT as usize {
+        return Err(CodecError::InvalidData(
+            "checked progress count exceeds its limit".into(),
+        ));
+    }
+    let mut offset = 4usize;
+    for _ in 0..count {
+        let scope_end = offset
+            .checked_add(4)
+            .filter(|end| *end <= payload.len())
+            .ok_or_else(|| CodecError::InvalidData("truncated checked scope".into()))?;
+        let scope = wire::read_u32(payload, offset)
+            .map_err(|e| CodecError::InvalidData(e.to_string()))? as usize;
+        let width = if scope == 0 {
+            codecs.root.fixed_size()
+        } else {
+            codecs
+                .scopes
+                .get(&scope)
+                .and_then(|codec| codec.checked_widths().map(|widths| widths.0))
+        }
+        .filter(|width| *width != 0)
+        .ok_or_else(|| CodecError::InvalidData("unknown checked progress scope".into()))?;
+        let end = width
+            .checked_add(25)
+            .and_then(|length| scope_end.checked_add(length))
+            .filter(|end| *end <= payload.len())
+            .ok_or_else(|| CodecError::InvalidData("truncated checked progress change".into()))?;
+        visit(scope, &payload[scope_end..end])?;
+        offset = end;
+    }
+    if offset != payload.len() {
+        return Err(CodecError::InvalidData(
+            "trailing checked progress bytes".into(),
+        ));
+    }
+    Ok(count)
+}
+
+#[cfg(feature = "transport")]
+fn checked_progress_layout<T>(
+    data: &[u8],
+    codecs: &ProgressCodecs<T>,
+    max_batch_size: usize,
+) -> Result<CheckedProgressLayout, CodecError> {
+    if data.len() < 8 {
+        return Err(CodecError::InvalidData(
+            "short checked progress frame".into(),
+        ));
+    }
+    let (payload, trailer) = data.split_at(data.len() - 4);
+    let expected =
+        wire::read_u32(trailer, 0).map_err(|e| CodecError::InvalidData(e.to_string()))?;
+    let actual = crc32fast::hash(payload);
+    if expected != actual {
+        return Err(CodecError::CrcMismatch { expected, actual });
+    }
+    let mut root_count = 0usize;
+    let mut typed_bytes = 0usize;
+    let count = walk_checked_progress(payload, codecs, max_batch_size, |scope, _| {
+        let size = if scope == 0 {
+            root_count += 1;
+            std::mem::size_of::<ProgressChange<T>>()
+        } else {
+            codecs.scopes[&scope]
+                .checked_widths()
+                .ok_or_else(|| CodecError::InvalidData("checked scope width changed".into()))?
+                .1
+        };
+        typed_bytes = typed_bytes
+            .checked_add(size)
+            .ok_or_else(|| CodecError::InvalidData("checked progress size overflow".into()))?;
+        Ok(())
+    })?;
+    let scope_capacity = count.min(codecs.scopes.len());
+    typed_bytes = scope_capacity
+        .checked_mul(512)
+        .and_then(|overhead| typed_bytes.checked_add(overhead))
+        .ok_or_else(|| CodecError::InvalidData("checked progress metadata overflow".into()))?;
+    Ok(CheckedProgressLayout {
+        root_count,
+        scope_capacity,
+        typed_bytes,
+    })
+}
+
+/// Decode after the complete typed and section reservation is held.
+#[cfg(feature = "transport")]
+fn decode_checked_progress<T: Timestamp>(
+    data: &[u8],
+    codecs: &ProgressCodecs<T>,
+    max_batch_size: usize,
+    layout: &CheckedProgressLayout,
+) -> Result<ProgressBatch<T>, CodecError> {
+    let payload = &data[..data.len() - 4];
+    let mut root = Vec::with_capacity(layout.root_count);
+    if root.capacity() != layout.root_count {
+        return Err(CodecError::InvalidData(
+            "checked root progress capacity changed".into(),
+        ));
+    }
+    walk_checked_progress(payload, codecs, max_batch_size, |scope, bytes| {
+        if scope == 0 {
+            root.push(decode_checked_change(&*codecs.root, bytes)?);
+        }
+        Ok(())
+    })?;
+    let mut scopes = Vec::with_capacity(layout.scope_capacity);
+    if scopes.capacity() != layout.scope_capacity {
+        return Err(CodecError::InvalidData(
+            "checked scope progress capacity changed".into(),
+        ));
+    }
+    for (scope, codec) in &codecs.scopes {
+        let mut count = 0usize;
+        walk_checked_progress(payload, codecs, max_batch_size, |entry_scope, _| {
+            if entry_scope == *scope {
+                count += 1;
+            }
+            Ok(())
+        })?;
+        if count == 0 {
+            continue;
+        }
+        let mut section = codec.checked_section(count)?;
+        walk_checked_progress(payload, codecs, max_batch_size, |entry_scope, bytes| {
+            if entry_scope == *scope {
+                codec.checked_decode_into(bytes, section.as_mut())?;
+            }
+            Ok(())
+        })?;
+        scopes.push((*scope, Arc::from(section)));
+    }
+    Ok(ProgressBatch { root, scopes })
+}
+
+#[cfg(all(test, feature = "transport"))]
+mod checked_progress_regressions {
+    use super::*;
+
+    #[test]
+    fn fixed_progress_roundtrips_and_validates_the_count() {
+        let codecs = ProgressCodecs::<u64>::flat();
+        let change = ProgressChange {
+            kind: ProgressKind::Source,
+            node: 1,
+            port: 2,
+            time: 3,
+            diff: -1,
+        };
+        let mut frame = vec![0; 8 + 4 + 25 + 8];
+        frame[..4].copy_from_slice(&1u32.to_le_bytes());
+        let end = frame.len() - 4;
+        encode_checked_change(&*codecs.root, &change, &mut frame[8..end]).unwrap();
+        let crc = crc32fast::hash(&frame[..end]);
+        frame[end..].copy_from_slice(&crc.to_le_bytes());
+        let layout = checked_progress_layout(&frame, &codecs, 10).unwrap();
+        let batch = decode_checked_progress(&frame, &codecs, 10, &layout).unwrap();
+        assert_eq!(batch.root, vec![change]);
+        assert!(batch.scopes.is_empty());
+
+        frame[..4].copy_from_slice(&11u32.to_le_bytes());
+        let crc = crc32fast::hash(&frame[..end]);
+        frame[end..].copy_from_slice(&crc.to_le_bytes());
+        assert!(checked_progress_layout(&frame, &codecs, 10).is_err());
+    }
 }
 
 /// Encode a batch of root-scope progress changes (a dataflow without loops)
@@ -1304,6 +2056,605 @@ pub(crate) fn create_network_progress_channels<T: Timestamp + ExchangeData>(
     Ok((local_channels, handles))
 }
 
+#[cfg(feature = "transport")]
+struct CheckedProgressStorage {
+    _metadata: BudgetLease,
+    _session: Arc<CheckedSession>,
+}
+
+#[cfg(feature = "transport")]
+pub(crate) struct CheckedNetworkProgress<T> {
+    sender: CheckedSender,
+    channel: u64,
+    codecs: Arc<ProgressCodecs<T>>,
+    max_batch_size: usize,
+    tasks: CheckedTasks,
+    seals: watch::Sender<usize>,
+    sealed: AtomicBool,
+    _storage: Arc<CheckedProgressStorage>,
+}
+
+#[cfg(feature = "transport")]
+impl<T: Timestamp> CheckedNetworkProgress<T> {
+    pub(crate) fn try_send(
+        &self,
+        commit: &CheckedProgressCommit<T>,
+        cursor: &mut CheckedProgressCursor,
+    ) -> Result<bool, CheckedFailure> {
+        if let Some(failure) = self.tasks.failure() {
+            return Err((*failure).clone());
+        }
+        let result = if self.sealed.load(Ordering::Acquire) {
+            Err(CheckedFailure::Protocol(
+                "checked progress was sent after its seal",
+            ))
+        } else if !commit.belongs_to(&self.tasks) {
+            Err(CheckedFailure::Protocol(
+                "checked progress commit is not prepaid",
+            ))
+        } else {
+            send_checked_progress_commit(
+                &self.sender,
+                self.channel,
+                &commit.batch,
+                &self.codecs,
+                self.max_batch_size,
+                cursor,
+            )
+        };
+        match result {
+            Ok(()) => Ok(true),
+            Err(CheckedFailure::Budget(BudgetError::Exhausted)) => Ok(false),
+            Err(error) => {
+                self.fail(error.clone());
+                Err(error)
+            }
+        }
+    }
+
+    pub(crate) fn seal(&self) {
+        if self.sealed.swap(true, Ordering::AcqRel) {
+            self.fail(CheckedFailure::Protocol(
+                "checked progress was sealed twice",
+            ));
+            return;
+        }
+        match send_checked_progress_marker(&self.sender, self.channel, PROGRESS_SEAL_COUNT) {
+            Ok(()) => self.seals.send_modify(|count| *count += 1),
+            Err(error) => self.fail(error),
+        }
+    }
+
+    pub(crate) fn fail(&self, error: CheckedFailure) {
+        self.tasks.fail(error);
+    }
+}
+
+#[cfg(feature = "transport")]
+impl<T> Drop for CheckedNetworkProgress<T> {
+    fn drop(&mut self) {
+        if !self.sealed.load(Ordering::Acquire) {
+            let reason = match send_checked_progress_marker(
+                &self.sender,
+                self.channel,
+                PROGRESS_ABANDON_COUNT,
+            ) {
+                Ok(()) => CheckedFailure::Protocol("checked progress producer was abandoned"),
+                Err(error) => error,
+            };
+            self.tasks.fail(reason);
+        }
+    }
+}
+
+/// Keeps checked progress route metadata charged while any endpoint or
+/// receiver bridge can still retain it. Task handles belong to `CheckedTasks`.
+#[cfg(feature = "transport")]
+pub(crate) struct CheckedProgressHandles {
+    _storage: Arc<CheckedProgressStorage>,
+    tasks: CheckedTasks,
+    sealed: watch::Receiver<usize>,
+    outbound: Vec<(CheckedSender, u64)>,
+    eos_enqueued: usize,
+}
+
+#[cfg(feature = "transport")]
+impl CheckedProgressHandles {
+    /// True only once every producer has placed its seal on the FIFO lane.
+    pub(crate) fn outbound_seals_enqueued(&self) -> bool {
+        *self.sealed.borrow() == self.outbound.len()
+    }
+
+    /// True only after every seal and end-of-stream marker was enqueued.
+    pub(crate) fn outbound_complete(&self) -> bool {
+        self.outbound_seals_enqueued() && self.eos_enqueued == self.outbound.len()
+    }
+
+    /// Wait for producer seals, then put every EOS behind them on the FIFO.
+    /// The caller must await this before sealing ordinary admission or
+    /// enqueueing the per-peer delivery fence.
+    pub(crate) async fn enqueue_end_of_streams(&mut self) -> Result<(), CheckedFailure> {
+        let cancel = self.tasks.cancellation();
+        loop {
+            if let Some(failure) = self.tasks.failure() {
+                return Err((*failure).clone());
+            }
+            if *self.sealed.borrow_and_update() == self.outbound.len() {
+                break;
+            }
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    return Err(self.tasks.failure().map_or(
+                        CheckedFailure::Protocol("checked progress was cancelled"),
+                        |failure| (*failure).clone(),
+                    ));
+                }
+                changed = self.sealed.changed() => {
+                    if changed.is_err() {
+                        return Err(CheckedFailure::Protocol(
+                            "checked progress producers ended without sealing",
+                        ));
+                    }
+                }
+            }
+        }
+
+        while self.eos_enqueued < self.outbound.len() {
+            let mut bytes = self
+                .tasks
+                .budget()
+                .bytes(8, BudgetClass::Essential, &cancel)
+                .await?;
+            write_checked_progress_marker(bytes.as_mut_slice(), PROGRESS_END_OF_STREAM_COUNT);
+            let (sender, channel) = &self.outbound[self.eos_enqueued];
+            if let Err(error) = sender.enqueue(*channel, bytes, CheckedLane::FifoMarker, false) {
+                self.tasks.fail(error.clone());
+                return Err(error);
+            }
+            self.eos_enqueued += 1;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "transport")]
+pub(crate) struct CheckedProgressParams<'a> {
+    pub(crate) session: Arc<CheckedSession>,
+    pub(crate) tasks: CheckedTasks,
+    pub(crate) receivers: &'a mut CheckedReceivers,
+    pub(crate) local_worker_range: (usize, usize),
+    pub(crate) remote_peers: &'a [(String, usize, usize)],
+    pub(crate) num_workers: usize,
+    pub(crate) wakes: &'a [WakeHandle],
+    pub(crate) max_batch_size: usize,
+    pub(crate) runtime: &'a tokio::runtime::Handle,
+}
+
+/// Build checked progress endpoints and register the original receive tasks.
+#[cfg(feature = "transport")]
+pub(crate) fn create_checked_network_progress_channels<T: Timestamp + ExchangeData>(
+    params: CheckedProgressParams<'_>,
+    codecs: ProgressCodecs<T>,
+) -> Result<
+    (Vec<WorkerProgressChannels<T>>, CheckedProgressHandles),
+    crate::error::CommunicationError,
+> {
+    let CheckedProgressParams {
+        session,
+        tasks,
+        receivers,
+        local_worker_range,
+        remote_peers,
+        num_workers,
+        wakes,
+        max_batch_size,
+        runtime,
+    } = params;
+    let invalid = |message: &str| {
+        crate::error::CommunicationError::InvalidSetup(format!("checked progress: {message}"))
+    };
+    codecs
+        .validate_checked()
+        .map_err(|error| invalid(&error.to_string()))?;
+    let (local_start, local_end) = local_worker_range;
+    if local_start > local_end
+        || local_end > num_workers
+        || wakes.len() < num_workers
+        || max_batch_size == 0
+    {
+        return Err(invalid("invalid worker range, wake count or batch limit"));
+    }
+    for (index, (peer, start, end)) in remote_peers.iter().enumerate() {
+        if start >= end
+            || *end > num_workers
+            || (*start < local_end && local_start < *end)
+            || remote_peers[..index]
+                .iter()
+                .any(|(other, other_start, other_end)| {
+                    other == peer || (*start < *other_end && *other_start < *end)
+                })
+        {
+            return Err(invalid("duplicate or overlapping remote worker range"));
+        }
+    }
+    let remote_workers = remote_peers
+        .iter()
+        .try_fold(0usize, |total, (_, start, end)| {
+            if start > end || *end > num_workers {
+                None
+            } else {
+                total.checked_add(*end - *start)
+            }
+        });
+    let local_count = local_end - local_start;
+    if remote_workers != Some(num_workers - local_count) {
+        return Err(invalid("remote ranges do not cover the configured workers"));
+    }
+    let pair_count = (num_workers - local_count)
+        .checked_mul(local_count)
+        .ok_or_else(|| invalid("remote progress route count overflow"))?;
+    let arc_header = 2 * std::mem::size_of::<usize>();
+    let mailbox_bytes = std::mem::size_of::<Mutex<SharedBuffer<T>>>()
+        + arc_header
+        + std::mem::align_of::<Mutex<SharedBuffer<T>>>()
+        - 1;
+    let signal_bytes = std::mem::size_of::<super::checked_delivery::ProgressApplySignal>()
+        + arc_header
+        + std::mem::align_of::<super::checked_delivery::ProgressApplySignal>()
+        - 1;
+    let pair_bytes = std::mem::size_of::<CheckedNetworkProgress<T>>()
+        + std::mem::size_of::<(CheckedSender, u64)>()
+        + mailbox_bytes
+        + signal_bytes;
+    let slots_per_worker = num_workers.checked_mul(
+        std::mem::size_of::<Option<ProgressSender<T>>>()
+            + std::mem::size_of::<Option<ProgressReceiver<T>>>(),
+    );
+    let metadata_bytes = pair_count
+        .checked_mul(pair_bytes)
+        .and_then(|bytes| {
+            local_count
+                .checked_mul(local_count.saturating_sub(1))?
+                .checked_mul(mailbox_bytes)?
+                .checked_add(bytes)
+        })
+        .and_then(|bytes| {
+            let worker_bytes =
+                slots_per_worker?.checked_add(std::mem::size_of::<WorkerProgressChannels<T>>())?;
+            local_count.checked_mul(worker_bytes)?.checked_add(bytes)
+        })
+        .and_then(|bytes| {
+            bytes.checked_add(
+                std::mem::size_of::<CheckedProgressStorage>()
+                    + std::mem::size_of::<ProgressCodecs<T>>()
+                    + 2 * arc_header
+                    + 256,
+            )
+        })
+        .ok_or_else(|| invalid("metadata size overflow"))?;
+    let metadata = tasks
+        .budget()
+        .try_reserve(metadata_bytes, BudgetClass::Metadata)
+        .map_err(|error| invalid(&error.to_string()))?;
+    let storage = Arc::new(CheckedProgressStorage {
+        _metadata: metadata,
+        _session: Arc::clone(&session),
+    });
+    let codecs = Arc::new(codecs);
+    let (seals, sealed) = watch::channel(0usize);
+    let mut outbound = Vec::with_capacity(pair_count);
+    let mut local_channels: Vec<_> = (0..local_count)
+        .map(|_| WorkerProgressChannels {
+            senders: (0..num_workers).map(|_| None).collect(),
+            receivers: (0..num_workers).map(|_| None).collect(),
+        })
+        .collect();
+
+    for (source, source_wake) in wakes.iter().enumerate().take(local_end).skip(local_start) {
+        for (target, target_wake) in wakes.iter().enumerate().take(local_end).skip(local_start) {
+            if source != target {
+                let (sender, receiver) = ProgressSender::checked_local_pair(
+                    &tasks,
+                    source_wake.clone(),
+                    target_wake.clone(),
+                    storage.clone(),
+                );
+                local_channels[source - local_start].senders[target] = Some(sender);
+                local_channels[target - local_start].receivers[source] = Some(receiver);
+            }
+        }
+    }
+    for (peer, start, end) in remote_peers {
+        let sender = session
+            .sender(peer)
+            .ok_or_else(|| invalid("missing peer sender"))?;
+        for local in local_start..local_end {
+            for remote in *start..*end {
+                let channel = progress_channel_id(local, remote, num_workers)
+                    .map_err(|error| invalid(&error.to_string()))?;
+                let route = CheckedNetworkProgress {
+                    sender: sender.clone(),
+                    channel,
+                    codecs: Arc::clone(&codecs),
+                    max_batch_size,
+                    tasks: tasks.clone(),
+                    seals: seals.clone(),
+                    sealed: AtomicBool::new(false),
+                    _storage: Arc::clone(&storage),
+                };
+                local_channels[local - local_start].senders[remote] = Some(ProgressSender {
+                    inner: SenderInner::CheckedNetwork(Box::new(route)),
+                });
+                outbound.push((sender.clone(), channel));
+            }
+        }
+    }
+
+    for (peer, start, end) in remote_peers {
+        let peer_receivers = receivers
+            .get_mut(peer)
+            .ok_or_else(|| invalid("missing peer receiver map"))?;
+        if local_count == 0 {
+            continue;
+        }
+        let bridges = FuturesUnordered::new();
+        let mut bridges_bytes = 0usize;
+        for remote in *start..*end {
+            for local in local_start..local_end {
+                let channel = progress_channel_id(remote, local, num_workers)
+                    .map_err(|error| invalid(&error.to_string()))?;
+                let receiver = peer_receivers
+                    .remove(&channel)
+                    .ok_or_else(|| invalid("missing progress receiver"))?;
+                let shared = Arc::new(Mutex::new(SharedBuffer::new_checked(
+                    tasks.clone(),
+                    storage.clone(),
+                )));
+                let progress_receiver = ProgressReceiver::new_checked(Arc::clone(&shared));
+                let future = checked_progress_recv_bridge(
+                    receiver,
+                    shared,
+                    wakes[local].clone(),
+                    tasks.clone(),
+                    Arc::clone(&codecs),
+                    Arc::clone(&storage),
+                    max_batch_size,
+                );
+                let lane_bytes = std::mem::size_of_val(&future)
+                    .checked_add(128)
+                    .ok_or_else(|| invalid("progress receive task storage overflow"))?;
+                bridges_bytes = bridges_bytes
+                    .checked_add(lane_bytes)
+                    .ok_or_else(|| invalid("progress receive task storage overflow"))?;
+                bridges.push(future);
+                local_channels[local - local_start].receivers[remote] = Some(progress_receiver);
+            }
+        }
+        let bridges_lease = tasks
+            .budget()
+            .try_reserve(bridges_bytes, BudgetClass::Metadata)
+            .map_err(|error| invalid(&error.to_string()))?;
+        // Poll lanes independently: a worker waiting to apply a batch must
+        // not block the other worker's lane on this peer.
+        let bridge_tasks = tasks.clone();
+        tasks
+            .spawn(runtime, "checked peer progress receiver", async move {
+                let _bridges_lease = bridges_lease;
+                let mut bridges = bridges;
+                while let Some(outcome) = bridges.next().await {
+                    if let Err(failure) = outcome {
+                        bridge_tasks.fail(failure.clone());
+                        return Err(failure);
+                    }
+                }
+                Ok(())
+            })
+            .map_err(|error| invalid(&error.to_string()))?;
+    }
+    Ok((
+        local_channels,
+        CheckedProgressHandles {
+            _storage: storage,
+            tasks,
+            sealed,
+            outbound,
+            eos_enqueued: 0,
+        },
+    ))
+}
+
+/// A stopped bridge abandons only the item still in its mailbox. A tracker
+/// that already took the item continues owning its storage and reservations.
+#[cfg(feature = "transport")]
+struct CheckedMailboxGuard<'a, T> {
+    buffer: &'a Mutex<SharedBuffer<T>>,
+}
+
+#[cfg(feature = "transport")]
+impl<T> Drop for CheckedMailboxGuard<'_, T> {
+    fn drop(&mut self) {
+        let pending = self
+            .buffer
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .checked
+            .as_mut()
+            .and_then(|mailbox| mailbox.batch.take());
+        drop(pending);
+    }
+}
+
+#[cfg(feature = "transport")]
+fn apply_checked_progress_marker<T: Timestamp + ExchangeData>(
+    bytes: &[u8],
+    codecs: &ProgressCodecs<T>,
+    max_batch_size: usize,
+    buffer: &Mutex<SharedBuffer<T>>,
+    wake: &WakeHandle,
+    sealed: &mut bool,
+    ended: &mut bool,
+) -> Result<(), CheckedFailure> {
+    let frame = decode_progress_frame_with(bytes, codecs, max_batch_size)
+        .map_err(|_| CheckedFailure::Protocol("invalid checked progress marker"))?;
+    match frame {
+        ProgressFrame::Seal if !*sealed && !*ended => {
+            *sealed = true;
+            buffer
+                .lock()
+                .map_err(|_| CheckedFailure::Protocol("checked progress lock poisoned"))?
+                .sealed = true;
+            wake.notify();
+        }
+        ProgressFrame::EndOfStream if *sealed && !*ended => {
+            *ended = true;
+            buffer
+                .lock()
+                .map_err(|_| CheckedFailure::Protocol("checked progress lock poisoned"))?
+                .closed = true;
+            wake.notify();
+        }
+        ProgressFrame::Ack => {}
+        ProgressFrame::Abandon => {
+            return Err(CheckedFailure::Protocol("checked progress was abandoned"));
+        }
+        _ => {
+            return Err(CheckedFailure::Protocol(
+                "unexpected checked progress marker",
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "transport")]
+#[allow(clippy::too_many_arguments)]
+fn decode_and_enqueue_checked_progress<T: Timestamp + ExchangeData>(
+    payload: crate::communication::checked_transport::CheckedPayload,
+    decoded: crate::communication::checked_budget::BudgetLease,
+    layout: &CheckedProgressLayout,
+    codecs: &ProgressCodecs<T>,
+    max_batch_size: usize,
+    buffer: &Mutex<SharedBuffer<T>>,
+    signal: &Arc<super::checked_delivery::ProgressApplySignal>,
+    generation: &mut std::num::NonZeroU64,
+    wake: &WakeHandle,
+) -> Result<Option<super::checked_delivery::ProgressApplied>, CheckedFailure> {
+    let batch = decode_checked_progress(payload.as_slice(), codecs, max_batch_size, layout)
+        .map_err(|_| CheckedFailure::Protocol("checked progress decode failed"))?;
+    if batch.is_empty() {
+        drop(decoded);
+        drop(payload);
+        return Ok(None);
+    }
+    let current_generation = *generation;
+    *generation = generation.checked_add(1).ok_or(CheckedFailure::Protocol(
+        "checked progress generation overflow",
+    ))?;
+    let delivery = super::checked_delivery::CheckedProgressDelivery::new(
+        batch,
+        payload,
+        decoded,
+        Arc::clone(signal),
+        current_generation,
+    );
+    let applied = delivery.receipt();
+    {
+        let mut shared = buffer
+            .lock()
+            .map_err(|_| CheckedFailure::Protocol("checked progress lock poisoned"))?;
+        let mailbox = shared
+            .checked
+            .as_mut()
+            .ok_or(CheckedFailure::Protocol("missing checked progress mailbox"))?;
+        if mailbox.batch.is_some() {
+            return Err(CheckedFailure::Protocol(
+                "checked progress batch was not applied",
+            ));
+        }
+        mailbox.batch = Some(delivery);
+    }
+    wake.notify();
+    Ok(Some(applied))
+}
+
+#[cfg(feature = "transport")]
+async fn checked_progress_recv_bridge<T: Timestamp + ExchangeData>(
+    mut receiver: CheckedReceiver,
+    buffer: Arc<Mutex<SharedBuffer<T>>>,
+    wake: WakeHandle,
+    tasks: CheckedTasks,
+    codecs: Arc<ProgressCodecs<T>>,
+    _storage: Arc<CheckedProgressStorage>,
+    max_batch_size: usize,
+) -> Result<(), CheckedFailure> {
+    let cancel = tasks.cancellation();
+    let _mailbox_guard = CheckedMailboxGuard { buffer: &buffer };
+    let signal = buffer
+        .lock()
+        .map_err(|_| CheckedFailure::Protocol("checked progress lock poisoned"))?
+        .checked
+        .as_ref()
+        .map(|mailbox| Arc::clone(&mailbox.signal))
+        .ok_or(CheckedFailure::Protocol("missing checked progress mailbox"))?;
+    let mut generation = std::num::NonZeroU64::MIN;
+    let mut sealed = false;
+    let mut ended = false;
+    while let Some(payload) = receiver.recv().await {
+        let marker = payload.as_slice().len() == 8
+            && wire::read_u32(payload.as_slice(), 0)
+                .is_ok_and(|count| count >= PROGRESS_ABANDON_COUNT);
+        if marker {
+            apply_checked_progress_marker(
+                payload.as_slice(),
+                &codecs,
+                max_batch_size,
+                &buffer,
+                &wake,
+                &mut sealed,
+                &mut ended,
+            )?;
+            continue;
+        }
+        if sealed || ended {
+            return Err(CheckedFailure::Protocol("checked progress after seal"));
+        }
+        let layout = checked_progress_layout(payload.as_slice(), &codecs, max_batch_size)
+            .map_err(|_| CheckedFailure::Protocol("invalid checked progress frame"))?;
+        if layout.typed_bytes > tasks.budget().maximum(BudgetClass::ProgressDecoded) {
+            return Err(CheckedFailure::Protocol(
+                "checked progress decode cannot fit the run budget",
+            ));
+        }
+        let decoded = tasks
+            .budget()
+            .reserve(layout.typed_bytes, BudgetClass::ProgressDecoded, &cancel)
+            .await?;
+        let Some(applied) = decode_and_enqueue_checked_progress(
+            payload,
+            decoded,
+            &layout,
+            &codecs,
+            max_batch_size,
+            &buffer,
+            &signal,
+            &mut generation,
+            &wake,
+        )?
+        else {
+            continue;
+        };
+        tokio::select! {
+            _ = cancel.cancelled() => return Ok(()),
+            result = applied.wait() => result?,
+        }
+    }
+    if ended || cancel.is_cancelled() {
+        Ok(())
+    } else {
+        Err(CheckedFailure::PeerClosed)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // ProgressSender::network constructor (cfg-gated)
 // ---------------------------------------------------------------------------
@@ -1349,6 +2700,186 @@ impl<T: Timestamp> ProgressSender<T> {
                 sealed: std::sync::atomic::AtomicBool::new(false),
             },
         }
+    }
+}
+
+#[cfg(all(test, feature = "transport"))]
+mod checked_progress_seal_regressions {
+    use std::num::NonZeroUsize;
+    use std::time::Duration;
+
+    use super::*;
+    use crate::communication::checked_budget::CheckedBudget;
+    use crate::communication::checked_tasks::CheckedTaskOwner;
+    use crate::communication::transport_session::{ChannelRegistration, PeerConnection};
+    use crate::progress::progress_channel::CheckedCommitSlot;
+
+    async fn next(receiver: &mut CheckedReceiver) -> ProgressFrame<u64> {
+        let frame = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        decode_progress_frame::<u64>(frame.as_slice(), 16).unwrap()
+    }
+
+    #[tokio::test]
+    async fn all_producers_seal_before_eos_and_eos_is_not_replayed() {
+        let runtime = tokio::runtime::Handle::current();
+        let reserve = CheckedSession::essential_reserve(1, 2, 128).unwrap();
+        let budget = || CheckedBudget::new(NonZeroUsize::new(1 << 20).unwrap(), reserve).unwrap();
+        let owner_a = CheckedTaskOwner::new(budget(), 4).unwrap();
+        let owner_b = CheckedTaskOwner::new(budget(), 2).unwrap();
+        let tasks_a = owner_a.tasks();
+        let tasks_b = owner_b.tasks();
+        let id = DataflowId::new();
+        let (a, b) = tokio::io::duplex(8192);
+        let (a_read, a_write) = tokio::io::split(a);
+        let (b_read, b_write) = tokio::io::split(b);
+        let registrations_a: Vec<_> = (1..3)
+            .map(|remote| ChannelRegistration {
+                peer_node_id: "b".into(),
+                channel_id: progress_channel_id(remote, 0, 3).unwrap(),
+            })
+            .collect();
+        let registrations_b: Vec<_> = (1..3)
+            .map(|remote| ChannelRegistration {
+                peer_node_id: "a".into(),
+                channel_id: progress_channel_id(0, remote, 3).unwrap(),
+            })
+            .collect();
+        let (session_a, mut receivers_a) = CheckedSession::new(
+            id,
+            vec![PeerConnection {
+                node_id: "b".into(),
+                reader: a_read,
+                writer: a_write,
+            }],
+            &registrations_a,
+            1024,
+            128,
+            &tasks_a,
+            &runtime,
+        )
+        .unwrap();
+        let (session_b, mut receivers_b) = CheckedSession::new(
+            id,
+            vec![PeerConnection {
+                node_id: "a".into(),
+                reader: b_read,
+                writer: b_write,
+            }],
+            &registrations_b,
+            1024,
+            128,
+            &tasks_b,
+            &runtime,
+        )
+        .unwrap();
+        let mut first = receivers_b
+            .get_mut("a")
+            .unwrap()
+            .remove(&progress_channel_id(0, 1, 3).unwrap())
+            .unwrap();
+        let mut second = receivers_b
+            .get_mut("a")
+            .unwrap()
+            .remove(&progress_channel_id(0, 2, 3).unwrap())
+            .unwrap();
+        let wakes: Vec<_> = (0..3).map(|_| WakeHandle::new()).collect();
+        let peers = vec![("b".to_string(), 1, 3)];
+        let session_a = Arc::new(session_a);
+        let (channels, mut handles) = create_checked_network_progress_channels(
+            CheckedProgressParams {
+                session: Arc::clone(&session_a),
+                tasks: tasks_a.clone(),
+                receivers: &mut receivers_a,
+                local_worker_range: (0, 1),
+                remote_peers: &peers,
+                num_workers: 3,
+                wakes: &wakes,
+                max_batch_size: 1,
+                runtime: &runtime,
+            },
+            ProgressCodecs::<u64>::flat(),
+        )
+        .unwrap();
+        let slot = CheckedCommitSlot::new::<u64>(
+            &tasks_a,
+            wakes[0].clone(),
+            2 * std::mem::size_of::<ProgressChange<u64>>(),
+        )
+        .unwrap();
+        session_a.initialize_receive_windows().unwrap();
+        session_b.initialize_receive_windows().unwrap();
+        tokio::try_join!(
+            session_a.receive_windows_ready(),
+            session_b.receive_windows_ready()
+        )
+        .unwrap();
+        let first_sender = channels[0].senders[1].as_ref().unwrap();
+        let second_sender = channels[0].senders[2].as_ref().unwrap();
+        let commit = slot.try_begin().unwrap().finish(|| {
+            ProgressBatch::flat(vec![
+                ProgressChange::source(0, 0, 6, -1),
+                ProgressChange::source(0, 0, 7, 1),
+            ])
+        });
+        let class = BudgetClass::Progress;
+        let frame_bytes = 45 + crate::communication::checked_budget::FRAME_SLOT_BYTES;
+        let pressure = tasks_a
+            .budget()
+            .try_reserve(tasks_a.budget().maximum(class) - frame_bytes, class)
+            .unwrap();
+        let mut cursor = CheckedProgressCursor::default();
+        assert!(!first_sender.try_send_checked(&commit, &mut cursor).unwrap());
+        drop(pressure);
+        assert!(first_sender.try_send_checked(&commit, &mut cursor).unwrap());
+        assert!(first_sender.try_send_checked(&commit, &mut cursor).unwrap());
+        first_sender.seal();
+        assert!(!handles.outbound_seals_enqueued());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), handles.enqueue_end_of_streams())
+                .await
+                .is_err()
+        );
+        second_sender.seal();
+        assert!(handles.outbound_seals_enqueued());
+        assert!(!handles.outbound_complete());
+        handles.enqueue_end_of_streams().await.unwrap();
+        handles.enqueue_end_of_streams().await.unwrap();
+        assert!(handles.outbound_complete());
+
+        assert!(matches!(
+            next(&mut first).await,
+            ProgressFrame::Batch(batch) if batch.root == [ProgressChange::source(0, 0, 7, 1)]
+        ));
+        assert!(matches!(
+            next(&mut first).await,
+            ProgressFrame::Batch(batch) if batch.root == [ProgressChange::source(0, 0, 6, -1)]
+        ));
+        assert!(matches!(next(&mut first).await, ProgressFrame::Seal));
+        assert!(matches!(next(&mut first).await, ProgressFrame::EndOfStream));
+        assert!(matches!(next(&mut second).await, ProgressFrame::Seal));
+        assert!(matches!(
+            next(&mut second).await,
+            ProgressFrame::EndOfStream
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), first.recv())
+                .await
+                .is_err()
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), second.recv())
+                .await
+                .is_err()
+        );
+
+        tasks_a.fail(CheckedFailure::Protocol("test teardown"));
+        tasks_b.fail(CheckedFailure::Protocol("test teardown"));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        assert!(owner_a.join_until(deadline).await.is_err());
+        assert!(owner_b.join_until(deadline).await.is_err());
     }
 }
 

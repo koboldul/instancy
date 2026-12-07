@@ -56,9 +56,15 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::fmt::Debug;
 
+#[cfg(feature = "transport")]
+use crate::communication::checked_budget::{BudgetClass, BudgetError, BudgetLease, CheckedBudget};
+#[cfg(feature = "transport")]
+use crate::communication::checked_tasks::CheckedFailure;
 use crate::error::DataflowError;
 use crate::progress::change_batch::ChangeBatch;
 use crate::progress::frontier::Antichain;
+#[cfg(feature = "transport")]
+use crate::progress::mutable_antichain::CompactPrepaidAntichain;
 use crate::progress::mutable_antichain::MutableAntichain;
 use crate::progress::operate::PortConnectivity;
 use crate::progress::timestamp::{PathSummary, Timestamp};
@@ -320,6 +326,8 @@ impl<T: Timestamp> Builder<T> {
             export_changes: (0..self.scope_outputs)
                 .map(|_| ChangeBatch::new())
                 .collect(),
+            #[cfg(feature = "transport")]
+            checked: None,
         };
 
         (tracker, scope_summary)
@@ -693,12 +701,359 @@ impl<T: Ord> PartialOrd for WorklistEntry<T> {
 /// path from A's output to B's input, then B's input Target has an implication
 /// at time 5 (even though no pointstamp exists at B's input — the pointstamp
 /// is at A's output Source).
+/// Per-port antichain storage: legacy dynamic `MutableAntichain` or a compact
+/// prepaid table whose backing is paid by `CheckedTracker`.
+enum PortAntichain<T> {
+    Legacy(MutableAntichain<T>),
+    #[cfg(feature = "transport")]
+    Checked(CompactPrepaidAntichain<T>),
+}
+
+impl<T: Timestamp> PortAntichain<T> {
+    fn frontier(&self) -> &[T] {
+        match self {
+            Self::Legacy(antichain) => antichain.frontier(),
+            #[cfg(feature = "transport")]
+            Self::Checked(antichain) => antichain.frontier(),
+        }
+    }
+
+    fn is_zero(&mut self) -> bool {
+        match self {
+            Self::Legacy(antichain) => antichain.is_zero(),
+            #[cfg(feature = "transport")]
+            Self::Checked(antichain) => antichain.is_zero(),
+        }
+    }
+
+    fn net_counts(&self) -> Vec<(T, i64)> {
+        match self {
+            Self::Legacy(antichain) => antichain.net_counts(),
+            #[cfg(feature = "transport")]
+            Self::Checked(antichain) => antichain.net_counts(),
+        }
+    }
+
+    fn update_legacy_iter<I>(&mut self, updates: I) -> Vec<(T, i64)>
+    where
+        I: IntoIterator<Item = (T, i64)>,
+    {
+        match self {
+            Self::Legacy(antichain) => antichain.update_iter(updates),
+            #[cfg(feature = "transport")]
+            Self::Checked(_) => {
+                debug_assert!(false, "legacy update called on checked port antichain");
+                Vec::new()
+            }
+        }
+    }
+
+    #[cfg(feature = "transport")]
+    fn apply_checked<'a>(
+        &mut self,
+        changes: &mut [(T, i64)],
+        scratch: &'a mut ChangeBatch<T>,
+    ) -> Result<std::vec::Drain<'a, (T, i64)>, CheckedFailure> {
+        match self {
+            Self::Checked(antichain) => antichain.apply_into(changes, scratch),
+            Self::Legacy(_) => Err(CheckedFailure::Protocol(
+                "checked update called on unchecked port antichain",
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "transport")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct CompactLocation {
+    node: u32,
+    kind_port: u32,
+}
+
+#[cfg(feature = "transport")]
+impl CompactLocation {
+    const TARGET_BIT: u32 = 1 << 31;
+    const PORT_MASK: u32 = !Self::TARGET_BIT;
+
+    fn source(node: usize, port: usize) -> Result<Self, CheckedFailure> {
+        let node = u32::try_from(node)
+            .map_err(|_| CheckedFailure::Protocol("checked progress node overflow"))?;
+        let port = u32::try_from(port)
+            .ok()
+            .filter(|&port| port <= Self::PORT_MASK)
+            .ok_or(CheckedFailure::Protocol("checked progress port overflow"))?;
+        Ok(Self {
+            node,
+            kind_port: port,
+        })
+    }
+
+    fn target(node: usize, port: usize) -> Result<Self, CheckedFailure> {
+        let mut location = Self::source(node, port)?;
+        location.kind_port |= Self::TARGET_BIT;
+        Ok(location)
+    }
+
+    fn from_location(location: &Location) -> Result<Self, CheckedFailure> {
+        match location {
+            Location::Source { node, port } => Self::source(*node, *port),
+            Location::Target { node, port } => Self::target(*node, *port),
+        }
+    }
+
+    fn is_target(self) -> bool {
+        (self.kind_port & Self::TARGET_BIT) != 0
+    }
+
+    fn node(self) -> usize {
+        self.node as usize
+    }
+
+    fn port(self) -> usize {
+        (self.kind_port & Self::PORT_MASK) as usize
+    }
+}
+
+#[cfg(feature = "transport")]
+impl Ord for CompactLocation {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.is_target()
+            .cmp(&other.is_target())
+            .then_with(|| self.node.cmp(&other.node))
+            .then_with(|| self.port().cmp(&other.port()))
+    }
+}
+
+#[cfg(feature = "transport")]
+impl PartialOrd for CompactLocation {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Per-port timestamp slot bounds for a checked reachability tracker.
+#[cfg(feature = "transport")]
+pub(crate) struct CheckedPortSlots {
+    pub(crate) target_pointstamps: Vec<Vec<usize>>,
+    pub(crate) source_pointstamps: Vec<Vec<usize>>,
+    pub(crate) target_implications: Vec<Vec<usize>>,
+    pub(crate) source_implications: Vec<Vec<usize>>,
+}
+
+#[cfg(feature = "transport")]
+struct CheckedPendingEntry<T> {
+    location: CompactLocation,
+    time: T,
+    diff: i64,
+}
+
+#[cfg(feature = "transport")]
+struct CheckedWorklistEntry<T> {
+    time: T,
+    location: CompactLocation,
+    diff: i64,
+}
+
+#[cfg(feature = "transport")]
+struct CheckedTracker<T: Timestamp> {
+    pending: Vec<CheckedPendingEntry<T>>,
+    worklist: Vec<CheckedWorklistEntry<T>>,
+    port_batch: Vec<(T, i64)>,
+    scratch: ChangeBatch<T>,
+    export_changes: Vec<Vec<(T, i64)>>,
+    _backing: BudgetLease,
+}
+
+#[cfg(feature = "transport")]
+fn push_pending_entry<T: Timestamp>(
+    pending: &mut Vec<CheckedPendingEntry<T>>,
+    location: CompactLocation,
+    time: T,
+    diff: i64,
+) -> Result<(), CheckedFailure> {
+    if diff == 0 {
+        return Ok(());
+    }
+    match pending.binary_search_by(|entry| {
+        entry
+            .location
+            .cmp(&location)
+            .then_with(|| entry.time.cmp(&time))
+    }) {
+        Ok(index) => {
+            let next = pending[index]
+                .diff
+                .checked_add(diff)
+                .ok_or(CheckedFailure::Protocol(
+                    "checked progress pending count overflow",
+                ))?;
+            if next == 0 {
+                pending.remove(index);
+            } else {
+                pending[index].diff = next;
+            }
+        }
+        Err(index) => {
+            if pending.len() == pending.capacity() {
+                let entry_bytes = std::mem::size_of::<CheckedPendingEntry<T>>();
+                return Err(BudgetError::TooLarge {
+                    requested: (pending.len() + 1).saturating_mul(entry_bytes),
+                    limit: pending.capacity().saturating_mul(entry_bytes),
+                }
+                .into());
+            }
+            pending.insert(
+                index,
+                CheckedPendingEntry {
+                    location,
+                    time,
+                    diff,
+                },
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "transport")]
+fn push_worklist_entry<T: Timestamp>(
+    worklist: &mut Vec<CheckedWorklistEntry<T>>,
+    time: T,
+    location: CompactLocation,
+    diff: i64,
+) -> Result<(), CheckedFailure> {
+    if diff == 0 {
+        return Ok(());
+    }
+    // Keep descending order by `(time, location)` so `pop()` returns the
+    // minimum timestamp and location without reallocating or keeping duplicates.
+    match worklist.binary_search_by(|entry| {
+        time.cmp(&entry.time)
+            .then_with(|| location.cmp(&entry.location))
+    }) {
+        Ok(index) => {
+            let next = worklist[index]
+                .diff
+                .checked_add(diff)
+                .ok_or(CheckedFailure::Protocol(
+                    "checked progress worklist count overflow",
+                ))?;
+            if next == 0 {
+                worklist.remove(index);
+            } else {
+                worklist[index].diff = next;
+            }
+        }
+        Err(index) => {
+            if worklist.len() == worklist.capacity() {
+                let entry_bytes = std::mem::size_of::<CheckedWorklistEntry<T>>();
+                return Err(BudgetError::TooLarge {
+                    requested: (worklist.len() + 1).saturating_mul(entry_bytes),
+                    limit: worklist.capacity().saturating_mul(entry_bytes),
+                }
+                .into());
+            }
+            worklist.insert(
+                index,
+                CheckedWorklistEntry {
+                    time,
+                    location,
+                    diff,
+                },
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "transport")]
+fn push_export_entry<T: Timestamp>(
+    export_changes: &mut [Vec<(T, i64)>],
+    output: usize,
+    time: T,
+    diff: i64,
+) -> Result<(), CheckedFailure> {
+    if diff == 0 {
+        return Ok(());
+    }
+    let batch = export_changes
+        .get_mut(output)
+        .ok_or(CheckedFailure::Protocol(
+            "checked scope export index out of bounds",
+        ))?;
+    match batch.binary_search_by(|(existing, _)| existing.cmp(&time)) {
+        Ok(index) => {
+            let next = batch[index]
+                .1
+                .checked_add(diff)
+                .ok_or(CheckedFailure::Protocol(
+                    "checked progress export count overflow",
+                ))?;
+            if next == 0 {
+                batch.remove(index);
+            } else {
+                batch[index].1 = next;
+            }
+        }
+        Err(index) => {
+            if batch.len() == batch.capacity() {
+                let entry_bytes = std::mem::size_of::<(T, i64)>();
+                return Err(BudgetError::TooLarge {
+                    requested: (batch.len() + 1).saturating_mul(entry_bytes),
+                    limit: batch.capacity().saturating_mul(entry_bytes),
+                }
+                .into());
+            }
+            batch.insert(index, (time, diff));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "transport")]
+fn shrink_nested_summary_table<K, S>(table: &mut Vec<Vec<Vec<(K, Antichain<S>)>>>) {
+    table.shrink_to_fit();
+    for node in table {
+        node.shrink_to_fit();
+        for port in node {
+            port.shrink_to_fit();
+            for (_, summaries) in port {
+                summaries.shrink_to_fit();
+            }
+        }
+    }
+}
+
+#[cfg(feature = "transport")]
+fn nested_summary_bytes<K, S>(table: &[Vec<Vec<(K, Antichain<S>)>>]) -> Option<usize> {
+    let mut bytes = table
+        .len()
+        .checked_mul(std::mem::size_of::<Vec<Vec<(K, Antichain<S>)>>>())?;
+    for node in table {
+        bytes = bytes.checked_add(
+            node.capacity()
+                .checked_mul(std::mem::size_of::<Vec<(K, Antichain<S>)>>())?,
+        )?;
+        for port in node {
+            bytes = bytes.checked_add(
+                port.capacity()
+                    .checked_mul(std::mem::size_of::<(K, Antichain<S>)>())?,
+            )?;
+            for (_, summaries) in port {
+                bytes = bytes
+                    .checked_add(summaries.capacity().checked_mul(std::mem::size_of::<S>())?)?;
+            }
+        }
+    }
+    Some(bytes)
+}
+
 struct PortInformation<T: Timestamp> {
     /// Direct capability counts at this port (the "local" view).
-    pointstamps: MutableAntichain<T>,
+    pointstamps: PortAntichain<T>,
     /// Propagated implications from all reachable upstream capabilities.
     /// The frontier of this antichain is the port's observable frontier.
-    implications: MutableAntichain<T>,
+    implications: PortAntichain<T>,
     /// Whether some time has a non-zero pointstamp count here (positive or
     /// negative). Refreshed whenever the pointstamps change.
     nonzero: bool,
@@ -709,8 +1064,8 @@ struct PortInformation<T: Timestamp> {
 impl<T: Timestamp> PortInformation<T> {
     fn new() -> Self {
         Self {
-            pointstamps: MutableAntichain::new(),
-            implications: MutableAntichain::new(),
+            pointstamps: PortAntichain::Legacy(MutableAntichain::new()),
+            implications: PortAntichain::Legacy(MutableAntichain::new()),
             nonzero: false,
             counted: true,
         }
@@ -804,9 +1159,554 @@ pub struct Tracker<T: Timestamp> {
     /// pointstamp frontiers of every location but node 0's, carried along
     /// `*_exports` (design §5.1.7, the upward export). Positive semantics.
     export_changes: Vec<ChangeBatch<T>>,
+
+    /// Prepaid checked backing when materialized for a checked cluster run.
+    #[cfg(feature = "transport")]
+    checked: Option<CheckedTracker<T>>,
 }
 
 impl<T: Timestamp> Tracker<T> {
+    #[cfg(feature = "transport")]
+    pub(crate) fn shape(&self) -> &[(usize, usize)] {
+        &self.shape
+    }
+
+    #[cfg(feature = "transport")]
+    pub(crate) fn is_checked(&self) -> bool {
+        self.checked.is_some()
+    }
+
+    /// Releases unused static capacity on compiled topology tables before
+    /// measuring and reserving checked tracker backing.
+    #[cfg(feature = "transport")]
+    pub(crate) fn compact_static_for_checked(&mut self) {
+        self._nodes = Vec::new();
+        self._edges = Vec::new();
+        self.shape.shrink_to_fit();
+        self.per_operator.shrink_to_fit();
+        for op in &mut self.per_operator {
+            op.targets.shrink_to_fit();
+            op.sources.shrink_to_fit();
+        }
+        shrink_nested_summary_table(&mut self.target_summaries);
+        shrink_nested_summary_table(&mut self.source_summaries);
+        if self.export_changes.is_empty() {
+            self.source_exports = Vec::new();
+            self.target_exports = Vec::new();
+        } else {
+            shrink_nested_summary_table(&mut self.source_exports);
+            shrink_nested_summary_table(&mut self.target_exports);
+        }
+    }
+
+    /// Computes the exact `BudgetClass::Metadata` bytes required for checked
+    /// tracker backing without mutating the tracker.
+    #[cfg(feature = "transport")]
+    pub(crate) fn checked_backing_bytes(
+        &self,
+        slots: &CheckedPortSlots,
+        pending_cap: usize,
+        worklist_cap: usize,
+        export_slots: usize,
+    ) -> Result<usize, CheckedFailure> {
+        let (total_bytes, _) =
+            self.measure_checked_backing(slots, pending_cap, worklist_cap, export_slots)?;
+        Ok(total_bytes)
+    }
+
+    #[cfg(feature = "transport")]
+    fn measure_checked_backing(
+        &self,
+        slots: &CheckedPortSlots,
+        pending_cap: usize,
+        worklist_cap: usize,
+        export_slots: usize,
+    ) -> Result<(usize, usize), CheckedFailure> {
+        let overflow = || CheckedFailure::Protocol("checked tracker backing overflow");
+        let nodes = self.shape.len();
+        if slots.target_pointstamps.len() != nodes
+            || slots.source_pointstamps.len() != nodes
+            || slots.target_implications.len() != nodes
+            || slots.source_implications.len() != nodes
+        {
+            return Err(CheckedFailure::Protocol(
+                "checked tracker slot layout does not match scope shape",
+            ));
+        }
+
+        let frontier_width = |slots: usize| {
+            if T::IS_TOTAL_ORDER {
+                usize::from(slots > 0)
+            } else {
+                slots
+            }
+        };
+        let mut max_frontier_slots = 0usize;
+        let mut antichain_bytes = 0usize;
+        for (node, &(inputs, outputs)) in self.shape.iter().enumerate() {
+            if slots.target_pointstamps[node].len() != inputs
+                || slots.target_implications[node].len() != inputs
+                || slots.source_pointstamps[node].len() != outputs
+                || slots.source_implications[node].len() != outputs
+            {
+                return Err(CheckedFailure::Protocol(
+                    "checked tracker port layout does not match operator shape",
+                ));
+            }
+            for port in 0..inputs {
+                let _ = CompactLocation::target(node, port)?;
+                let ps = slots.target_pointstamps[node][port];
+                let im = slots.target_implications[node][port];
+                let ps_f = frontier_width(ps);
+                let im_f = frontier_width(im);
+                max_frontier_slots = max_frontier_slots.max(ps_f).max(im_f);
+                antichain_bytes = antichain_bytes
+                    .checked_add(CompactPrepaidAntichain::<T>::backing_bytes(ps, ps_f)?)
+                    .and_then(|b| {
+                        b.checked_add(CompactPrepaidAntichain::<T>::backing_bytes(im, im_f).ok()?)
+                    })
+                    .ok_or_else(overflow)?;
+            }
+            for port in 0..outputs {
+                let _ = CompactLocation::source(node, port)?;
+                let ps = slots.source_pointstamps[node][port];
+                let im = slots.source_implications[node][port];
+                let ps_f = frontier_width(ps);
+                let im_f = frontier_width(im);
+                max_frontier_slots = max_frontier_slots.max(ps_f).max(im_f);
+                antichain_bytes = antichain_bytes
+                    .checked_add(CompactPrepaidAntichain::<T>::backing_bytes(ps, ps_f)?)
+                    .and_then(|b| {
+                        b.checked_add(CompactPrepaidAntichain::<T>::backing_bytes(im, im_f).ok()?)
+                    })
+                    .ok_or_else(overflow)?;
+            }
+        }
+        for node_paths in self
+            .target_summaries
+            .iter()
+            .chain(self.source_summaries.iter())
+        {
+            for port_paths in node_paths {
+                for (location, _) in port_paths {
+                    let _ = CompactLocation::from_location(location)?;
+                }
+            }
+        }
+
+        let scope_outputs = self.export_changes.len();
+        let port_batch_cap = pending_cap;
+        let scratch_cap = max_frontier_slots.checked_mul(2).ok_or_else(overflow)?;
+
+        // Measure all retained static topology buffers (excluding `_nodes` and
+        // `_edges`, which are dropped on install) plus dynamic prepaid tables.
+        let mut static_bytes = std::mem::size_of::<Self>()
+            .checked_add(std::mem::size_of::<CheckedTracker<T>>())
+            .and_then(|b| {
+                b.checked_add(
+                    self.shape
+                        .capacity()
+                        .checked_mul(std::mem::size_of::<(usize, usize)>())?,
+                )
+            })
+            .and_then(|b| {
+                b.checked_add(
+                    self.per_operator
+                        .capacity()
+                        .checked_mul(std::mem::size_of::<PerOperator<T>>())?,
+                )
+            })
+            .ok_or_else(overflow)?;
+        for op in &self.per_operator {
+            static_bytes = static_bytes
+                .checked_add(
+                    op.targets
+                        .capacity()
+                        .checked_mul(std::mem::size_of::<PortInformation<T>>())
+                        .ok_or_else(overflow)?,
+                )
+                .and_then(|b| {
+                    b.checked_add(
+                        op.sources
+                            .capacity()
+                            .checked_mul(std::mem::size_of::<PortInformation<T>>())?,
+                    )
+                })
+                .ok_or_else(overflow)?;
+        }
+        static_bytes = static_bytes
+            .checked_add(nested_summary_bytes(&self.target_summaries).ok_or_else(overflow)?)
+            .and_then(|b| b.checked_add(nested_summary_bytes(&self.source_summaries)?))
+            .and_then(|b| b.checked_add(nested_summary_bytes(&self.source_exports)?))
+            .and_then(|b| b.checked_add(nested_summary_bytes(&self.target_exports)?))
+            .ok_or_else(overflow)?;
+
+        let dynamic_bytes = pending_cap
+            .checked_mul(std::mem::size_of::<CheckedPendingEntry<T>>())
+            .and_then(|b| {
+                b.checked_add(
+                    worklist_cap.checked_mul(std::mem::size_of::<CheckedWorklistEntry<T>>())?,
+                )
+            })
+            .and_then(|b| {
+                b.checked_add(port_batch_cap.checked_mul(std::mem::size_of::<(T, i64)>())?)
+            })
+            .and_then(|b| b.checked_add(scratch_cap.checked_mul(std::mem::size_of::<(T, i64)>())?))
+            .and_then(|b| {
+                let per_output = std::mem::size_of::<Vec<(T, i64)>>()
+                    .checked_add(export_slots.checked_mul(std::mem::size_of::<(T, i64)>())?)?;
+                b.checked_add(scope_outputs.checked_mul(per_output)?)
+            })
+            .ok_or_else(overflow)?;
+
+        let total_bytes = static_bytes
+            .checked_add(antichain_bytes)
+            .and_then(|b| b.checked_add(dynamic_bytes))
+            .filter(|&b| b <= isize::MAX as usize)
+            .ok_or_else(overflow)?;
+        Ok((total_bytes, scratch_cap))
+    }
+
+    /// Reserves static topology plus all dynamic count, frontier, pending,
+    /// worklist and export backing under `BudgetClass::Metadata` before
+    /// initial capabilities are seeded or receive windows are advertised.
+    #[cfg(feature = "transport")]
+    pub(crate) fn prepare_checked(
+        &mut self,
+        budget: &CheckedBudget,
+        slots: &CheckedPortSlots,
+        pending_cap: usize,
+        worklist_cap: usize,
+        export_slots: usize,
+    ) -> Result<(), CheckedFailure> {
+        if self.checked.is_some() || self.tracking_anything() || !self.all_counts_zero() {
+            return Err(CheckedFailure::Protocol(
+                "checked tracker must be prepared before its first update",
+            ));
+        }
+        let frontier_width = |slots: usize| {
+            if T::IS_TOTAL_ORDER {
+                usize::from(slots > 0)
+            } else {
+                slots
+            }
+        };
+        let scope_outputs = self.export_changes.len();
+        self.compact_static_for_checked();
+        let port_batch_cap = pending_cap;
+        let (total_bytes, scratch_cap) =
+            self.measure_checked_backing(slots, pending_cap, worklist_cap, export_slots)?;
+
+        let backing = budget.try_reserve(total_bytes, BudgetClass::Metadata)?;
+
+        // Reservation succeeded: release unused legacy buffers and install the
+        // fixed-capacity checked structures.
+        self.target_changes = Vec::new();
+        self.source_changes = Vec::new();
+        self.worklist = BinaryHeap::new();
+        self.pushed_changes = ChangeBatch::new();
+        self.output_changes = Vec::new();
+        self.export_changes = Vec::new();
+
+        for (node, per_op) in self.per_operator.iter_mut().enumerate() {
+            for (port, info) in per_op.targets.iter_mut().enumerate() {
+                let ps = slots.target_pointstamps[node][port];
+                let im = slots.target_implications[node][port];
+                info.pointstamps = PortAntichain::Checked(CompactPrepaidAntichain::with_slots(
+                    ps,
+                    frontier_width(ps),
+                ));
+                info.implications = PortAntichain::Checked(CompactPrepaidAntichain::with_slots(
+                    im,
+                    frontier_width(im),
+                ));
+            }
+            for (port, info) in per_op.sources.iter_mut().enumerate() {
+                let ps = slots.source_pointstamps[node][port];
+                let im = slots.source_implications[node][port];
+                info.pointstamps = PortAntichain::Checked(CompactPrepaidAntichain::with_slots(
+                    ps,
+                    frontier_width(ps),
+                ));
+                info.implications = PortAntichain::Checked(CompactPrepaidAntichain::with_slots(
+                    im,
+                    frontier_width(im),
+                ));
+            }
+        }
+
+        let export_changes = (0..scope_outputs)
+            .map(|_| Vec::with_capacity(export_slots))
+            .collect();
+        self.checked = Some(CheckedTracker {
+            pending: Vec::with_capacity(pending_cap),
+            worklist: Vec::with_capacity(worklist_cap),
+            port_batch: Vec::with_capacity(port_batch_cap),
+            scratch: ChangeBatch::with_capacity(scratch_cap),
+            export_changes,
+            _backing: backing,
+        });
+        Ok(())
+    }
+
+    #[cfg(feature = "transport")]
+    pub(crate) fn update_target_checked(
+        &mut self,
+        node: usize,
+        port: usize,
+        time: T,
+        diff: i64,
+    ) -> Result<(), CheckedFailure> {
+        let Some(&(inputs, _)) = self.shape.get(node) else {
+            return Err(CheckedFailure::Protocol(
+                "checked progress target node out of bounds",
+            ));
+        };
+        if port >= inputs {
+            return Err(CheckedFailure::Protocol(
+                "checked progress target port out of bounds",
+            ));
+        }
+        let Some(checked) = self.checked.as_mut() else {
+            return Err(CheckedFailure::Protocol(
+                "checked update_target called on unchecked tracker",
+            ));
+        };
+        let location = CompactLocation::target(node, port)?;
+        push_pending_entry(&mut checked.pending, location, time, diff)
+    }
+
+    #[cfg(feature = "transport")]
+    pub(crate) fn update_source_checked(
+        &mut self,
+        node: usize,
+        port: usize,
+        time: T,
+        diff: i64,
+    ) -> Result<(), CheckedFailure> {
+        let Some(&(_, outputs)) = self.shape.get(node) else {
+            return Err(CheckedFailure::Protocol(
+                "checked progress source node out of bounds",
+            ));
+        };
+        if port >= outputs {
+            return Err(CheckedFailure::Protocol(
+                "checked progress source port out of bounds",
+            ));
+        }
+        let Some(checked) = self.checked.as_mut() else {
+            return Err(CheckedFailure::Protocol(
+                "checked update_source called on unchecked tracker",
+            ));
+        };
+        let location = CompactLocation::source(node, port)?;
+        push_pending_entry(&mut checked.pending, location, time, diff)
+    }
+
+    #[cfg(feature = "transport")]
+    pub(crate) fn apply_pending_checked(&mut self) -> Result<(), CheckedFailure> {
+        let Some(checked) = self.checked.as_mut() else {
+            return Err(CheckedFailure::Protocol(
+                "checked apply_pending called on unchecked tracker",
+            ));
+        };
+        let CheckedTracker {
+            pending,
+            worklist,
+            port_batch,
+            scratch,
+            export_changes,
+            ..
+        } = checked;
+        let mut cursor = 0;
+        while cursor < pending.len() {
+            let location = pending[cursor].location;
+            let mut end = cursor + 1;
+            while end < pending.len() && pending[end].location == location {
+                end += 1;
+            }
+            let count = end - cursor;
+            if count > port_batch.capacity() {
+                let entry_bytes = std::mem::size_of::<(T, i64)>();
+                pending.clear();
+                return Err(BudgetError::TooLarge {
+                    requested: count.saturating_mul(entry_bytes),
+                    limit: port_batch.capacity().saturating_mul(entry_bytes),
+                }
+                .into());
+            }
+            port_batch.clear();
+            for entry in &pending[cursor..end] {
+                port_batch.push((entry.time.clone(), entry.diff));
+            }
+            let (node, port) = (location.node(), location.port());
+            let info = if location.is_target() {
+                &mut self.per_operator[node].targets[port]
+            } else {
+                &mut self.per_operator[node].sources[port]
+            };
+            let apply_result = info
+                .pointstamps
+                .apply_checked(port_batch.as_mut_slice(), scratch);
+            let deltas = match apply_result {
+                Ok(deltas) => deltas,
+                Err(error) => {
+                    port_batch.clear();
+                    pending.clear();
+                    return Err(error);
+                }
+            };
+            let exports = if location.is_target() {
+                self.target_exports
+                    .get(node)
+                    .and_then(|ports| ports.get(port))
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[])
+            } else {
+                self.source_exports
+                    .get(node)
+                    .and_then(|ports| ports.get(port))
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[])
+            };
+            let mut step_error = None;
+            for (t, d) in deltas {
+                if step_error.is_some() {
+                    continue;
+                }
+                match self.total_counts.checked_add(d) {
+                    Some(next) => self.total_counts = next,
+                    None => {
+                        step_error = Some(CheckedFailure::Protocol(
+                            "checked progress total count overflow",
+                        ));
+                        continue;
+                    }
+                }
+                for (output, summaries) in exports {
+                    for summary in summaries.elements() {
+                        if let Some(exported) = summary.results_in(&t) {
+                            if let Err(err) =
+                                push_export_entry(export_changes, *output, exported, d)
+                            {
+                                step_error = Some(err);
+                                break;
+                            }
+                        }
+                    }
+                    if step_error.is_some() {
+                        break;
+                    }
+                }
+                if step_error.is_none() {
+                    if let Err(err) = push_worklist_entry(worklist, t, location, d) {
+                        step_error = Some(err);
+                    }
+                }
+            }
+            Self::refresh_nonzero(info, &mut self.nonzero_counted);
+            if let Some(error) = step_error {
+                port_batch.clear();
+                pending.clear();
+                return Err(error);
+            }
+            cursor = end;
+        }
+        port_batch.clear();
+        pending.clear();
+        Ok(())
+    }
+
+    #[cfg(feature = "transport")]
+    pub(crate) fn propagate_worklist_checked(&mut self) -> Result<(), CheckedFailure> {
+        let Some(checked) = self.checked.as_mut() else {
+            return Err(CheckedFailure::Protocol(
+                "checked propagate_worklist called on unchecked tracker",
+            ));
+        };
+        let CheckedTracker {
+            worklist, scratch, ..
+        } = checked;
+        while let Some(entry) = worklist.pop() {
+            let (node, port) = (entry.location.node(), entry.location.port());
+            let info = if entry.location.is_target() {
+                &mut self.per_operator[node].targets[port]
+            } else {
+                &mut self.per_operator[node].sources[port]
+            };
+            let mut single = [(entry.time, entry.diff)];
+            let deltas = info.implications.apply_checked(&mut single, scratch)?;
+            let mut step_error = None;
+            if entry.location.is_target() {
+                for (changed_time, changed_diff) in deltas {
+                    if step_error.is_some() {
+                        continue;
+                    }
+                    for (target_loc, summary_antichain) in &self.target_summaries[node][port] {
+                        let compact = match CompactLocation::from_location(target_loc) {
+                            Ok(loc) => loc,
+                            Err(err) => {
+                                step_error = Some(err);
+                                break;
+                            }
+                        };
+                        for summary in summary_antichain.elements() {
+                            if let Some(new_time) = summary.results_in(&changed_time) {
+                                if let Err(err) =
+                                    push_worklist_entry(worklist, new_time, compact, changed_diff)
+                                {
+                                    step_error = Some(err);
+                                    break;
+                                }
+                            }
+                        }
+                        if step_error.is_some() {
+                            break;
+                        }
+                    }
+                }
+            } else {
+                for (changed_time, changed_diff) in deltas {
+                    if step_error.is_some() {
+                        continue;
+                    }
+                    for (target_loc, _) in &self.source_summaries[node][port] {
+                        let compact = match CompactLocation::from_location(target_loc) {
+                            Ok(loc) => loc,
+                            Err(err) => {
+                                step_error = Some(err);
+                                break;
+                            }
+                        };
+                        if let Err(err) = push_worklist_entry(
+                            worklist,
+                            changed_time.clone(),
+                            compact,
+                            changed_diff,
+                        ) {
+                            step_error = Some(err);
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some(error) = step_error {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "transport")]
+    pub(crate) fn export_changes_checked_mut(
+        &mut self,
+        output: usize,
+    ) -> Option<&mut Vec<(T, i64)>> {
+        self.checked
+            .as_mut()
+            .and_then(|checked| checked.export_changes.get_mut(output))
+    }
+
     /// Posts a capability change at an operator's input port.
     pub fn update_target(&mut self, node: usize, port: usize, time: T, diff: i64) {
         debug_assert!(
@@ -929,6 +1829,10 @@ impl<T: Timestamp> Tracker<T> {
         if self.total_counts > 0 {
             return true;
         }
+        #[cfg(feature = "transport")]
+        if let Some(checked) = &self.checked {
+            return !checked.pending.is_empty() || !checked.worklist.is_empty();
+        }
         // Check for pending changes.
         for node_changes in &self.target_changes {
             for batch in node_changes {
@@ -988,6 +1892,10 @@ impl<T: Timestamp> Tracker<T> {
 
     /// Whether changes are posted but not yet propagated.
     pub(crate) fn has_pending(&self) -> bool {
+        #[cfg(feature = "transport")]
+        if let Some(checked) = &self.checked {
+            return !checked.pending.is_empty() || !checked.worklist.is_empty();
+        }
         self.target_changes
             .iter()
             .chain(self.source_changes.iter())
@@ -1089,7 +1997,7 @@ impl<T: Timestamp> Tracker<T> {
                 // changes are the net ones.
                 let changes: Vec<(T, i64)> = self.target_changes[node][port].drain().collect();
                 let info = &mut self.per_operator[node].targets[port];
-                let frontier_changes = info.pointstamps.update_iter(changes);
+                let frontier_changes = info.pointstamps.update_legacy_iter(changes);
                 Self::refresh_nonzero(info, &mut self.nonzero_counted);
                 for (t, d) in frontier_changes {
                     self.total_counts += d;
@@ -1114,7 +2022,7 @@ impl<T: Timestamp> Tracker<T> {
                 }
                 let changes: Vec<(T, i64)> = self.source_changes[node][port].drain().collect();
                 let info = &mut self.per_operator[node].sources[port];
-                let frontier_changes = info.pointstamps.update_iter(changes);
+                let frontier_changes = info.pointstamps.update_legacy_iter(changes);
                 Self::refresh_nonzero(info, &mut self.nonzero_counted);
                 for (t, d) in frontier_changes {
                     self.total_counts += d;
@@ -1152,7 +2060,7 @@ impl<T: Timestamp> Tracker<T> {
         // Update implications at this target.
         let implication_changes = self.per_operator[node].targets[port]
             .implications
-            .update_iter(std::iter::once((time.clone(), diff)));
+            .update_legacy_iter(std::iter::once((time.clone(), diff)));
 
         // Record in pushed_changes.
         let location = Location::target(node, port);
@@ -1204,7 +2112,7 @@ impl<T: Timestamp> Tracker<T> {
         // Update implications at this source.
         let implication_changes = self.per_operator[node].sources[port]
             .implications
-            .update_iter(std::iter::once((time.clone(), diff)));
+            .update_legacy_iter(std::iter::once((time.clone(), diff)));
 
         // Record in pushed_changes.
         let location = Location::source(node, port);
@@ -1794,5 +2702,71 @@ mod tests {
             .add_edge(Location::source(1, 0), Location::target(2, 0))
             .unwrap();
         builder
+    }
+
+    #[cfg(feature = "transport")]
+    #[test]
+    fn checked_tracker_prepays_and_releases_all_backing_across_propagation() {
+        let budget = CheckedBudget::new(65_536usize.try_into().unwrap(), 4_096).unwrap();
+        let before = budget.snapshot().metadata_used;
+        {
+            let (mut tracker, _) = scope_around_one_operator_builder().build();
+            let slots = CheckedPortSlots {
+                target_pointstamps: vec![vec![], vec![2], vec![2]],
+                source_pointstamps: vec![vec![], vec![2], vec![0]],
+                target_implications: vec![vec![], vec![2], vec![2]],
+                source_implications: vec![vec![], vec![2], vec![2]],
+            };
+            tracker.prepare_checked(&budget, &slots, 8, 16, 0).unwrap();
+            let paid = budget.snapshot().metadata_used;
+            assert!(paid > before);
+
+            tracker.update_source_checked(1, 0, 0u64, 1).unwrap();
+            tracker.apply_pending_checked().unwrap();
+            tracker.propagate_worklist_checked().unwrap();
+            assert_eq!(tracker.target_frontier(2, 0), &[0]);
+            assert_eq!(tracker.source_frontier(2, 0), &[0]);
+            assert!(!tracker.all_counts_zero());
+
+            // Downgrade from 0 to 1 in one commit and then release 1.
+            tracker.update_source_checked(1, 0, 0u64, -1).unwrap();
+            tracker.update_source_checked(1, 0, 1u64, 1).unwrap();
+            tracker.apply_pending_checked().unwrap();
+            tracker.propagate_worklist_checked().unwrap();
+            assert_eq!(tracker.target_frontier(2, 0), &[1]);
+
+            tracker.update_source_checked(1, 0, 1u64, -1).unwrap();
+            tracker.apply_pending_checked().unwrap();
+            tracker.propagate_worklist_checked().unwrap();
+            assert!(tracker.target_frontier(2, 0).is_empty());
+            assert!(tracker.all_counts_zero());
+            assert_eq!(budget.snapshot().metadata_used, paid);
+        }
+        assert_eq!(budget.snapshot().metadata_used, before);
+    }
+
+    #[cfg(feature = "transport")]
+    #[test]
+    fn checked_tracker_refuses_overflow_without_growing_prepaid_buffers() {
+        let budget = CheckedBudget::new(65_536usize.try_into().unwrap(), 4_096).unwrap();
+        let (mut tracker, _) = scope_around_one_operator_builder().build();
+        let slots = CheckedPortSlots {
+            target_pointstamps: vec![vec![], vec![1], vec![1]],
+            source_pointstamps: vec![vec![], vec![1], vec![0]],
+            target_implications: vec![vec![], vec![1], vec![1]],
+            source_implications: vec![vec![], vec![1], vec![1]],
+        };
+        tracker.prepare_checked(&budget, &slots, 2, 4, 0).unwrap();
+        let paid = budget.snapshot().metadata_used;
+
+        // Zero-slot exchange source refuses any direct pointstamp.
+        assert!(tracker.update_source_checked(2, 0, 0u64, 1).is_ok());
+        assert!(tracker.apply_pending_checked().is_err());
+
+        // Pending buffer refuses a 3rd distinct entry beyond its prepaid cap of 2.
+        tracker.update_source_checked(1, 0, 0u64, 1).unwrap();
+        tracker.update_source_checked(1, 0, 1u64, 1).unwrap();
+        assert!(tracker.update_source_checked(1, 0, 2u64, 1).is_err());
+        assert_eq!(budget.snapshot().metadata_used, paid);
     }
 }

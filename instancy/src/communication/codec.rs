@@ -227,6 +227,25 @@ pub trait Codec<T>: Send + Sync {
     ///
     /// Returns the decoded value and the number of bytes consumed.
     fn decode(&self, buf: &[u8]) -> Result<(T, usize), CodecError>;
+
+    /// Opt into checked transport with a fixed encoded width.
+    ///
+    /// Return `Some` only when every decoded value owns no heap allocations
+    /// and [`encode_fixed`](Self::encode_fixed) writes exactly this many bytes.
+    /// Checked transport rejects codecs that return `None` before activation.
+    fn fixed_size(&self) -> Option<usize> {
+        None
+    }
+
+    /// Encode into caller-reserved storage without growing it.
+    ///
+    /// The returned byte count must equal [`fixed_size`](Self::fixed_size).
+    /// Existing variable-width codecs need not implement this opt-in method.
+    fn encode_fixed(&self, _value: &T, _dst: &mut [u8]) -> Result<usize, CodecError> {
+        Err(CodecError::Custom(
+            "codec does not support fixed-size bounded encoding".into(),
+        ))
+    }
 }
 
 /// Marker trait for data types that can be used within a single process.
@@ -464,6 +483,21 @@ macro_rules! impl_fixed_codec {
                     let value = <$ty>::from_le_bytes(bytes);
                     Ok((value, SIZE))
                 }
+
+                fn fixed_size(&self) -> Option<usize> {
+                    Some(std::mem::size_of::<$ty>())
+                }
+
+                fn encode_fixed(&self, value: &$ty, dst: &mut [u8]) -> Result<usize, CodecError> {
+                    let bytes = value.to_le_bytes();
+                    let available = dst.len();
+                    let target = dst.get_mut(..bytes.len()).ok_or(CodecError::InsufficientData {
+                        needed: bytes.len(),
+                        available,
+                    })?;
+                    target.copy_from_slice(&bytes);
+                    Ok(bytes.len())
+                }
             }
 
             impl ExchangeData for $ty {
@@ -529,6 +563,38 @@ pub struct TupleCodec<CA, CB> {
     b_codec: CB,
 }
 
+fn fixed_pair_size<A, B, CA: Codec<A>, CB: Codec<B>>(a: &CA, b: &CB) -> Option<usize> {
+    a.fixed_size()?.checked_add(b.fixed_size()?)
+}
+
+fn encode_fixed_pair<A, B, CA: Codec<A>, CB: Codec<B>>(
+    a_codec: &CA,
+    b_codec: &CB,
+    values: (&A, &B),
+    dst: &mut [u8],
+) -> Result<usize, CodecError> {
+    let unsupported =
+        || CodecError::Custom("codec does not support fixed-size bounded encoding".into());
+    let a_size = a_codec.fixed_size().ok_or_else(unsupported)?;
+    let size = a_size
+        .checked_add(b_codec.fixed_size().ok_or_else(unsupported)?)
+        .ok_or_else(|| CodecError::InvalidData("fixed codec width overflow".into()))?;
+    let available = dst.len();
+    let target = dst.get_mut(..size).ok_or(CodecError::InsufficientData {
+        needed: size,
+        available,
+    })?;
+    let (a_dst, b_dst) = target.split_at_mut(a_size);
+    if a_codec.encode_fixed(values.0, a_dst)? != a_dst.len()
+        || b_codec.encode_fixed(values.1, b_dst)? != b_dst.len()
+    {
+        return Err(CodecError::InvalidData(
+            "fixed codec wrote a different byte count".into(),
+        ));
+    }
+    Ok(size)
+}
+
 impl<A, B, CA, CB> Codec<(A, B)> for TupleCodec<CA, CB>
 where
     CA: Codec<A>,
@@ -544,6 +610,14 @@ where
         let (a, a_len) = self.a_codec.decode(buf)?;
         let (b, b_len) = self.b_codec.decode(&buf[a_len..])?;
         Ok(((a, b), a_len + b_len))
+    }
+
+    fn fixed_size(&self) -> Option<usize> {
+        fixed_pair_size::<A, B, CA, CB>(&self.a_codec, &self.b_codec)
+    }
+
+    fn encode_fixed(&self, value: &(A, B), dst: &mut [u8]) -> Result<usize, CodecError> {
+        encode_fixed_pair(&self.a_codec, &self.b_codec, (&value.0, &value.1), dst)
     }
 }
 
@@ -601,6 +675,95 @@ where
         let (outer, a_len) = self.a_codec.decode(buf)?;
         let (inner, b_len) = self.b_codec.decode(&buf[a_len..])?;
         Ok((crate::order::Product { outer, inner }, a_len + b_len))
+    }
+
+    fn fixed_size(&self) -> Option<usize> {
+        fixed_pair_size::<A, B, CA, CB>(&self.a_codec, &self.b_codec)
+    }
+
+    fn encode_fixed(
+        &self,
+        value: &crate::order::Product<A, B>,
+        dst: &mut [u8],
+    ) -> Result<usize, CodecError> {
+        encode_fixed_pair(
+            &self.a_codec,
+            &self.b_codec,
+            (&value.outer, &value.inner),
+            dst,
+        )
+    }
+}
+
+#[cfg(test)]
+mod checked_tests {
+    use super::*;
+
+    #[test]
+    fn fixed_nested_tuple_matches_legacy_wire_without_growing_destination() {
+        type NestedTuple = (i128, (i64, (u8, f64)));
+        let value = (17i128, (23i64, (1u8, 2.5f64)));
+        let codec = NestedTuple::codec();
+        let size = <_ as Codec<NestedTuple>>::fixed_size(&codec).expect("fixed tuple");
+        let mut destination = vec![0xA5; size + 8];
+        let written = codec
+            .encode_fixed(&value, &mut destination[..size])
+            .expect("bounded encode");
+        let mut legacy = Vec::new();
+        codec.encode(&value, &mut legacy).expect("legacy encode");
+        assert_eq!(written, size);
+        assert_eq!(&destination[..size], legacy);
+        assert_eq!(&destination[size..], &[0xA5; 8]);
+        let decoded: (NestedTuple, usize) = codec.decode(&destination[..size]).unwrap();
+        assert_eq!(decoded, (value, size));
+    }
+
+    #[test]
+    fn short_fixed_destination_is_rejected_before_writing() {
+        let codec = <(u64, u16)>::codec();
+        let mut destination = [0xA5; 9];
+        assert!(matches!(
+            codec.encode_fixed(&(7, 9), &mut destination),
+            Err(CodecError::InsufficientData {
+                needed: 10,
+                available: 9,
+            })
+        ));
+        assert_eq!(destination, [0xA5; 9]);
+    }
+
+    #[test]
+    fn variable_width_member_does_not_fall_back_to_unbounded_encoding() {
+        let codec = <(u64, String)>::codec();
+        let mut destination = [0xA5; 32];
+        assert_eq!(<_ as Codec<(u64, String)>>::fixed_size(&codec), None);
+        assert!(
+            codec
+                .encode_fixed(&(7, "hello".to_owned()), &mut destination)
+                .is_err()
+        );
+        assert_eq!(destination, [0xA5; 32]);
+    }
+
+    #[test]
+    fn product_timestamp_uses_bounded_component_encoding() {
+        type Time = crate::order::Product<u64, u32>;
+        let value = crate::order::Product {
+            outer: 7u64,
+            inner: 11u32,
+        };
+        let codec = Time::codec();
+        let mut destination = [0; 12];
+        assert_eq!(
+            <_ as Codec<Time>>::fixed_size(&codec),
+            Some(destination.len())
+        );
+        assert_eq!(
+            codec.encode_fixed(&value, &mut destination).unwrap(),
+            destination.len()
+        );
+        let decoded: (Time, usize) = codec.decode(&destination).unwrap();
+        assert_eq!(decoded, (value, 12));
     }
 }
 

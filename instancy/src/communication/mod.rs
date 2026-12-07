@@ -7,6 +7,12 @@
 
 pub(crate) mod allocator;
 #[cfg(feature = "transport")]
+pub(crate) mod checked_budget;
+#[cfg(feature = "transport")]
+pub(crate) mod checked_tasks;
+#[cfg(feature = "transport")]
+pub(crate) mod checked_transport;
+#[cfg(feature = "transport")]
 pub mod cluster_transport;
 pub mod codec;
 pub mod connection;

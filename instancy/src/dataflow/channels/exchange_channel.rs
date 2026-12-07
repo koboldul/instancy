@@ -50,9 +50,14 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
+#[cfg(feature = "transport")]
+use crate::communication::{
+    checked_budget::{BudgetClass, BudgetError, BudgetLease},
+    checked_tasks::{CheckedFailure, CheckedTasks},
+};
 use crate::dataflow::channels::envelope::{ControlSignal, Envelope, Payload};
 use crate::dataflow::channels::pact::ExchangeFn;
-use crate::dataflow::channels::pushpull::{Pull, Push};
+use crate::dataflow::channels::pushpull::{Pull, Push, ReceiveLease};
 use crate::dataflow::channels::spsc::{SpscPull, SpscPush, spsc_channel};
 use crate::dataflow::channels::wake::WakeHandle;
 use crate::error::{DataflowError, Error, Result};
@@ -60,6 +65,132 @@ use crate::error::{DataflowError, Error, Result};
 use crate::progress::frontier::Antichain;
 use crate::progress::mutable_antichain::MutableAntichain;
 use crate::progress::timestamp::Timestamp;
+
+#[cfg(feature = "transport")]
+type CheckedExchangeTasks = CheckedTasks;
+#[cfg(not(feature = "transport"))]
+type CheckedExchangeTasks = ();
+
+/// Reserve the typed routing copies before a checked fan-out allocates them.
+#[cfg(feature = "transport")]
+fn checked_scratch<T: Timestamp, D>(
+    tasks: &CheckedTasks,
+    envelope: &Envelope<T, D, ()>,
+    targets: usize,
+    partitioned: bool,
+) -> Result<BudgetLease> {
+    let bytes = match &envelope.payload {
+        Payload::Data { data, .. } => data
+            .len()
+            .checked_mul(std::mem::size_of::<D>())
+            .and_then(|bytes| {
+                if partitioned {
+                    data.len()
+                        .checked_add(targets)?
+                        .checked_mul(std::mem::size_of::<usize>())?
+                        .checked_add(bytes)
+                } else {
+                    Some(bytes)
+                }
+            })
+            .and_then(|bytes| bytes.checked_mul(2)),
+        Payload::Control(ControlSignal::Error {
+            source_operator,
+            message,
+        }) => source_operator
+            .len()
+            .checked_add(message.len())
+            .and_then(|bytes| bytes.checked_mul(2)),
+        Payload::Control(ControlSignal::Watermark(_)) => Some(0),
+    };
+    let limit = tasks.budget().maximum(BudgetClass::Scratch);
+    let reservation = match bytes {
+        Some(bytes) => tasks.budget().try_reserve(bytes, BudgetClass::Scratch),
+        None => Err(BudgetError::TooLarge {
+            requested: usize::MAX,
+            limit,
+        }),
+    };
+    reservation.map_err(|error| {
+        if error == BudgetError::Exhausted {
+            Error::Backpressure
+        } else {
+            tasks.fail(CheckedFailure::Budget(error));
+            Error::Communication(crate::error::CommunicationError::InvalidSetup(
+                error.to_string(),
+            ))
+        }
+    })
+}
+
+#[cfg(all(test, feature = "transport"))]
+mod checked_routing_tests {
+    use super::*;
+    use crate::communication::checked_budget::CheckedBudget;
+    use crate::communication::checked_tasks::CheckedTaskOwner;
+    use crate::dataflow::channels::bounded::bounded_channel;
+    use std::num::NonZeroUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn checked_exchange_keeps_routing_lease_across_backpressure() {
+        let budget = CheckedBudget::new(NonZeroUsize::new(1 << 20).unwrap(), 1 << 16).unwrap();
+        let owner = CheckedTaskOwner::new(budget.clone(), 0).unwrap();
+        let tasks = owner.tasks();
+        let (first, mut first_rx) = bounded_channel::<u64, u64, ()>(1);
+        let (mut second, mut second_rx) = bounded_channel::<u64, u64, ()>(1);
+        second.push(Envelope::data(0, vec![99])).unwrap();
+        let routes = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&routes);
+        let mut push = ExchangePush::new(
+            vec![Box::new(first), Box::new(second)],
+            ExchangeFn::new("checked parity", move |value: &u64| {
+                counted.fetch_add(1, Ordering::Relaxed);
+                *value
+            }),
+            Arc::new(SharedWakeRegistry::new(2)),
+        );
+        push.checked_tasks = Some(tasks.clone());
+
+        let (error, retry) = push.try_push(Envelope::data(0, vec![0, 1])).unwrap_err();
+        assert!(matches!(error, Error::Backpressure));
+        assert!(budget.snapshot().scratch_used > 0);
+        assert_eq!(routes.load(Ordering::Relaxed), 2);
+        assert_eq!(first_rx.pull(), Some(Envelope::data(0, vec![0])));
+        assert_eq!(second_rx.pull(), Some(Envelope::data(0, vec![99])));
+
+        push.try_push(retry).unwrap();
+        assert_eq!(routes.load(Ordering::Relaxed), 2);
+        assert_eq!(budget.snapshot().scratch_used, 0);
+        assert_eq!(second_rx.pull(), Some(Envelope::data(0, vec![1])));
+        assert!(first_rx.pull().is_none());
+        assert!(tasks.failure().is_none());
+    }
+
+    #[test]
+    fn checked_scratch_pressure_preserves_the_original_batch() {
+        let budget = CheckedBudget::new(NonZeroUsize::new(1 << 20).unwrap(), 1 << 16).unwrap();
+        let owner = CheckedTaskOwner::new(budget.clone(), 0).unwrap();
+        let tasks = owner.tasks();
+        let held = budget
+            .try_reserve(budget.maximum(BudgetClass::Scratch), BudgetClass::Scratch)
+            .unwrap();
+        let (target, mut receiver) = bounded_channel::<u64, u64, ()>(1);
+        let mut push =
+            BroadcastPush::new(vec![Box::new(target)], Arc::new(SharedWakeRegistry::new(1)));
+        push.checked_tasks = Some(tasks.clone());
+        let original = Envelope::data(7, vec![10, 11]);
+        let (error, retry) = push.try_push(original.clone()).unwrap_err();
+        assert!(matches!(error, Error::Backpressure));
+        assert_eq!(retry, original);
+        assert!(tasks.failure().is_none());
+
+        drop(held);
+        push.try_push(retry).unwrap();
+        assert_eq!(receiver.pull(), Some(original));
+        assert_eq!(budget.snapshot().scratch_used, 0);
+    }
+}
 
 // ---------------------------------------------------------------------------
 // SharedWakeRegistry
@@ -325,6 +456,9 @@ pub struct ExchangePush<T: Timestamp, D: Send + 'static> {
     /// envelopes; while `pending` is set they hold exactly the records that
     /// targets have not accepted yet.
     buckets: Vec<Vec<D>>,
+    /// Checked routing copies and their original retry obligation.
+    #[cfg(feature = "transport")]
+    checked_tasks: Option<CheckedTasks>,
     /// The envelope a `try_push` delivered only in part. Its retry resumes from
     /// `buckets` (data) or `owed` (control) instead of re-partitioning:
     /// targets that accepted their part must not get it again, and routing may
@@ -334,6 +468,9 @@ pub struct ExchangePush<T: Timestamp, D: Send + 'static> {
     owed: Vec<bool>,
     /// Optional channel metrics collector (enabled via `MetricsConfig::channel_counters`).
     channel_metrics: Option<Arc<crate::metrics::ChannelMetricsCollector>>,
+    // Declared after the buckets and pending envelope so they drop first.
+    #[cfg(feature = "transport")]
+    scratch: Option<BudgetLease>,
     /// This pusher in the flight recorder's events (`progress::trace`).
     #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
     trace_tag: u32,
@@ -355,6 +492,10 @@ impl<T: Timestamp, D: Send + 'static> ExchangePush<T, D> {
             wakes,
             closed: false,
             buckets,
+            #[cfg(feature = "transport")]
+            checked_tasks: None,
+            #[cfg(feature = "transport")]
+            scratch: None,
             pending: None,
             owed: vec![false; num_targets],
             channel_metrics: None,
@@ -541,6 +682,15 @@ impl<T: Timestamp, D: Clone + Send + 'static> crate::dataflow::channels::pushpul
 
 impl<T: Timestamp, D: Clone + Send + 'static> Push<T, D> for ExchangePush<T, D> {
     fn push(&mut self, envelope: Envelope<T, D, ()>) -> Result<()> {
+        #[cfg(feature = "transport")]
+        if let Some(tasks) = self.checked_tasks.clone() {
+            return self.try_push(envelope).map_err(|(error, _)| {
+                tasks.fail(CheckedFailure::Protocol(
+                    "checked exchange abandoned a consumed push",
+                ));
+                error
+            });
+        }
         if self.closed {
             return Err(Error::ChannelClosed);
         }
@@ -629,13 +779,88 @@ impl<T: Timestamp, D: Clone + Send + 'static> Push<T, D> for ExchangePush<T, D> 
             return Ok(());
         }
 
+        #[cfg(feature = "transport")]
+        if !resuming {
+            if let Some(tasks) = &self.checked_tasks {
+                match checked_scratch(tasks, &envelope, self.num_targets, true) {
+                    Ok(lease) => self.scratch = Some(lease),
+                    Err(error) => return Err((error, envelope)),
+                }
+            }
+        }
+
         let delivered = match &envelope.payload {
             Payload::Data { time, data } => {
                 if !resuming {
-                    for record in data {
-                        let hash = self.exchange_fn.route(record);
-                        let target = ExchangeFn::<D>::target_worker(hash, self.num_targets);
-                        self.buckets[target].push(record.clone());
+                    #[cfg(feature = "transport")]
+                    let checked = self.checked_tasks.is_some();
+                    #[cfg(not(feature = "transport"))]
+                    let checked = false;
+                    if checked {
+                        // Route exactly once (the exchange function may be
+                        // stateful), then allocate each typed bucket once.
+                        let mut destinations = Vec::with_capacity(data.len());
+                        let mut counts = vec![0usize; self.num_targets];
+                        for record in data {
+                            let hash = self.exchange_fn.route(record);
+                            let target = ExchangeFn::<D>::target_worker(hash, self.num_targets);
+                            destinations.push(target);
+                            counts[target] += 1;
+                        }
+                        #[cfg(feature = "transport")]
+                        let mut retained = destinations
+                            .capacity()
+                            .checked_add(counts.capacity())
+                            .and_then(|capacity| {
+                                capacity.checked_mul(std::mem::size_of::<usize>())
+                            });
+                        for (bucket, count) in self.buckets.iter_mut().zip(counts.iter().copied()) {
+                            *bucket = Vec::with_capacity(count);
+                            #[cfg(feature = "transport")]
+                            {
+                                retained = retained.and_then(|bytes| {
+                                    bucket
+                                        .capacity()
+                                        .checked_mul(std::mem::size_of::<D>())?
+                                        .checked_add(bytes)
+                                });
+                            }
+                        }
+                        #[cfg(feature = "transport")]
+                        if retained.is_none_or(|bytes| {
+                            self.scratch
+                                .as_ref()
+                                .is_none_or(|lease| bytes > lease.amount())
+                        }) {
+                            let tasks = self.checked_tasks.as_ref().unwrap();
+                            tasks.fail(CheckedFailure::Protocol(
+                                "checked exchange scratch capacity changed",
+                            ));
+                            drop(counts);
+                            drop(destinations);
+                            for bucket in &mut self.buckets {
+                                *bucket = Vec::new();
+                            }
+                            self.scratch = None;
+                            return Err((
+                                Error::Communication(
+                                    crate::error::CommunicationError::InvalidSetup(
+                                        "checked exchange scratch capacity changed".into(),
+                                    ),
+                                ),
+                                envelope,
+                            ));
+                        }
+                        drop(counts);
+                        for (record, target) in data.iter().zip(destinations) {
+                            self.buckets[target].push(record.clone());
+                        }
+                    } else {
+                        for record in data {
+                            let hash = self.exchange_fn.route(record);
+                            let target = ExchangeFn::<D>::target_worker(hash, self.num_targets);
+                            self.buckets[target].push(record.clone());
+                        }
                     }
                 }
                 self.deliver_buckets(time)
@@ -653,6 +878,10 @@ impl<T: Timestamp, D: Clone + Send + 'static> Push<T, D> for ExchangePush<T, D> 
         match delivered {
             Ok(()) => {
                 self.pending = None;
+                #[cfg(feature = "transport")]
+                {
+                    self.scratch = None;
+                }
                 if let (Some(metrics), Payload::Data { data, .. }) =
                     (&self.channel_metrics, &envelope.payload)
                 {
@@ -681,9 +910,26 @@ impl<T: Timestamp, D: Clone + Send + 'static> Push<T, D> for ExchangePush<T, D> 
     fn close(&mut self) {
         self.closed = true;
         // Closing abandons a partially delivered envelope.
+        #[cfg(feature = "transport")]
+        if self.pending.is_some() {
+            if let Some(tasks) = &self.checked_tasks {
+                tasks.fail(CheckedFailure::Protocol(
+                    "checked exchange closed with a pending retry",
+                ));
+            }
+        }
         self.pending = None;
         for b in &mut self.buckets {
+            #[cfg(feature = "transport")]
+            if self.checked_tasks.is_some() {
+                *b = Vec::new();
+                continue;
+            }
             b.clear();
+        }
+        #[cfg(feature = "transport")]
+        {
+            self.scratch = None;
         }
         for target in &mut self.targets {
             target.close();
@@ -698,6 +944,16 @@ impl<T: Timestamp, D: Clone + Send + 'static> Push<T, D> for ExchangePush<T, D> 
 
 impl<T: Timestamp, D: Send + 'static> Drop for ExchangePush<T, D> {
     fn drop(&mut self) {
+        #[cfg(feature = "transport")]
+        if self.pending.is_some() {
+            if let Some(tasks) = &self.checked_tasks {
+                if !tasks.closing().is_cancelled() {
+                    tasks.fail(CheckedFailure::Protocol(
+                        "checked exchange dropped a pending retry",
+                    ));
+                }
+            }
+        }
         // Close every target so pull sides see exhaustion — unless a target
         // knows its worker did not complete (cluster endpoints).
         for target in &mut self.targets {
@@ -732,11 +988,16 @@ pub struct BroadcastPush<T: Timestamp, D: Clone + Send + 'static> {
     wakes: Arc<SharedWakeRegistry>,
     /// Whether this push endpoint has been closed.
     closed: bool,
+    #[cfg(feature = "transport")]
+    checked_tasks: Option<CheckedTasks>,
     /// The envelope a `try_push` delivered only in part; its retry goes only
     /// to the targets in `owed`.
     pending: Option<PendingEnvelope<T>>,
     /// `owed[t]` while target `t` has not accepted the pending envelope.
     owed: Vec<bool>,
+    // Declared after the pending envelope so its cloned control drops first.
+    #[cfg(feature = "transport")]
+    scratch: Option<BudgetLease>,
     /// This pusher in the flight recorder's events (`progress::trace`).
     #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
     trace_tag: u32,
@@ -754,6 +1015,10 @@ impl<T: Timestamp, D: Clone + Send + 'static> BroadcastPush<T, D> {
             num_targets,
             wakes,
             closed: false,
+            #[cfg(feature = "transport")]
+            checked_tasks: None,
+            #[cfg(feature = "transport")]
+            scratch: None,
             pending: None,
             owed: vec![false; num_targets],
             #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
@@ -769,6 +1034,15 @@ impl<T: Timestamp, D: Clone + Send + 'static> crate::dataflow::channels::pushpul
 
 impl<T: Timestamp, D: Clone + Send + 'static> Push<T, D> for BroadcastPush<T, D> {
     fn push(&mut self, envelope: Envelope<T, D, ()>) -> Result<()> {
+        #[cfg(feature = "transport")]
+        if let Some(tasks) = self.checked_tasks.clone() {
+            return self.try_push(envelope).map_err(|(error, _)| {
+                tasks.fail(CheckedFailure::Protocol(
+                    "checked broadcast abandoned a consumed push",
+                ));
+                error
+            });
+        }
         if self.closed {
             return Err(Error::ChannelClosed);
         }
@@ -864,9 +1138,19 @@ impl<T: Timestamp, D: Clone + Send + 'static> Push<T, D> for BroadcastPush<T, D>
             Some(pending) if pending.matches(&envelope) => true,
             Some(_) => return Err((retry_mismatch(), envelope)),
         };
+        if self.num_targets == 0 {
+            return Ok(());
+        }
         if !resuming {
             if matches!(&envelope.payload, Payload::Data { data, .. } if data.is_empty()) {
                 return Ok(());
+            }
+            #[cfg(feature = "transport")]
+            if let Some(tasks) = &self.checked_tasks {
+                match checked_scratch(tasks, &envelope, self.num_targets, false) {
+                    Ok(lease) => self.scratch = Some(lease),
+                    Err(error) => return Err((error, envelope)),
+                }
             }
             self.owed.fill(true);
         }
@@ -898,6 +1182,10 @@ impl<T: Timestamp, D: Clone + Send + 'static> Push<T, D> for BroadcastPush<T, D>
         match delivered {
             Ok(()) => {
                 self.pending = None;
+                #[cfg(feature = "transport")]
+                {
+                    self.scratch = None;
+                }
                 Ok(())
             }
             Err(err) => {
@@ -919,7 +1207,19 @@ impl<T: Timestamp, D: Clone + Send + 'static> Push<T, D> for BroadcastPush<T, D>
     fn close(&mut self) {
         self.closed = true;
         // Closing abandons a partially delivered envelope.
+        #[cfg(feature = "transport")]
+        if self.pending.is_some() {
+            if let Some(tasks) = &self.checked_tasks {
+                tasks.fail(CheckedFailure::Protocol(
+                    "checked broadcast closed with a pending retry",
+                ));
+            }
+        }
         self.pending = None;
+        #[cfg(feature = "transport")]
+        {
+            self.scratch = None;
+        }
         for target in &mut self.targets {
             target.close();
         }
@@ -933,6 +1233,16 @@ impl<T: Timestamp, D: Clone + Send + 'static> Push<T, D> for BroadcastPush<T, D>
 
 impl<T: Timestamp, D: Clone + Send + 'static> Drop for BroadcastPush<T, D> {
     fn drop(&mut self) {
+        #[cfg(feature = "transport")]
+        if self.pending.is_some() {
+            if let Some(tasks) = &self.checked_tasks {
+                if !tasks.closing().is_cancelled() {
+                    tasks.fail(CheckedFailure::Protocol(
+                        "checked broadcast dropped a pending retry",
+                    ));
+                }
+            }
+        }
         for target in &mut self.targets {
             target.close_on_drop();
         }
@@ -1125,6 +1435,10 @@ impl<T: Timestamp, D: Send + 'static> crate::dataflow::channels::pushpull::seale
 
 impl<T: Timestamp, D: Send + 'static> Pull<T, D> for ExchangePull<T, D> {
     fn pull(&mut self) -> Option<Envelope<T, D, ()>> {
+        self.pull_accounted().map(|(envelope, _)| envelope)
+    }
+
+    fn pull_accounted(&mut self) -> Option<(Envelope<T, D>, ReceiveLease)> {
         // No sources means this is an idle worker in staged execution.
         if self.num_sources == 0 {
             return None;
@@ -1132,7 +1446,7 @@ impl<T: Timestamp, D: Send + 'static> Pull<T, D> for ExchangePull<T, D> {
 
         // First, emit any buffered aggregated watermarks.
         if let Some(t) = self.pending_watermarks.pop_front() {
-            return Some(Envelope::watermark(t));
+            return Some((Envelope::watermark(t), ReceiveLease::default()));
         }
 
         // Round-robin with retry: if watermarks are absorbed (frontier didn't
@@ -1145,7 +1459,7 @@ impl<T: Timestamp, D: Send + 'static> Pull<T, D> for ExchangePull<T, D> {
             for _ in 0..self.num_sources {
                 let idx = self.next_source;
                 self.next_source = (self.next_source + 1) % self.num_sources;
-                if let Some(env) = self.sources[idx].pull() {
+                if let Some((env, lease)) = self.sources[idx].pull_accounted() {
                     // Wake the source worker — we freed capacity, so a
                     // backpressured sender can retry.
                     self.wakes.wake(idx);
@@ -1157,7 +1471,7 @@ impl<T: Timestamp, D: Send + 'static> Pull<T, D> for ExchangePull<T, D> {
                                     trace_source(self.trace_tag, idx, time, data.len());
                                 }
                             }
-                            return Some(env);
+                            return Some((env, lease));
                         }
                         Payload::Control(ControlSignal::Watermark(t)) => {
                             // Aggregate: update source frontier, emit only if
@@ -1168,14 +1482,14 @@ impl<T: Timestamp, D: Send + 'static> Pull<T, D> for ExchangePull<T, D> {
                             }
                             // Return a buffered watermark if available, else continue.
                             if let Some(t) = self.pending_watermarks.pop_front() {
-                                return Some(Envelope::watermark(t));
+                                return Some((Envelope::watermark(t), ReceiveLease::default()));
                             }
                             // Frontier didn't advance — mark for retry.
                             absorbed_watermark = true;
                         }
                         Payload::Control(_) => {
                             // Errors pass through immediately.
-                            return Some(env);
+                            return Some((env, lease));
                         }
                     }
                 }
@@ -1311,6 +1625,7 @@ where
                 exchange_fn.clone(),
                 materializer,
                 channel_metrics,
+                None,
             )
         },
     )
@@ -1322,11 +1637,13 @@ where
 /// The creator uses these to construct a `NetworkEdgeMaterializer<T, D>`
 /// (it knows the concrete types T, D from its generic parameters).
 #[cfg(feature = "transport")]
-pub(crate) struct NetworkMaterializerParams {
+pub(crate) struct NetworkMaterializerParams<'a> {
     pub dataflow_id: crate::dataflow::id::DataflowId,
     pub topology: crate::execute::ClusterTopology,
     pub local_node_id: String,
-    pub transport: Arc<crate::communication::cluster_transport::ClusterTransport>,
+    pub transport: Option<Arc<crate::communication::cluster_transport::ClusterTransport>>,
+    /// Checked dedicated resources; never wraps or falls back to legacy transport.
+    pub checked: Option<CheckedMaterializerParams<'a>>,
     /// Pre-extracted receivers for this specific exchange edge.
     pub receivers: std::collections::HashMap<
         String,
@@ -1346,11 +1663,19 @@ pub(crate) struct NetworkMaterializerParams {
     pub peer_outboxes:
         std::collections::HashMap<String, crate::communication::peer_link::PeerOutbox>,
     /// Inbound bridge tracking for data-loss detection and teardown.
-    pub inbound_bridges: crate::communication::peer_link::InboundBridges,
+    /// Only the legacy transport uses inbound bridge tracking.
+    pub inbound_bridges: Option<crate::communication::peer_link::InboundBridges>,
     /// Per-worker flags (indexed by global worker ID) set when a local worker
     /// completes successfully; only then does a dropped network push close
     /// its channel cleanly.
     pub worker_completed: Vec<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+#[cfg(feature = "transport")]
+pub(crate) struct CheckedMaterializerParams<'a> {
+    pub session: Arc<crate::communication::checked_transport::CheckedSession>,
+    pub tasks: crate::communication::checked_tasks::CheckedTasks,
+    pub receivers: &'a mut crate::communication::checked_transport::CheckedReceivers,
 }
 
 /// Trait for creating network-backed exchange channel factories.
@@ -1361,10 +1686,13 @@ pub(crate) struct NetworkMaterializerParams {
 /// virtual method dispatch handles the type erasure.
 #[cfg(feature = "transport")]
 pub(crate) trait NetworkExchangeCreator: Send {
+    /// Validate the codecs before a checked network exchange is activated.
+    fn checked_codec_widths(&self) -> Result<(usize, usize)>;
+
     /// Create exchange channel factories using network transport.
     fn create(
         self: Box<Self>,
-        params: NetworkMaterializerParams,
+        params: NetworkMaterializerParams<'_>,
     ) -> Result<Vec<super::super::schedulable::ChannelFactory>>;
 
     /// Routing kind of the edge (`"exchange"` or `"broadcast"`).
@@ -1407,9 +1735,13 @@ struct CheckScopedCreator {
     any(debug_assertions, feature = "progress-check")
 ))]
 impl NetworkExchangeCreator for CheckScopedCreator {
+    fn checked_codec_widths(&self) -> Result<(usize, usize)> {
+        self.inner.checked_codec_widths()
+    }
+
     fn create(
         self: Box<Self>,
-        params: NetworkMaterializerParams,
+        params: NetworkMaterializerParams<'_>,
     ) -> Result<Vec<super::super::schedulable::ChannelFactory>> {
         let this = *self;
         let mut factories = this.inner.create(params)?;
@@ -1477,38 +1809,129 @@ where
 }
 
 #[cfg(feature = "transport")]
+fn checked_codec_widths<T, D>() -> Result<(usize, usize)>
+where
+    T: crate::communication::codec::ExchangeData,
+    D: crate::communication::codec::ExchangeData,
+{
+    use crate::communication::codec::Codec;
+
+    let timestamp = T::codec().fixed_size().filter(|width| *width != 0);
+    let data = D::codec().fixed_size().filter(|width| *width != 0);
+    match (timestamp, data) {
+        (Some(timestamp), Some(data)) => Ok((timestamp, data)),
+        _ => Err(crate::error::CommunicationError::InvalidSetup(format!(
+            "checked transport requires nonzero fixed-width codecs for {} and {}",
+            std::any::type_name::<T>(),
+            std::any::type_name::<D>()
+        ))
+        .into()),
+    }
+}
+
+#[cfg(feature = "transport")]
 impl<T, D> NetworkExchangeCreator for NetworkExchangeCreatorImpl<T, D>
 where
     T: Timestamp + crate::communication::codec::ExchangeData,
     D: Clone + crate::communication::codec::ExchangeData,
 {
+    fn checked_codec_widths(&self) -> Result<(usize, usize)> {
+        checked_codec_widths::<T, D>()
+    }
+
     fn create(
         self: Box<Self>,
-        params: NetworkMaterializerParams,
+        params: NetworkMaterializerParams<'_>,
     ) -> Result<Vec<super::super::schedulable::ChannelFactory>> {
-        let materializer = Arc::new(Mutex::new(
-            super::network::NetworkEdgeMaterializer::<T, D>::new(
-                params.dataflow_id,
-                params.topology,
-                params.local_node_id,
-                params.transport,
-                params.receivers,
-                params.capacity,
-                params.edge_index,
-                params.wake_handles,
-                params.runtime_handle,
-            )?
-            .with_peer_outboxes(params.peer_outboxes)
-            .with_inbound_bridges(params.inbound_bridges)
-            .with_worker_completion(params.worker_completed),
-        ));
-        Ok(build_exchange_factories(
+        let checked_tasks = params.checked.as_ref().map(|checked| checked.tasks.clone());
+        if let Some(tasks) = &checked_tasks {
+            // Each factory and materialized pusher clones the exchange name.
+            let bytes = self
+                .exchange_fn
+                .description()
+                .len()
+                .checked_mul(params.num_workers)
+                .and_then(|bytes| bytes.checked_mul(2))
+                .ok_or_else(|| {
+                    Error::Communication(crate::error::CommunicationError::InvalidSetup(
+                        "checked exchange name capacity overflow".into(),
+                    ))
+                })?;
+            let lease = tasks
+                .budget()
+                .try_reserve(bytes, BudgetClass::Metadata)
+                .map_err(|error| {
+                    Error::Communication(crate::error::CommunicationError::InvalidSetup(
+                        error.to_string(),
+                    ))
+                })?;
+            tasks.retain_metadata(lease).map_err(|error| {
+                Error::Communication(crate::error::CommunicationError::InvalidSetup(
+                    error.to_string(),
+                ))
+            })?;
+        }
+        let materializer: Arc<Mutex<dyn super::edge_materializer::EdgeMaterializer<T, D>>> =
+            if let Some(checked) = params.checked {
+                if params.transport.is_some() {
+                    return Err(crate::error::CommunicationError::InvalidSetup(
+                        "checked materialization cannot use legacy transport".into(),
+                    )
+                    .into());
+                }
+                let widths = self.checked_codec_widths()?;
+                Arc::new(Mutex::new(
+                    super::network::CheckedEdgeMaterializer::<T, D>::new(
+                        (params.topology, params.local_node_id),
+                        params.edge_index,
+                        checked,
+                        params.capacity,
+                        params.wake_handles,
+                        params.worker_completed,
+                        widths,
+                    )?,
+                ))
+            } else {
+                let transport = params.transport.ok_or_else(|| {
+                    crate::error::CommunicationError::InvalidSetup(
+                        "missing legacy network transport".into(),
+                    )
+                })?;
+                Arc::new(Mutex::new(
+                    super::network::NetworkEdgeMaterializer::<T, D>::new(
+                        params.dataflow_id,
+                        params.topology,
+                        params.local_node_id,
+                        transport,
+                        params.receivers,
+                        params.capacity,
+                        params.edge_index,
+                        params.wake_handles,
+                        params.runtime_handle,
+                    )?
+                    .with_peer_outboxes(params.peer_outboxes)
+                    .with_inbound_bridges(params.inbound_bridges.ok_or_else(|| {
+                        crate::error::CommunicationError::InvalidSetup(
+                            "missing legacy inbound bridge tracker".into(),
+                        )
+                    })?)
+                    .with_worker_completion(params.worker_completed),
+                ))
+            };
+        let factories = build_exchange_factories(
             params.num_workers,
             params.num_workers,
             self.exchange_fn,
             materializer,
             params.channel_metrics,
-        ))
+            checked_tasks,
+        );
+        #[cfg(feature = "transport")]
+        let factories = factories
+            .into_iter()
+            .map(|factory| factory.with_checked_capacity(params.capacity))
+            .collect();
+        Ok(factories)
     }
 
     fn kind(&self) -> &'static str {
@@ -1545,6 +1968,7 @@ where
             self.exchange_fn,
             materializer,
             None,
+            None,
         )
     }
 }
@@ -1569,30 +1993,67 @@ where
     T: Timestamp + crate::communication::codec::ExchangeData,
     D: Clone + crate::communication::codec::ExchangeData,
 {
+    fn checked_codec_widths(&self) -> Result<(usize, usize)> {
+        checked_codec_widths::<T, D>()
+    }
+
     fn create(
         self: Box<Self>,
-        params: NetworkMaterializerParams,
+        params: NetworkMaterializerParams<'_>,
     ) -> Result<Vec<super::super::schedulable::ChannelFactory>> {
-        let materializer = Arc::new(Mutex::new(
-            super::network::NetworkEdgeMaterializer::<T, D>::new(
-                params.dataflow_id,
-                params.topology,
-                params.local_node_id,
-                params.transport,
-                params.receivers,
-                params.capacity,
-                params.edge_index,
-                params.wake_handles,
-                params.runtime_handle,
-            )?
-            .with_peer_outboxes(params.peer_outboxes)
-            .with_inbound_bridges(params.inbound_bridges)
-            .with_worker_completion(params.worker_completed),
-        ));
+        let checked_tasks = params.checked.as_ref().map(|checked| checked.tasks.clone());
+        let materializer: Arc<Mutex<dyn super::edge_materializer::EdgeMaterializer<T, D>>> =
+            if let Some(checked) = params.checked {
+                if params.transport.is_some() {
+                    return Err(crate::error::CommunicationError::InvalidSetup(
+                        "checked materialization cannot use legacy transport".into(),
+                    )
+                    .into());
+                }
+                let widths = self.checked_codec_widths()?;
+                Arc::new(Mutex::new(
+                    super::network::CheckedEdgeMaterializer::<T, D>::new(
+                        (params.topology, params.local_node_id),
+                        params.edge_index,
+                        checked,
+                        params.capacity,
+                        params.wake_handles,
+                        params.worker_completed,
+                        widths,
+                    )?,
+                ))
+            } else {
+                let transport = params.transport.ok_or_else(|| {
+                    crate::error::CommunicationError::InvalidSetup(
+                        "missing legacy network transport".into(),
+                    )
+                })?;
+                Arc::new(Mutex::new(
+                    super::network::NetworkEdgeMaterializer::<T, D>::new(
+                        params.dataflow_id,
+                        params.topology,
+                        params.local_node_id,
+                        transport,
+                        params.receivers,
+                        params.capacity,
+                        params.edge_index,
+                        params.wake_handles,
+                        params.runtime_handle,
+                    )?
+                    .with_peer_outboxes(params.peer_outboxes)
+                    .with_inbound_bridges(params.inbound_bridges.ok_or_else(|| {
+                        crate::error::CommunicationError::InvalidSetup(
+                            "missing legacy inbound bridge tracker".into(),
+                        )
+                    })?)
+                    .with_worker_completion(params.worker_completed),
+                ))
+            };
         Ok(build_broadcast_factories(
             params.num_workers,
             params.num_workers,
             materializer,
+            checked_tasks,
         ))
     }
 
@@ -1624,7 +2085,7 @@ where
                 capacity,
             ),
         ));
-        build_broadcast_factories(num_workers, num_workers, materializer)
+        build_broadcast_factories(num_workers, num_workers, materializer, None)
     }
 }
 
@@ -1647,6 +2108,7 @@ fn build_exchange_factories<T, D>(
     exchange_fn: ExchangeFn<D>,
     materializer: Arc<Mutex<dyn super::edge_materializer::EdgeMaterializer<T, D>>>,
     channel_metrics: Option<Arc<crate::metrics::ChannelMetricsCollector>>,
+    _checked_tasks: Option<CheckedExchangeTasks>,
 ) -> Vec<super::super::schedulable::ChannelFactory>
 where
     T: Timestamp,
@@ -1685,9 +2147,11 @@ where
             let materializer = materializer.clone();
             let exchange_fn = exchange_fn.clone();
             let ch_metrics = channel_metrics.clone();
+            #[cfg(feature = "transport")]
+            let checked_tasks = _checked_tasks.clone();
             let m = num_source_workers;
             let n = num_target_workers;
-            super::super::schedulable::ChannelFactory::new(
+            let factory = super::super::schedulable::ChannelFactory::new(
                 move |ctx: &crate::worker::WorkerContext, wake: Option<WakeHandle>| {
                     let slot = worker_slot;
                     wakes.register(slot, wake);
@@ -1721,6 +2185,12 @@ where
                     } else {
                         ExchangePush::new(pushers, exchange_fn.clone(), wakes.clone())
                     };
+                    #[cfg(feature = "transport")]
+                    let mut push = push;
+                    #[cfg(feature = "transport")]
+                    {
+                        push.checked_tasks = checked_tasks.clone();
+                    }
                     let pull = ExchangePull::new(pullers, wakes.clone());
 
                     Ok((
@@ -1730,7 +2200,10 @@ where
                 },
             )
             // Each record is routed to exactly one target worker.
-            .with_check_cross_worker(1)
+            .with_check_cross_worker(1);
+            #[cfg(feature = "transport")]
+            let factory = factory.with_accounted_exchange(_checked_tasks.is_some());
+            factory
         })
         .collect()
 }
@@ -1756,7 +2229,7 @@ where
                     capacity,
                 ),
             ));
-            build_broadcast_factories(num_source_workers, num_target_workers, materializer)
+            build_broadcast_factories(num_source_workers, num_target_workers, materializer, None)
         },
     )
 }
@@ -1769,6 +2242,7 @@ fn build_broadcast_factories<T, D>(
     num_source_workers: usize,
     num_target_workers: usize,
     materializer: Arc<Mutex<dyn super::edge_materializer::EdgeMaterializer<T, D>>>,
+    _checked_tasks: Option<CheckedExchangeTasks>,
 ) -> Vec<super::super::schedulable::ChannelFactory>
 where
     T: Timestamp,
@@ -1790,6 +2264,8 @@ where
         .map(|worker_slot| {
             let wakes = wakes.clone();
             let materializer = materializer.clone();
+            #[cfg(feature = "transport")]
+            let checked_tasks = _checked_tasks.clone();
             let m = num_source_workers;
             let n = num_target_workers;
             let factory = super::super::schedulable::ChannelFactory::new(
@@ -1817,6 +2293,12 @@ where
 
                     let _ = ctx;
                     let push = BroadcastPush::new(pushers, wakes.clone());
+                    #[cfg(feature = "transport")]
+                    let mut push = push;
+                    #[cfg(feature = "transport")]
+                    {
+                        push.checked_tasks = checked_tasks.clone();
+                    }
                     let pull = ExchangePull::new(pullers, wakes.clone());
 
                     Ok((

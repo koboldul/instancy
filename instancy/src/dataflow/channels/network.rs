@@ -76,9 +76,11 @@ use std::sync::Arc;
 
 use crate::communication::codec::{Codec, CodecError, ExchangeData};
 use crate::dataflow::channels::bounded::{BoundedPull, BoundedPush, bounded_channel};
+#[cfg(feature = "transport")]
+use crate::dataflow::channels::bounded::{bounded_channel_with_wake, preallocated_storage_bytes};
 use crate::dataflow::channels::edge_materializer::EdgeMaterializer;
 use crate::dataflow::channels::envelope::{ControlSignal, Envelope, Payload};
-use crate::dataflow::channels::pushpull::{Pull, Push};
+use crate::dataflow::channels::pushpull::{Pull, Push, ReceiveLease};
 use crate::dataflow::channels::wake::WakeHandle;
 use crate::dataflow::id::DataflowId;
 use crate::error::{DataflowError, Error, Result};
@@ -93,6 +95,18 @@ use crate::communication::transport::Frame;
 use crate::communication::transport_session::{
     ChannelRegistration, PeerConnection, TransportSession,
 };
+#[cfg(feature = "transport")]
+use crate::communication::{
+    checked_budget::{BudgetClass, BudgetError, BudgetLease, FRAME_SLOT_BYTES},
+    checked_tasks::{CheckedFailure, CheckedTasks},
+    checked_transport::{
+        CheckedLane, CheckedPayload, CheckedReceiver, CheckedSender, CheckedSession,
+    },
+};
+#[cfg(feature = "transport")]
+use crate::dataflow::channels::exchange_channel::CheckedMaterializerParams;
+#[cfg(feature = "transport")]
+use crate::dataflow::operators::handles::InputHandle;
 
 #[cfg(feature = "transport")]
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -158,6 +172,120 @@ where
 /// Encode a close sentinel (TAG_CLOSE with no payload).
 fn encode_close(buf: &mut Vec<u8>) {
     buf.push(TAG_CLOSE);
+}
+
+/// Exact encoded width, computed before allocating the checked wire buffer.
+#[cfg(feature = "transport")]
+fn checked_envelope_size<T: Timestamp, D>(
+    envelope: &Envelope<T, D, ()>,
+    time_width: usize,
+    data_width: usize,
+) -> std::result::Result<usize, CodecError> {
+    let size = match &envelope.payload {
+        Payload::Data { data, .. } => {
+            u32::try_from(data.len()).map_err(|_| {
+                CodecError::InvalidData("too many records in checked envelope".into())
+            })?;
+            data.len()
+                .checked_mul(data_width)
+                .and_then(|bytes| bytes.checked_add(time_width))
+                .and_then(|bytes| bytes.checked_add(5))
+        }
+        Payload::Control(ControlSignal::Watermark(_)) => time_width.checked_add(1),
+        Payload::Control(ControlSignal::Error {
+            source_operator,
+            message,
+        }) => {
+            u32::try_from(source_operator.len())
+                .and_then(|_| u32::try_from(message.len()))
+                .map_err(|_| CodecError::InvalidData("checked error text is too long".into()))?;
+            source_operator
+                .len()
+                .checked_add(message.len())
+                .and_then(|bytes| bytes.checked_add(9))
+        }
+    };
+    size.ok_or_else(|| CodecError::InvalidData("checked envelope size overflow".into()))
+}
+
+#[cfg(feature = "transport")]
+fn encode_fixed_at<V, C: Codec<V>>(
+    codec: &C,
+    value: &V,
+    width: usize,
+    dst: &mut [u8],
+    offset: &mut usize,
+) -> std::result::Result<(), CodecError> {
+    let end = offset
+        .checked_add(width)
+        .ok_or_else(|| CodecError::InvalidData("checked codec offset overflow".into()))?;
+    let available = dst.len();
+    let target = dst
+        .get_mut(*offset..end)
+        .ok_or(CodecError::InsufficientData {
+            needed: end,
+            available,
+        })?;
+    if codec.encode_fixed(value, target)? != width {
+        return Err(CodecError::InvalidData(
+            "fixed codec returned an unexpected width".into(),
+        ));
+    }
+    *offset = end;
+    Ok(())
+}
+
+#[cfg(feature = "transport")]
+fn encode_checked_envelope<T, D, TC, DC>(
+    time_codec: &TC,
+    data_codec: &DC,
+    envelope: &Envelope<T, D, ()>,
+    widths: (usize, usize),
+    dst: &mut [u8],
+) -> std::result::Result<(), CodecError>
+where
+    T: Timestamp,
+    TC: Codec<T>,
+    DC: Codec<D>,
+{
+    let mut offset = 1;
+    match &envelope.payload {
+        Payload::Data { time, data } => {
+            dst[0] = TAG_DATA;
+            encode_fixed_at(time_codec, time, widths.0, dst, &mut offset)?;
+            let count = u32::try_from(data.len())
+                .map_err(|_| CodecError::InvalidData("too many checked records".into()))?;
+            dst[offset..offset + 4].copy_from_slice(&count.to_le_bytes());
+            offset += 4;
+            for record in data {
+                encode_fixed_at(data_codec, record, widths.1, dst, &mut offset)?;
+            }
+        }
+        Payload::Control(ControlSignal::Watermark(time)) => {
+            dst[0] = TAG_WATERMARK;
+            encode_fixed_at(time_codec, time, widths.0, dst, &mut offset)?;
+        }
+        Payload::Control(ControlSignal::Error {
+            source_operator,
+            message,
+        }) => {
+            dst[0] = TAG_ERROR;
+            for text in [source_operator, message] {
+                let len = u32::try_from(text.len())
+                    .map_err(|_| CodecError::InvalidData("checked error text too long".into()))?;
+                dst[offset..offset + 4].copy_from_slice(&len.to_le_bytes());
+                offset += 4;
+                dst[offset..offset + text.len()].copy_from_slice(text.as_bytes());
+                offset += text.len();
+            }
+        }
+    }
+    if offset != dst.len() {
+        return Err(CodecError::InvalidData(
+            "checked envelope width changed while encoding".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Whether an envelope carries records (as opposed to a control signal).
@@ -309,6 +437,155 @@ where
             Ok(Some(Envelope::error(source_operator, message)))
         }
         _ => Err(CodecError::InvalidData(format!("unknown tag: {tag:#x}"))),
+    }
+}
+
+/// Validate counts and calculate the overlapping typed allocation before
+/// decoding a checked frame.
+#[cfg(feature = "transport")]
+fn checked_decoded_size<D>(
+    bytes: &[u8],
+    widths: (usize, usize),
+) -> std::result::Result<usize, CodecError> {
+    let invalid = || CodecError::InvalidData("malformed checked envelope".into());
+    let Some(tag) = bytes.first().copied() else {
+        return Err(invalid());
+    };
+    match tag {
+        TAG_CLOSE if bytes.len() == 1 => Ok(0),
+        TAG_WATERMARK if 1usize.checked_add(widths.0) == Some(bytes.len()) => Ok(0),
+        TAG_DATA => {
+            let count_offset = 1usize.checked_add(widths.0).ok_or_else(invalid)?;
+            let data_offset = count_offset.checked_add(4).ok_or_else(invalid)?;
+            if data_offset > bytes.len() {
+                return Err(invalid());
+            }
+            let count = wire::read_u32(bytes, count_offset).map_err(|_| invalid())? as usize;
+            let end = count
+                .checked_mul(widths.1)
+                .and_then(|length| data_offset.checked_add(length))
+                .ok_or_else(invalid)?;
+            if end != bytes.len() {
+                return Err(invalid());
+            }
+            count
+                .checked_mul(std::mem::size_of::<D>())
+                .ok_or_else(invalid)
+        }
+        TAG_ERROR => {
+            if bytes.len() < 9 {
+                return Err(invalid());
+            }
+            let source = wire::read_u32(bytes, 1).map_err(|_| invalid())? as usize;
+            let message_offset = 5usize.checked_add(source).ok_or_else(invalid)?;
+            let message_start = message_offset.checked_add(4).ok_or_else(invalid)?;
+            if message_start > bytes.len() {
+                return Err(invalid());
+            }
+            let message = wire::read_u32(bytes, message_offset).map_err(|_| invalid())? as usize;
+            if message_start.checked_add(message) != Some(bytes.len()) {
+                return Err(invalid());
+            }
+            source.checked_add(message).ok_or_else(invalid)
+        }
+        _ => Err(invalid()),
+    }
+}
+
+#[cfg(feature = "transport")]
+fn decode_checked_envelope<T, D, TC, DC>(
+    time_codec: &TC,
+    data_codec: &DC,
+    bytes: &[u8],
+    widths: (usize, usize),
+    typed_charge: usize,
+) -> std::result::Result<Option<Envelope<T, D, ()>>, CodecError>
+where
+    T: Timestamp,
+    TC: Codec<T>,
+    DC: Codec<D>,
+{
+    match bytes[0] {
+        TAG_CLOSE => Ok(None),
+        TAG_WATERMARK => {
+            let (time, used) = time_codec.decode(&bytes[1..])?;
+            if used != widths.0 {
+                return Err(CodecError::InvalidData(
+                    "checked timestamp width changed".into(),
+                ));
+            }
+            Ok(Some(Envelope::watermark(time)))
+        }
+        TAG_DATA => {
+            let time_end = 1 + widths.0;
+            let (time, used) = time_codec.decode(&bytes[1..time_end])?;
+            if used != widths.0 {
+                return Err(CodecError::InvalidData(
+                    "checked timestamp width changed".into(),
+                ));
+            }
+            let count = wire::read_u32(bytes, time_end)
+                .map_err(|e| CodecError::InvalidData(e.to_string()))?
+                as usize;
+            let mut data = Vec::with_capacity(count);
+            let retained = data
+                .capacity()
+                .checked_mul(std::mem::size_of::<D>())
+                .ok_or_else(|| CodecError::InvalidData("typed capacity overflow".into()))?;
+            if retained > typed_charge {
+                return Err(CodecError::InvalidData(
+                    "typed capacity exceeded its checked reservation".into(),
+                ));
+            }
+            let mut offset = time_end + 4;
+            for _ in 0..count {
+                let end = offset + widths.1;
+                let (record, used) = data_codec.decode(&bytes[offset..end])?;
+                if used != widths.1 {
+                    return Err(CodecError::InvalidData(
+                        "checked record width changed".into(),
+                    ));
+                }
+                data.push(record);
+                offset = end;
+            }
+            Ok(Some(Envelope::data(time, data)))
+        }
+        TAG_ERROR => {
+            let source_len = wire::read_u32(bytes, 1)
+                .map_err(|e| CodecError::InvalidData(e.to_string()))?
+                as usize;
+            let message_offset = 5 + source_len;
+            let source_operator = String::from_utf8(bytes[5..message_offset].to_vec())
+                .map_err(|e| CodecError::InvalidData(e.to_string()))?;
+            let message = String::from_utf8(bytes[message_offset + 4..].to_vec())
+                .map_err(|e| CodecError::InvalidData(e.to_string()))?;
+            Ok(Some(Envelope::error(source_operator, message)))
+        }
+        _ => Err(CodecError::InvalidData("unknown checked envelope".into())),
+    }
+}
+
+#[cfg(all(test, feature = "transport"))]
+mod checked_envelope_tests {
+    use super::*;
+
+    #[test]
+    fn fixed_envelope_roundtrips_and_rejects_bad_count() {
+        let envelope = Envelope::<u64, u64>::data(7, vec![10, 20]);
+        let widths = (8, 8);
+        let mut bytes = vec![0; checked_envelope_size(&envelope, widths.0, widths.1).unwrap()];
+        encode_checked_envelope(&u64::codec(), &u64::codec(), &envelope, widths, &mut bytes)
+            .unwrap();
+        let typed_bytes = checked_decoded_size::<u64>(&bytes, widths).unwrap();
+        assert_eq!(typed_bytes, 2 * std::mem::size_of::<u64>());
+        let decoded =
+            decode_checked_envelope(&u64::codec(), &u64::codec(), &bytes, widths, typed_bytes)
+                .unwrap();
+        assert_eq!(decoded, Some(envelope));
+
+        bytes[9..13].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(checked_decoded_size::<u64>(&bytes, widths).is_err());
     }
 }
 
@@ -1110,6 +1387,914 @@ impl<T: Timestamp + ExchangeData, D: ExchangeData> Pull<T, D, ()> for NetworkPul
 
     fn is_exhausted(&self) -> bool {
         self.exhausted
+    }
+}
+
+/// Checked endpoints never pass their reserved storage to the legacy
+/// append-to-Vec codec operation.
+#[cfg(feature = "transport")]
+struct CheckedNetworkPush<T: Timestamp + ExchangeData, D: ExchangeData> {
+    time_codec: T::CodecType,
+    data_codec: D::CodecType,
+    widths: (usize, usize),
+    channel_id: u64,
+    sender: CheckedSender,
+    _session: Arc<CheckedSession>,
+    tasks: CheckedTasks,
+    worker_completed: Option<Arc<std::sync::atomic::AtomicBool>>,
+    closed: bool,
+}
+
+#[cfg(feature = "transport")]
+impl<T: Timestamp + ExchangeData, D: ExchangeData> CheckedNetworkPush<T, D> {
+    fn send(&self, envelope: &Envelope<T, D, ()>) -> Result<()> {
+        let length =
+            checked_envelope_size(envelope, self.widths.0, self.widths.1).map_err(|e| {
+                self.tasks
+                    .fail(CheckedFailure::Protocol("checked envelope size is invalid"));
+                Error::Communication(crate::error::CommunicationError::InvalidSetup(
+                    e.to_string(),
+                ))
+            })?;
+        let mut bytes = match self.sender.try_bytes(length, CheckedLane::Normal) {
+            Ok(bytes) => bytes,
+            Err(BudgetError::Exhausted) => return Err(Error::Backpressure),
+            Err(error) => {
+                self.tasks.fail(CheckedFailure::Budget(error));
+                return match error {
+                    BudgetError::TooLarge { limit, .. } => Err(Error::Communication(
+                        crate::error::CommunicationError::FrameTooLarge {
+                            peer_id: self.sender.peer().to_string(),
+                            channel_id: self.channel_id,
+                            size: length,
+                            max: limit,
+                        },
+                    )),
+                    BudgetError::Closed => Err(Error::ChannelClosed),
+                    BudgetError::Exhausted => unreachable!(),
+                };
+            }
+        };
+        if let Err(error) = encode_checked_envelope(
+            &self.time_codec,
+            &self.data_codec,
+            envelope,
+            self.widths,
+            bytes.as_mut_slice(),
+        ) {
+            self.tasks
+                .fail(CheckedFailure::Protocol("checked fixed codec failed"));
+            return Err(Error::Communication(
+                crate::error::CommunicationError::InvalidSetup(error.to_string()),
+            ));
+        }
+        self.sender
+            .enqueue(self.channel_id, bytes, CheckedLane::Normal, false)
+            .map_err(|error| {
+                self.tasks.fail(error.clone());
+                Error::Communication(crate::error::CommunicationError::InvalidSetup(
+                    error.to_string(),
+                ))
+            })?;
+        Ok(())
+    }
+
+    fn close_checked(&mut self) {
+        self.closed = true;
+        let result = self
+            .sender
+            .try_bytes(1, CheckedLane::FifoMarker)
+            .map_err(CheckedFailure::from)
+            .and_then(|mut bytes| {
+                bytes.as_mut_slice()[0] = TAG_CLOSE;
+                self.sender
+                    .enqueue(self.channel_id, bytes, CheckedLane::FifoMarker, false)
+                    .map(|_| ())
+            });
+        if let Err(error) = result {
+            self.tasks.fail(error);
+        }
+    }
+}
+
+#[cfg(feature = "transport")]
+impl<T: Timestamp + ExchangeData, D: ExchangeData>
+    crate::dataflow::channels::pushpull::sealed::Sealed for CheckedNetworkPush<T, D>
+{
+}
+
+#[cfg(feature = "transport")]
+impl<T: Timestamp + ExchangeData, D: ExchangeData> Push<T, D, ()> for CheckedNetworkPush<T, D> {
+    fn push(&mut self, envelope: Envelope<T, D, ()>) -> Result<()> {
+        self.try_push(envelope).map_err(|(error, _)| error)
+    }
+
+    fn try_push(
+        &mut self,
+        envelope: Envelope<T, D, ()>,
+    ) -> std::result::Result<(), (Error, Envelope<T, D, ()>)> {
+        if self.closed {
+            return Err((Error::ChannelClosed, envelope));
+        }
+        self.send(&envelope).map_err(|error| (error, envelope))
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    fn close(&mut self) {
+        if !self.closed {
+            self.close_checked();
+        }
+    }
+
+    fn close_on_drop(&mut self) {
+        if !self.closed
+            && self
+                .worker_completed
+                .as_ref()
+                .is_none_or(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+        {
+            self.close_checked();
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    fn available_capacity(&self) -> Option<usize> {
+        None
+    }
+}
+
+#[cfg(feature = "transport")]
+impl<T: Timestamp + ExchangeData, D: ExchangeData> Drop for CheckedNetworkPush<T, D> {
+    fn drop(&mut self) {
+        self.close_on_drop();
+    }
+}
+
+#[cfg(feature = "transport")]
+struct CheckedNetworkPull<T: Timestamp + ExchangeData, D: ExchangeData> {
+    time_codec: T::CodecType,
+    data_codec: D::CodecType,
+    widths: (usize, usize),
+    receiver: CheckedReceiver,
+    pending: Option<CheckedPayload>,
+    tasks: CheckedTasks,
+    _session: Arc<CheckedSession>,
+    exhausted: bool,
+    failed: bool,
+}
+
+#[cfg(feature = "transport")]
+impl<T: Timestamp + ExchangeData, D: ExchangeData>
+    crate::dataflow::channels::pushpull::sealed::Sealed for CheckedNetworkPull<T, D>
+{
+}
+
+#[cfg(feature = "transport")]
+impl<T: Timestamp + ExchangeData, D: ExchangeData> Pull<T, D, ()> for CheckedNetworkPull<T, D> {
+    fn pull(&mut self) -> Option<Envelope<T, D, ()>> {
+        self.pull_accounted().map(|(envelope, _)| envelope)
+    }
+
+    fn pull_accounted(&mut self) -> Option<(Envelope<T, D>, ReceiveLease)> {
+        if self.exhausted || self.failed {
+            return None;
+        }
+        let payload = match self.pending.take() {
+            Some(payload) => payload,
+            None => match self.receiver.try_recv() {
+                Ok(payload) => payload,
+                Err(std::sync::mpsc::TryRecvError::Empty) => return None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.tasks.fail(CheckedFailure::PeerClosed);
+                    self.failed = true;
+                    return None;
+                }
+            },
+        };
+        let size = match checked_decoded_size::<D>(payload.as_slice(), self.widths) {
+            Ok(size) => size,
+            Err(_) => {
+                self.tasks
+                    .fail(CheckedFailure::Protocol("malformed checked data envelope"));
+                self.failed = true;
+                return None;
+            }
+        };
+        let slot_bytes = if payload.as_slice()[0] == TAG_DATA {
+            InputHandle::<T, D>::RECEIVE_SLOT_BYTES
+        } else {
+            0
+        };
+        let decoded = match self
+            .tasks
+            .budget()
+            .try_reserve(size.saturating_add(slot_bytes), BudgetClass::Decoded)
+        {
+            Ok(lease) => lease,
+            Err(BudgetError::Exhausted) => {
+                self.pending = Some(payload);
+                return None;
+            }
+            Err(error) => {
+                self.tasks.fail(CheckedFailure::Budget(error));
+                self.failed = true;
+                return None;
+            }
+        };
+        let result = decode_checked_envelope(
+            &self.time_codec,
+            &self.data_codec,
+            payload.as_slice(),
+            self.widths,
+            size,
+        );
+        match result {
+            Ok(Some(envelope)) => Some((envelope, ReceiveLease::new(decoded))),
+            Ok(None) => {
+                self.exhausted = true;
+                None
+            }
+            Err(_) => {
+                self.tasks
+                    .fail(CheckedFailure::Protocol("checked data decode failed"));
+                self.failed = true;
+                None
+            }
+        }
+    }
+
+    fn is_exhausted(&self) -> bool {
+        self.exhausted
+    }
+}
+
+#[cfg(feature = "transport")]
+impl<T: Timestamp + ExchangeData, D: ExchangeData> Drop for CheckedNetworkPull<T, D> {
+    fn drop(&mut self) {
+        if self.pending.is_some() && !self.tasks.closing().is_cancelled() {
+            self.tasks.fail(CheckedFailure::Protocol(
+                "checked pull dropped a pending frame",
+            ));
+        }
+    }
+}
+
+/// Same-node exchange queues retain the lease with the queued envelope.
+#[cfg(feature = "transport")]
+struct CheckedLocalPush<T: Timestamp, D> {
+    inner: BoundedPush<T, D, BudgetLease>,
+    tasks: CheckedTasks,
+    receiver_alive: Arc<std::sync::Mutex<bool>>,
+}
+
+#[cfg(feature = "transport")]
+impl<T: Timestamp, D: Send + 'static> crate::dataflow::channels::pushpull::sealed::Sealed
+    for CheckedLocalPush<T, D>
+{
+}
+
+#[cfg(feature = "transport")]
+impl<T: Timestamp, D: Send + 'static> Push<T, D, ()> for CheckedLocalPush<T, D> {
+    fn push(&mut self, envelope: Envelope<T, D, ()>) -> Result<()> {
+        self.try_push(envelope).map_err(|(error, _)| error)
+    }
+
+    fn try_push(
+        &mut self,
+        envelope: Envelope<T, D, ()>,
+    ) -> std::result::Result<(), (Error, Envelope<T, D, ()>)> {
+        self.try_push_accounted(envelope, ReceiveLease::default())
+            .map_err(|(error, envelope, _)| (error, envelope))
+    }
+
+    fn try_push_accounted(
+        &mut self,
+        envelope: Envelope<T, D>,
+        storage: ReceiveLease,
+    ) -> crate::dataflow::channels::pushpull::AccountedPushResult<T, D, ()> {
+        let alive = self
+            .receiver_alive
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !*alive {
+            self.tasks.fail(CheckedFailure::Protocol(
+                "checked local receiver was dropped",
+            ));
+            return Err((Error::ChannelClosed, envelope, storage));
+        }
+
+        let borrowed = storage.is_accounted();
+        let bytes = match &envelope.payload {
+            Payload::Data { data, .. } => data.capacity().checked_mul(std::mem::size_of::<D>()),
+            Payload::Control(ControlSignal::Error {
+                source_operator,
+                message,
+            }) => source_operator.capacity().checked_add(message.capacity()),
+            Payload::Control(ControlSignal::Watermark(_)) => Some(0),
+        }
+        .and_then(|bytes| {
+            bytes.checked_add(FRAME_SLOT_BYTES.max(InputHandle::<T, D>::RECEIVE_SLOT_BYTES))
+        });
+        let reservation = match (storage.into_budget(), bytes) {
+            (Some(lease), _) => Ok(lease),
+            (None, Some(bytes)) => self.tasks.budget().try_reserve(bytes, BudgetClass::Decoded),
+            (None, None) => Err(BudgetError::TooLarge {
+                requested: usize::MAX,
+                limit: self.tasks.budget().maximum(BudgetClass::Decoded),
+            }),
+        };
+        let lease = match reservation {
+            Ok(lease) => lease,
+            Err(BudgetError::Exhausted) => {
+                return Err((Error::Backpressure, envelope, ReceiveLease::default()));
+            }
+            Err(error) => {
+                self.tasks.fail(CheckedFailure::Budget(error));
+                return Err((
+                    Error::Communication(crate::error::CommunicationError::InvalidSetup(
+                        error.to_string(),
+                    )),
+                    envelope,
+                    ReceiveLease::default(),
+                ));
+            }
+        };
+        match self
+            .inner
+            .try_push(Envelope::with_metadata(envelope.payload, lease))
+        {
+            Ok(()) => Ok(()),
+            Err((error, envelope)) => {
+                if !matches!(error, Error::Backpressure) {
+                    self.tasks.fail(CheckedFailure::Protocol(
+                        "checked local queue rejected delivery",
+                    ));
+                }
+                let Envelope { payload, metadata } = envelope;
+                let storage = if borrowed {
+                    ReceiveLease::new(metadata)
+                } else {
+                    ReceiveLease::default()
+                };
+                Err((error, Envelope::with_metadata(payload, ()), storage))
+            }
+        }
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        self.inner.flush()
+    }
+
+    fn close(&mut self) {
+        self.inner.close();
+    }
+
+    fn close_on_drop(&mut self) {
+        self.inner.close_on_drop();
+    }
+
+    fn is_closed(&self) -> bool {
+        self.inner.is_closed()
+    }
+
+    fn available_capacity(&self) -> Option<usize> {
+        self.inner.available_capacity()
+    }
+}
+
+#[cfg(feature = "transport")]
+struct CheckedLocalPull<T: Timestamp, D> {
+    inner: BoundedPull<T, D, BudgetLease>,
+    tasks: CheckedTasks,
+    receiver_alive: Arc<std::sync::Mutex<bool>>,
+}
+
+#[cfg(feature = "transport")]
+pub(crate) fn checked_local_channel<T: Timestamp, D: Send + 'static>(
+    tasks: &CheckedTasks,
+    capacity: usize,
+    wake: Option<WakeHandle>,
+) -> Result<crate::dataflow::schedulable::TypedChannelPair<T, D, ()>> {
+    let bytes = preallocated_storage_bytes::<T, D, BudgetLease>(capacity)
+        .and_then(|bytes| {
+            bytes.checked_add(
+                std::mem::size_of::<CheckedLocalPush<T, D>>()
+                    + std::mem::size_of::<CheckedLocalPull<T, D>>()
+                    + std::mem::size_of::<std::sync::Mutex<bool>>()
+                    + 6 * std::mem::size_of::<usize>(),
+            )
+        })
+        .ok_or_else(|| {
+            crate::error::CommunicationError::InvalidSetup(
+                "checked pipeline storage overflow".into(),
+            )
+        })?;
+    let lease = tasks
+        .budget()
+        .try_reserve(bytes, BudgetClass::Metadata)
+        .map_err(|error| crate::error::CommunicationError::InvalidSetup(error.to_string()))?;
+    tasks
+        .retain_metadata(lease)
+        .map_err(|error| crate::error::CommunicationError::InvalidSetup(error.to_string()))?;
+    let (push, pull) = bounded_channel_with_wake(capacity, wake, Some(capacity));
+    let receiver_alive = Arc::new(std::sync::Mutex::new(true));
+    Ok((
+        Box::new(CheckedLocalPush {
+            inner: push,
+            tasks: tasks.clone(),
+            receiver_alive: Arc::clone(&receiver_alive),
+        }),
+        Box::new(CheckedLocalPull {
+            inner: pull,
+            tasks: tasks.clone(),
+            receiver_alive,
+        }),
+    ))
+}
+
+#[cfg(feature = "transport")]
+impl<T: Timestamp, D: Send + 'static> crate::dataflow::channels::pushpull::sealed::Sealed
+    for CheckedLocalPull<T, D>
+{
+}
+
+#[cfg(feature = "transport")]
+impl<T: Timestamp, D: Send + 'static> Pull<T, D, ()> for CheckedLocalPull<T, D> {
+    fn pull(&mut self) -> Option<Envelope<T, D, ()>> {
+        self.pull_accounted().map(|(envelope, _)| envelope)
+    }
+
+    fn pull_accounted(&mut self) -> Option<(Envelope<T, D>, ReceiveLease)> {
+        let Envelope { payload, metadata } = self.inner.pull()?;
+        Some((
+            Envelope::with_metadata(payload, ()),
+            ReceiveLease::new(metadata),
+        ))
+    }
+
+    fn is_exhausted(&self) -> bool {
+        self.inner.is_exhausted()
+    }
+}
+
+#[cfg(feature = "transport")]
+impl<T: Timestamp, D> Drop for CheckedLocalPull<T, D> {
+    fn drop(&mut self) {
+        let pending = {
+            let mut alive = self
+                .receiver_alive
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            *alive = false;
+            !self.inner.is_empty()
+        };
+        if pending && !self.tasks.closing().is_cancelled() {
+            self.tasks.fail(CheckedFailure::Protocol(
+                "checked local receiver dropped pending data",
+            ));
+        }
+    }
+}
+
+#[cfg(all(test, feature = "transport"))]
+mod checked_local_tests {
+    use super::*;
+    use crate::communication::checked_budget::CheckedBudget;
+    use crate::communication::checked_tasks::CheckedTaskOwner;
+    use std::num::NonZeroUsize;
+
+    fn local_pair(
+        tasks: &CheckedTasks,
+        capacity: usize,
+    ) -> (CheckedLocalPush<u64, u64>, CheckedLocalPull<u64, u64>) {
+        let (push, pull) = bounded_channel(capacity);
+        let receiver_alive = Arc::new(std::sync::Mutex::new(true));
+        (
+            CheckedLocalPush {
+                inner: push,
+                tasks: tasks.clone(),
+                receiver_alive: Arc::clone(&receiver_alive),
+            },
+            CheckedLocalPull {
+                inner: pull,
+                tasks: tasks.clone(),
+                receiver_alive,
+            },
+        )
+    }
+
+    #[test]
+    fn local_queue_keeps_actual_capacity_charged_until_pull() {
+        let budget = CheckedBudget::new(NonZeroUsize::new(1 << 20).unwrap(), 1 << 16).unwrap();
+        let owner = CheckedTaskOwner::new(budget.clone(), 0).unwrap();
+        let (mut push, mut pull) = local_pair(&owner.tasks(), 1);
+        let mut data = Vec::with_capacity(16);
+        data.extend([1, 2]);
+        let charge = data.capacity() * std::mem::size_of::<u64>() + FRAME_SLOT_BYTES;
+
+        push.try_push(Envelope::data(3, data)).unwrap();
+        assert_eq!(budget.snapshot().decoded_used, charge);
+        let handed_off = pull.pull().unwrap();
+        assert_eq!(handed_off.as_data().unwrap().1.as_slice(), &[1, 2]);
+        assert_eq!(budget.snapshot().decoded_used, 0);
+    }
+
+    #[test]
+    fn local_queue_pressure_returns_the_envelope_for_retry() {
+        let budget = CheckedBudget::new(NonZeroUsize::new(1 << 20).unwrap(), 1 << 16).unwrap();
+        let owner = CheckedTaskOwner::new(budget.clone(), 0).unwrap();
+        let tasks = owner.tasks();
+        let (mut push, mut pull) = local_pair(&tasks, 1);
+        let held = budget
+            .try_reserve(budget.maximum(BudgetClass::Decoded), BudgetClass::Decoded)
+            .unwrap();
+        let original = Envelope::data(3, vec![1, 2]);
+        let (error, returned) = push.try_push(original.clone()).unwrap_err();
+        assert!(matches!(error, Error::Backpressure));
+        assert_eq!(returned, original);
+        assert!(tasks.failure().is_none());
+
+        drop(held);
+        push.try_push(returned).unwrap();
+        assert_eq!(pull.pull(), Some(original));
+        assert_eq!(budget.snapshot().decoded_used, 0);
+    }
+
+    #[test]
+    fn local_receiver_drop_latches_loss_and_retains_queue_charge() {
+        let budget = CheckedBudget::new(NonZeroUsize::new(1 << 20).unwrap(), 1 << 16).unwrap();
+        let owner = CheckedTaskOwner::new(budget.clone(), 0).unwrap();
+        let tasks = owner.tasks();
+        let (mut push, pull) = local_pair(&tasks, 1);
+        push.try_push(Envelope::data(3, vec![1, 2])).unwrap();
+        let charge = budget.snapshot().decoded_used;
+
+        drop(pull);
+        assert!(tasks.failure().is_some());
+        assert_eq!(budget.snapshot().decoded_used, charge);
+        drop(push);
+        assert_eq!(budget.snapshot().decoded_used, 0);
+    }
+
+    #[test]
+    fn local_receiver_drop_rejects_later_delivery() {
+        let budget = CheckedBudget::new(NonZeroUsize::new(1 << 20).unwrap(), 1 << 16).unwrap();
+        let owner = CheckedTaskOwner::new(budget, 0).unwrap();
+        let tasks = owner.tasks();
+        let (mut push, pull) = local_pair(&tasks, 1);
+        drop(pull);
+
+        let original = Envelope::data(3, vec![1, 2]);
+        let (error, returned) = push.try_push(original.clone()).unwrap_err();
+        assert!(matches!(error, Error::ChannelClosed));
+        assert_eq!(returned, original);
+        assert!(tasks.failure().is_some());
+    }
+}
+
+/// Checked materialization uses leased receivers directly, without the
+/// legacy unbounded std-mpsc data bridge.
+#[cfg(feature = "transport")]
+pub(crate) struct CheckedEdgeMaterializer<T: Timestamp + ExchangeData, D: ExchangeData> {
+    num_workers: usize,
+    topology: ClusterTopology,
+    local_node_id: String,
+    edge_index: usize,
+    session: Arc<CheckedSession>,
+    tasks: CheckedTasks,
+    widths: (usize, usize),
+    local_workers: std::ops::Range<usize>,
+    receivers: Vec<Option<CheckedReceiver>>,
+    local_endpoints: Vec<CheckedLocalEndpoints<T, D>>,
+    taken_push: Vec<bool>,
+    taken_pull: Vec<bool>,
+    wakes: Vec<WakeHandle>,
+    worker_completed: Vec<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+#[cfg(feature = "transport")]
+struct CheckedLocalEndpoints<T: Timestamp, D> {
+    push: Option<CheckedLocalPush<T, D>>,
+    pull: Option<CheckedLocalPull<T, D>>,
+}
+
+#[cfg(feature = "transport")]
+impl<T: Timestamp + ExchangeData, D: ExchangeData> CheckedEdgeMaterializer<T, D> {
+    pub(crate) fn new(
+        (topology, local_node_id): (ClusterTopology, String),
+        edge_index: usize,
+        checked: CheckedMaterializerParams<'_>,
+        capacity: usize,
+        wakes: Vec<WakeHandle>,
+        worker_completed: Vec<Arc<std::sync::atomic::AtomicBool>>,
+        widths: (usize, usize),
+    ) -> Result<Self> {
+        let CheckedMaterializerParams {
+            session,
+            tasks,
+            receivers,
+        } = checked;
+        let num_workers = topology.total_workers();
+        if wakes.len() < num_workers || worker_completed.len() < num_workers {
+            return Err(Error::Communication(
+                crate::error::CommunicationError::InvalidSetup(
+                    "missing checked worker wake handles or completion flags".into(),
+                ),
+            ));
+        }
+        let (local_start, local_end) = topology.worker_range(&local_node_id).ok_or_else(|| {
+            Error::Communication(crate::error::CommunicationError::InvalidSetup(
+                "missing checked local worker range".into(),
+            ))
+        })?;
+        let overflow = || {
+            Error::Communication(crate::error::CommunicationError::InvalidSetup(
+                "checked exchange metadata overflow".into(),
+            ))
+        };
+        let local_workers = local_start..local_end;
+        let local_count = local_workers.len();
+        let remote_count = num_workers.checked_sub(local_count).ok_or_else(overflow)?;
+        let local_pairs = local_count.checked_mul(local_count).ok_or_else(overflow)?;
+        let remote_pairs = local_count.checked_mul(remote_count).ok_or_else(overflow)?;
+        let local_bytes = preallocated_storage_bytes::<T, D, BudgetLease>(capacity)
+            .and_then(|bytes| {
+                bytes.checked_add(
+                    std::mem::size_of::<CheckedLocalEndpoints<T, D>>()
+                        + std::mem::size_of::<CheckedLocalPush<T, D>>()
+                        + std::mem::size_of::<CheckedLocalPull<T, D>>()
+                        + std::mem::size_of::<std::sync::Mutex<bool>>()
+                        + 2 * std::mem::size_of::<usize>(),
+                )
+            })
+            .and_then(|bytes| bytes.checked_mul(local_pairs));
+        let remote_bytes = remote_pairs.checked_mul(
+            std::mem::size_of::<Option<CheckedReceiver>>()
+                + std::mem::size_of::<CheckedNetworkPush<T, D>>()
+                + std::mem::size_of::<CheckedNetworkPull<T, D>>(),
+        );
+        let topology_bytes = topology
+            .nodes
+            .capacity()
+            .checked_mul(std::mem::size_of::<crate::execute::NodeConfig>())
+            .and_then(|bytes| bytes.checked_add(local_node_id.capacity()))
+            .and_then(|bytes| {
+                topology.nodes.iter().try_fold(bytes, |bytes, node| {
+                    bytes.checked_add(node.node_id.capacity())
+                })
+            });
+        let handle_bytes = wakes
+            .capacity()
+            .checked_mul(std::mem::size_of::<WakeHandle>())
+            .and_then(|bytes| {
+                worker_completed
+                    .capacity()
+                    .checked_mul(std::mem::size_of::<Arc<std::sync::atomic::AtomicBool>>())?
+                    .checked_add(bytes)
+            });
+        let metadata_bytes = local_bytes
+            .and_then(|bytes| bytes.checked_add(remote_bytes?))
+            .and_then(|bytes| bytes.checked_add(topology_bytes?))
+            .and_then(|bytes| bytes.checked_add(handle_bytes?))
+            .and_then(|bytes| {
+                num_workers
+                    .checked_mul(2 * std::mem::size_of::<bool>())
+                    .and_then(|extra| bytes.checked_add(extra))
+            })
+            // Includes the materializer struct, its mutex/Arc header, and the
+            // registry's linked-list node retaining this lease.
+            .and_then(|bytes| bytes.checked_add(std::mem::size_of::<Self>() + 512))
+            .ok_or_else(overflow)?;
+        let metadata = tasks
+            .budget()
+            .try_reserve(metadata_bytes, BudgetClass::Metadata)
+            .map_err(|error| {
+                Error::Communication(crate::error::CommunicationError::InvalidSetup(
+                    error.to_string(),
+                ))
+            })?;
+        tasks.retain_metadata(metadata).map_err(|error| {
+            Error::Communication(crate::error::CommunicationError::InvalidSetup(
+                error.to_string(),
+            ))
+        })?;
+        let mut local_endpoints = Vec::with_capacity(local_pairs);
+        for src in local_workers.clone() {
+            for _ in local_workers.clone() {
+                let (push, pull) =
+                    bounded_channel_with_wake::<T, D, BudgetLease>(capacity, None, Some(capacity));
+                let receiver_alive = Arc::new(std::sync::Mutex::new(true));
+                local_endpoints.push(CheckedLocalEndpoints {
+                    push: Some(CheckedLocalPush {
+                        inner: push.with_close_gate(worker_completed.get(src).cloned()),
+                        tasks: tasks.clone(),
+                        receiver_alive: Arc::clone(&receiver_alive),
+                    }),
+                    pull: Some(CheckedLocalPull {
+                        inner: pull,
+                        tasks: tasks.clone(),
+                        receiver_alive,
+                    }),
+                });
+            }
+        }
+        let mut checked_receivers = Vec::with_capacity(remote_pairs);
+        for src in 0..num_workers {
+            let peer = topology
+                .node_for_worker(WorkerId::new(src))
+                .ok_or_else(|| {
+                    Error::Communication(crate::error::CommunicationError::InvalidSetup(
+                        "missing checked source worker".into(),
+                    ))
+                })?;
+            if peer == local_node_id {
+                continue;
+            }
+            for dst in local_start..local_end {
+                let channel =
+                    NetworkEdgeMaterializer::<T, D>::channel_id(edge_index, src, dst, num_workers)?;
+                let receiver = receivers
+                    .get_mut(peer)
+                    .and_then(|channels| channels.remove(&channel))
+                    .ok_or_else(|| {
+                        Error::Communication(crate::error::CommunicationError::InvalidSetup(
+                            format!("missing checked data route {channel}"),
+                        ))
+                    })?;
+                checked_receivers.push(Some(receiver));
+            }
+        }
+        Ok(Self {
+            num_workers,
+            topology,
+            local_node_id,
+            edge_index,
+            session,
+            tasks,
+            widths,
+            local_workers,
+            receivers: checked_receivers,
+            local_endpoints,
+            taken_push: vec![false; local_count],
+            taken_pull: vec![false; local_count],
+            wakes,
+            worker_completed,
+        })
+    }
+
+    fn local_pair(&self, src: usize, dst: usize) -> usize {
+        let start = self.local_workers.start;
+        (src - start) * self.local_workers.len() + (dst - start)
+    }
+
+    fn incoming_pair(&self, src: usize, dst: usize) -> usize {
+        let offset = if src < self.local_workers.start {
+            src
+        } else {
+            src - self.local_workers.len()
+        };
+        offset * self.local_workers.len() + (dst - self.local_workers.start)
+    }
+}
+
+#[cfg(feature = "transport")]
+impl<T: Timestamp + ExchangeData, D: ExchangeData> EdgeMaterializer<T, D>
+    for CheckedEdgeMaterializer<T, D>
+{
+    fn num_source_workers(&self) -> usize {
+        self.num_workers
+    }
+
+    fn num_target_workers(&self) -> usize {
+        self.num_workers
+    }
+
+    fn materialize_source_worker(&mut self, src: usize) -> Result<Vec<Box<dyn Push<T, D, ()>>>> {
+        if !self.local_workers.contains(&src) {
+            return Err(Error::Dataflow(DataflowError::InvalidGraph(
+                "checked source worker is not local".into(),
+            )));
+        }
+        let local = src - self.local_workers.start;
+        if std::mem::replace(&mut self.taken_push[local], true) {
+            return Err(Error::Dataflow(DataflowError::InvalidGraph(
+                "repeated checked source worker".into(),
+            )));
+        }
+        let mut pushers: Vec<Box<dyn Push<T, D, ()>>> = Vec::with_capacity(self.num_workers);
+        for dst in 0..self.num_workers {
+            let peer = self
+                .topology
+                .node_for_worker(WorkerId::new(dst))
+                .ok_or_else(|| {
+                    Error::Dataflow(DataflowError::InvalidGraph(
+                        "missing checked target worker".into(),
+                    ))
+                })?;
+            if peer == self.local_node_id {
+                let pair = self.local_pair(src, dst);
+                let push = self.local_endpoints[pair].push.take().ok_or_else(|| {
+                    Error::Dataflow(DataflowError::EndpointTaken(
+                        "checked local push already taken".into(),
+                    ))
+                })?;
+                pushers.push(Box::new(push));
+            } else {
+                let sender = self.session.sender(peer).ok_or_else(|| {
+                    Error::Dataflow(DataflowError::InvalidGraph(
+                        "missing checked peer sender".into(),
+                    ))
+                })?;
+                let channel_id = NetworkEdgeMaterializer::<T, D>::channel_id(
+                    self.edge_index,
+                    src,
+                    dst,
+                    self.num_workers,
+                )?;
+                pushers.push(Box::new(CheckedNetworkPush::<T, D> {
+                    time_codec: T::codec(),
+                    data_codec: D::codec(),
+                    widths: self.widths,
+                    channel_id,
+                    sender,
+                    _session: Arc::clone(&self.session),
+                    tasks: self.tasks.clone(),
+                    worker_completed: self.worker_completed.get(src).cloned(),
+                    closed: false,
+                }));
+            }
+        }
+        Ok(pushers)
+    }
+
+    fn materialize_target_worker(&mut self, dst: usize) -> Result<Vec<Box<dyn Pull<T, D, ()>>>> {
+        if !self.local_workers.contains(&dst) {
+            return Err(Error::Dataflow(DataflowError::InvalidGraph(
+                "checked target worker is not local".into(),
+            )));
+        }
+        let local = dst - self.local_workers.start;
+        if std::mem::replace(&mut self.taken_pull[local], true) {
+            return Err(Error::Dataflow(DataflowError::InvalidGraph(
+                "repeated checked target worker".into(),
+            )));
+        }
+        let mut pullers: Vec<Box<dyn Pull<T, D, ()>>> = Vec::with_capacity(self.num_workers);
+        for src in 0..self.num_workers {
+            let peer = self
+                .topology
+                .node_for_worker(WorkerId::new(src))
+                .ok_or_else(|| {
+                    Error::Dataflow(DataflowError::InvalidGraph(
+                        "missing checked source worker".into(),
+                    ))
+                })?;
+            if peer == self.local_node_id {
+                let pair = self.local_pair(src, dst);
+                let pull = self.local_endpoints[pair].pull.take().ok_or_else(|| {
+                    Error::Dataflow(DataflowError::EndpointTaken(
+                        "checked local pull already taken".into(),
+                    ))
+                })?;
+                pullers.push(Box::new(pull));
+            } else {
+                let pair = self.incoming_pair(src, dst);
+                let receiver = self.receivers[pair].take().ok_or_else(|| {
+                    Error::Dataflow(DataflowError::InvalidGraph(
+                        "missing checked data receiver".into(),
+                    ))
+                })?;
+                receiver.set_wake(self.wakes[dst].clone());
+                pullers.push(Box::new(CheckedNetworkPull::<T, D> {
+                    time_codec: T::codec(),
+                    data_codec: D::codec(),
+                    widths: self.widths,
+                    receiver,
+                    pending: None,
+                    tasks: self.tasks.clone(),
+                    _session: Arc::clone(&self.session),
+                    exhausted: false,
+                    failed: false,
+                }));
+            }
+        }
+        Ok(pullers)
+    }
+
+    fn materialize_worker(
+        &mut self,
+        worker: usize,
+    ) -> Result<(Vec<Box<dyn Push<T, D, ()>>>, Vec<Box<dyn Pull<T, D, ()>>>)> {
+        Ok((
+            self.materialize_source_worker(worker)?,
+            self.materialize_target_worker(worker)?,
+        ))
     }
 }
 

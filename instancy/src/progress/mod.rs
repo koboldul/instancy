@@ -86,6 +86,10 @@ pub mod capability;
 pub mod change_batch;
 #[cfg(any(debug_assertions, feature = "progress-check"))]
 pub mod check;
+#[cfg(feature = "transport")]
+pub(crate) mod checked_delivery;
+#[cfg(feature = "transport")]
+mod checked_reporter;
 pub mod frontier;
 #[allow(dead_code)]
 pub(crate) mod mutable_antichain;

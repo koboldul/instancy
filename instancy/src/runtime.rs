@@ -30,7 +30,7 @@ use crate::dataflow::DataflowId;
 use crate::dataflow::channel_operators::ChannelMode;
 use crate::dataflow::channels::wake::WakeHandle;
 use crate::dataflow::control::{ControlBroadcast, ControlReceiver, ControlSender};
-use crate::dataflow::dataflow_builder::{DataflowBuilder, LogicalDataflow};
+use crate::dataflow::dataflow_builder::{DataflowBuilder, LogicalDataflow, PortWiringMode};
 use crate::dataflow::executor::{DataflowExecutor, ExecutorConfig};
 #[cfg(any(feature = "transport", feature = "test-utils"))]
 use crate::dataflow::graph::OperatorInfo;
@@ -46,6 +46,25 @@ use crate::worker_pool::{WorkerPool, WorkerPoolConfig};
 
 #[cfg(feature = "transport")]
 mod cluster_lifecycle;
+
+enum WorkerProgress<T: Timestamp> {
+    Legacy(Option<WorkerProgressChannels<T>>),
+    #[cfg(feature = "transport")]
+    Checked {
+        channels: WorkerProgressChannels<T>,
+        tasks: crate::communication::checked_tasks::CheckedTasks,
+    },
+}
+
+impl<T: Timestamp> WorkerProgress<T> {
+    fn port_mode(&self, legacy: ChannelMode) -> PortWiringMode {
+        match self {
+            Self::Legacy(_) => PortWiringMode::Legacy(legacy),
+            #[cfg(feature = "transport")]
+            Self::Checked { tasks, .. } => PortWiringMode::Checked(tasks.clone()),
+        }
+    }
+}
 
 /// Configuration for creating a [`RuntimeHandle`].
 ///
@@ -1996,7 +2015,7 @@ impl RuntimeHandle {
             plan,
             mode,
             worker_context,
-            progress_channels,
+            WorkerProgress::Legacy(progress_channels),
             pre_created_wake_handle,
             parent_cancel,
             control_broadcast,
@@ -2016,7 +2035,7 @@ impl RuntimeHandle {
         plan: &PhysicalPlan,
         mode: ChannelMode,
         worker_context: WorkerContext,
-        progress_channels: Option<WorkerProgressChannels<T>>,
+        progress: WorkerProgress<T>,
         pre_created_wake_handle: Option<WakeHandle>,
         parent_cancel: Option<CancellationToken>,
         control_broadcast: Option<(ControlSender, ControlReceiver)>,
@@ -2028,6 +2047,19 @@ impl RuntimeHandle {
         SourcePumps,
     )> {
         let has_async_sources = !dataflow.async_source_wiring.is_empty();
+
+        #[cfg(feature = "transport")]
+        if matches!(&progress, WorkerProgress::Checked { .. })
+            && (!matches!(mode, ChannelMode::Async)
+                || has_async_sources
+                || !dataflow.probes.is_empty())
+        {
+            return Err(RuntimeError::InvalidConfig(
+                "checked workers require async ports and do not support source_async or probes"
+                    .into(),
+            )
+            .into());
+        }
 
         if dataflow.operator_factories.is_empty()
             && dataflow.input_port_wiring.is_empty()
@@ -2065,8 +2097,17 @@ impl RuntimeHandle {
             .iter()
             .zip(dataflow.input_port_wiring.iter_mut())
         {
-            let (factory, sender_any) =
-                wiring(Arc::clone(&external_inputs_open), wake_handle.clone(), mode);
+            let (factory, sender_any) = match wiring(
+                Arc::clone(&external_inputs_open),
+                wake_handle.clone(),
+                progress.port_mode(mode),
+            ) {
+                Ok(wired) => wired,
+                Err(error) => {
+                    operator_factories.truncate(base_factory_count);
+                    return Err(error);
+                }
+            };
             if plan.runs(worker, info.operator_index) {
                 operator_factories.push((info.operator_index, factory));
                 input_count += 1;
@@ -2106,7 +2147,14 @@ impl RuntimeHandle {
             .iter()
             .zip(dataflow.output_port_wiring.iter_mut())
         {
-            let (replacement_factory, receiver_any) = wiring(mode, Some(wake_handle.clone()));
+            let (replacement_factory, receiver_any) =
+                match wiring(progress.port_mode(mode), Some(wake_handle.clone())) {
+                    Ok(wired) => wired,
+                    Err(error) => {
+                        operator_factories.truncate(base_factory_count);
+                        return Err(error);
+                    }
+                };
             if plan.runs(worker, info.operator_index) {
                 if let Some(pos) = operator_factories
                     .iter()
@@ -2125,7 +2173,7 @@ impl RuntimeHandle {
             cancel,
             Some(wake_handle),
             worker_context,
-            progress_channels,
+            progress,
             timeline_start_time,
             None,
         );
@@ -3083,7 +3131,8 @@ impl RuntimeHandle {
                 dataflow_id,
                 topology: topology.clone(),
                 local_node_id: local_node_id.to_string(),
-                transport: Arc::clone(&transport),
+                transport: Some(Arc::clone(&transport)),
+                checked: None,
                 receivers: edge_receivers,
                 capacity: edge_capacity,
                 num_workers: total_workers,
@@ -3092,7 +3141,7 @@ impl RuntimeHandle {
                 runtime_handle: runtime_handle.clone(),
                 channel_metrics: ch_metrics,
                 peer_outboxes: outboxes.clone(),
-                inbound_bridges: inbound_bridges.clone(),
+                inbound_bridges: Some(inbound_bridges.clone()),
                 worker_completed: worker_completed.clone(),
             };
             let all_factories = creator.create(params)?;
@@ -3311,7 +3360,7 @@ impl RuntimeHandle {
                 &plan,
                 mode,
                 ctx,
-                pc,
+                WorkerProgress::Legacy(pc),
                 Some(wh),
                 dataflow_cancel.clone(),
                 ctrl,
@@ -3651,7 +3700,7 @@ impl SimpleRuntime {
             self.cancel.clone(),
             Some(wake_handle),
             WorkerContext::single(),
-            None,
+            WorkerProgress::Legacy(None),
             None,
             None,
         )?;
@@ -3706,7 +3755,7 @@ impl SimpleRuntime {
             self.cancel.clone(),
             Some(wake_handle),
             WorkerContext::single(),
-            None,
+            WorkerProgress::Legacy(None),
             None,
             None,
         )?;
@@ -3798,8 +3847,8 @@ impl SimpleRuntime {
             let (factory, sender_any) = wiring(
                 Arc::clone(&external_inputs_open),
                 wake_handle.clone(),
-                ChannelMode::Sync,
-            );
+                PortWiringMode::Legacy(ChannelMode::Sync),
+            )?;
             if plan.runs(worker, info.operator_index) {
                 dataflow
                     .operator_factories
@@ -3838,7 +3887,8 @@ impl SimpleRuntime {
             .iter()
             .zip(dataflow.output_port_wiring.drain(..))
         {
-            let (replacement_factory, receiver_any) = wiring(ChannelMode::Sync, None);
+            let (replacement_factory, receiver_any) =
+                wiring(PortWiringMode::Legacy(ChannelMode::Sync), None)?;
             if plan.runs(worker, info.operator_index) {
                 if let Some(pos) = dataflow
                     .operator_factories
@@ -3870,7 +3920,7 @@ impl SimpleRuntime {
             cancel,
             Some(wake_handle),
             worker_context,
-            progress_channels,
+            WorkerProgress::Legacy(progress_channels),
             None,
             None,
         )?;
@@ -5800,10 +5850,15 @@ fn materialize_executor<T: Timestamp>(
     cancel: CancellationToken,
     wake_handle: Option<WakeHandle>,
     worker_context: WorkerContext,
-    progress_channels: Option<WorkerProgressChannels<T>>,
+    progress: WorkerProgress<T>,
     timeline_start_time: Option<std::time::Instant>,
     progress_reporters: Option<Arc<dyn std::any::Any + Send + Sync>>,
 ) -> Result<DataflowExecutor<T>> {
+    #[cfg(feature = "transport")]
+    let checked = match &progress {
+        WorkerProgress::Checked { tasks, .. } => Some(tasks),
+        WorkerProgress::Legacy(_) => None,
+    };
     let executor_config = ExecutorConfig {
         max_activations_per_step: 1024,
         max_idle_sweeps: dataflow.max_idle_sweeps.unwrap_or(64),
@@ -5824,6 +5879,11 @@ fn materialize_executor<T: Timestamp>(
     // Progress edges are the materialized graph's data edges (P-8), each in
     // its progress scope and counted with the plan's multiplicity (R35).
     worker_subgraph_builder.assign_graph(&dataflow.graph, Some(plan))?;
+    #[cfg(feature = "transport")]
+    if checked.is_some() {
+        worker_subgraph_builder
+            .record_checked_edge_capacities(&dataflow.graph, &dataflow.channel_factories);
+    }
     #[cfg(any(debug_assertions, feature = "progress-check"))]
     let check_oracle = dataflow.check.clone();
     #[cfg(any(debug_assertions, feature = "progress-check"))]
@@ -5864,6 +5924,8 @@ fn materialize_executor<T: Timestamp>(
         worker_context,
         progress_reporters,
         check,
+        #[cfg(feature = "transport")]
+        checked,
     )?;
     traced! {
         if let Some((id, node)) = &dataflow.trace_site {
@@ -5934,8 +5996,19 @@ fn materialize_executor<T: Timestamp>(
         tracker.attach_check(oracle, worker_context.worker_index(), "worker tracker");
         tracker.attach_check_children(ctx, "worker tracker");
     }
-    if let Some(channels) = progress_channels {
-        tracker.set_progress_channels(channels)?;
+    match progress {
+        WorkerProgress::Legacy(Some(channels)) => tracker.set_progress_channels(channels)?,
+        WorkerProgress::Legacy(None) => {}
+        #[cfg(feature = "transport")]
+        WorkerProgress::Checked { channels, tasks } => {
+            tracker.set_checked_progress_channels(
+                channels,
+                &tasks,
+                executor.wake_handle(),
+                worker_context,
+            )?;
+            executor.prepare_checked_frontiers(&tasks, &mut tracker)?;
+        }
     }
     // A4: every initial capability is seeded once per worker running its
     // operator; nothing initial is broadcast.
@@ -6058,6 +6131,443 @@ mod tests {
         rt1.shutdown();
         assert!(rt1.is_shutdown());
         assert!(!rt2.is_shutdown());
+    }
+
+    #[cfg(feature = "transport")]
+    #[tokio::test]
+    async fn checked_worker_retries_output_without_replaying_steps() {
+        use std::num::NonZeroUsize;
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+
+        use crate::communication::checked_budget::CheckedBudget;
+        use crate::communication::checked_tasks::CheckedTaskOwner;
+        use crate::dataflow::CheckedNotifyEvent;
+        use crate::dataflow::operators::output::OutputEvent;
+
+        let runtime = RuntimeHandle::new(RuntimeConfig::default()).unwrap();
+        let budget = CheckedBudget::new(NonZeroUsize::new(128 * 1024).unwrap(), 0).unwrap();
+        let owner = CheckedTaskOwner::new(budget.clone(), 0).unwrap();
+        let builder = DataflowBuilder::<u64>::new("checked worker");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let callback_calls = Arc::clone(&calls);
+        builder
+            .input::<u64>("in")
+            .unwrap()
+            .with_capacity(1)
+            .unwrap()
+            .unary_notify_checked("check", 1, NonZeroUsize::MIN, move |event, out| {
+                callback_calls.fetch_add(1, Ordering::SeqCst);
+                match event {
+                    CheckedNotifyEvent::Input(&0, [value]) => {
+                        out.notify()?;
+                        out.notify()?;
+                        out.push(*value)
+                    }
+                    CheckedNotifyEvent::Notification(&0) => out.push(99),
+                    _ => panic!("unexpected callback event"),
+                }
+            })
+            .with_capacity(1)
+            .unwrap()
+            .output("out")
+            .unwrap();
+        let mut dataflow = builder.build().unwrap();
+        let plan = PhysicalPlan::single(&dataflow.graph, &dataflow.stages).unwrap();
+        let (mut spawned, mut executor, _notifier, _pumps) = runtime
+            .prepare_worker_deferred(
+                &mut dataflow,
+                &plan,
+                ChannelMode::Async,
+                WorkerContext::single(),
+                WorkerProgress::Checked {
+                    channels: WorkerProgressChannels {
+                        senders: vec![None],
+                        receivers: vec![None],
+                    },
+                    tasks: owner.tasks(),
+                },
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let input = spawned.take_async_input::<u64>("in").unwrap();
+        let mut output = spawned.take_async_output::<u64>("out").unwrap();
+        let metadata_after_setup = budget.snapshot().metadata_used;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            // Fill the caller slot, pending egress, and the local pipe.
+            for value in 1..=4 {
+                input.send(0, vec![value]).await.unwrap();
+                let mut cx = Context::from_waker(Waker::noop());
+                assert!(executor.as_mut().poll(&mut cx).is_pending());
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 4);
+            assert_eq!(budget.snapshot().metadata_used, metadata_after_setup);
+            let before = budget.snapshot().decoded_used;
+            let first = output.try_recv().expect("checked caller slot is full");
+            assert!(budget.snapshot().decoded_used < before);
+
+            input.advance_to(1).await.unwrap();
+            input.close();
+            let exec_budget = budget.clone();
+            let (done, events) = tokio::join!(
+                async move {
+                    let done = executor.as_mut().await;
+                    assert_eq!(exec_budget.snapshot().metadata_used, metadata_after_setup);
+                    drop(executor);
+                    done
+                },
+                async {
+                    let mut events = vec![first];
+                    while let Some(event) = output.recv().await {
+                        events.push(event);
+                    }
+                    events
+                }
+            );
+            assert!(done.unwrap());
+            assert_eq!(calls.load(Ordering::SeqCst), 5);
+            assert_eq!(
+                events,
+                [1, 2, 3, 4, 99].map(|value| OutputEvent::data(0, vec![value])),
+            );
+            assert_eq!(budget.snapshot().decoded_used, 0);
+        })
+        .await
+        .expect("checked worker did not drain");
+    }
+
+    /// Size a two-peer, two-workers-per-node, two-exchange, 12-remote-route
+    /// topology (48-byte tuple records, u64 timestamps) against a 128 KiB
+    /// native slice so 128 KiB remains for caller state inside a 256 KiB grant.
+    #[cfg(feature = "transport")]
+    #[tokio::test]
+    async fn checked_two_exchange_topology_fits_half_of_256_kib_grant() {
+        use std::collections::HashMap;
+        use std::num::NonZeroUsize;
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
+
+        use crate::communication::checked_budget::{BudgetClass, CheckedBudget, FRAME_SLOT_BYTES};
+        use crate::communication::checked_tasks::CheckedTaskOwner;
+        use crate::communication::checked_transport::CheckedSession;
+        use crate::communication::transport_session::{
+            ChannelRegistration, PeerConnection, data_channel_id, progress_channel_id,
+        };
+        use crate::dataflow::CheckedNotifyEvent;
+        use crate::dataflow::channels::exchange_channel::{
+            CheckedMaterializerParams, NetworkMaterializerParams,
+        };
+        use crate::dataflow::id::DataflowId;
+        use crate::execute::{ClusterTopology, NodeConfig};
+        use crate::progress::network_progress::{
+            CheckedProgressParams, DEFAULT_MAX_BATCH_SIZE, ProgressCodecs,
+            create_checked_network_progress_channels,
+        };
+
+        type Wire = (i128, (i64, (u8, f64)));
+        type OutputRow = (Option<i64>, (i64, Option<f64>), Option<f64>);
+
+        const TOTAL_GRANT: usize = 256 * 1024;
+        const NATIVE_SLICE: usize = 128 * 1024;
+        const LOCAL_GROUPS: usize = 11;
+        const GLOBAL_GROUPS: usize = 44;
+        const MAX_CONTROL: usize = 160;
+        const MAX_FRAME: usize = 2048;
+
+        let topology = ClusterTopology::multi_node(vec![
+            NodeConfig::new("node-a", 2),
+            NodeConfig::new("node-b", 2),
+        ])
+        .unwrap();
+        let total_workers = topology.total_workers();
+        let (local_start, local_end) = topology.worker_range("node-a").unwrap();
+        let (peer_start, peer_end) = topology.worker_range("node-b").unwrap();
+
+        let mut registrations = Vec::new();
+        for src in peer_start..peer_end {
+            for dst in local_start..local_end {
+                registrations.push(ChannelRegistration {
+                    peer_node_id: "node-b".into(),
+                    channel_id: progress_channel_id(src, dst, total_workers).unwrap(),
+                });
+                for edge_order in 0..2 {
+                    registrations.push(ChannelRegistration {
+                        peer_node_id: "node-b".into(),
+                        channel_id: data_channel_id(edge_order, src, dst, total_workers).unwrap(),
+                    });
+                }
+            }
+        }
+        assert_eq!(registrations.len(), 12);
+
+        let essential = CheckedSession::essential_reserve(1, registrations.len(), MAX_CONTROL)
+            .expect("essential reserve");
+        let budget =
+            CheckedBudget::new(NonZeroUsize::new(NATIVE_SLICE).unwrap(), essential).unwrap();
+        let owner = CheckedTaskOwner::new(budget.clone(), 8).unwrap();
+        let tasks = owner.tasks();
+        let tokio_handle = tokio::runtime::Handle::current();
+        let dataflow_id = DataflowId::new();
+
+        let (local_stream, _peer_stream) = tokio::io::duplex(4096);
+        let (reader, writer) = tokio::io::split(local_stream);
+        let (session, mut receivers) = CheckedSession::new(
+            dataflow_id,
+            vec![PeerConnection {
+                node_id: "node-b".into(),
+                reader,
+                writer,
+            }],
+            &registrations,
+            MAX_FRAME,
+            MAX_CONTROL,
+            &tasks,
+            &tokio_handle,
+        )
+        .unwrap();
+        let session = Arc::new(session);
+
+        let wakes: Vec<WakeHandle> = (0..total_workers).map(|_| WakeHandle::new()).collect();
+        budget
+            .install_wakes(&wakes[local_start..local_end])
+            .unwrap();
+        let (mut progress_channels, _progress_handles) = create_checked_network_progress_channels(
+            CheckedProgressParams {
+                session: Arc::clone(&session),
+                tasks: tasks.clone(),
+                receivers: &mut receivers,
+                local_worker_range: (local_start, local_end),
+                remote_peers: &[("node-b".into(), peer_start, peer_end)],
+                num_workers: total_workers,
+                wakes: &wakes,
+                max_batch_size: DEFAULT_MAX_BATCH_SIZE,
+                runtime: &tokio_handle,
+            },
+            ProgressCodecs::<u64>::flat(),
+        )
+        .unwrap();
+
+        let build_pipeline = || {
+            let b = DataflowBuilder::<u64>::new("checked-two-exchange-run");
+            b.input::<Arc<u64>>("checked-source")
+                .unwrap()
+                .with_capacity(1)
+                .unwrap()
+                .unary_notify_checked(
+                    "local-aggregate",
+                    LOCAL_GROUPS,
+                    NonZeroUsize::MIN,
+                    |event, out| {
+                        match event {
+                            CheckedNotifyEvent::Input(_, _) => out.notify()?,
+                            CheckedNotifyEvent::Notification(_) => {
+                                out.push((0i128, (1i64, (1u8, 1.0f64))))?;
+                            }
+                        }
+                        Ok(())
+                    },
+                )
+                .with_capacity(1)
+                .unwrap()
+                .exchange_by_hash("partition-by-key", |r: &Wire| r.0 as u64)
+                .with_capacity(1)
+                .unwrap()
+                .unary_notify_checked(
+                    "global-aggregate",
+                    GLOBAL_GROUPS,
+                    NonZeroUsize::MIN,
+                    |event, out| {
+                        match event {
+                            CheckedNotifyEvent::Input(_, _) => out.notify()?,
+                            CheckedNotifyEvent::Notification(_) => {
+                                out.push((0i128, (1i64, (1u8, 1.0f64))))?;
+                            }
+                        }
+                        Ok(())
+                    },
+                )
+                .with_capacity(1)
+                .unwrap()
+                .exchange_by_hash("gather-to-worker0", |_: &Wire| 0)
+                .with_capacity(1)
+                .unwrap()
+                .unary_notify_checked(
+                    "ordered-finalize",
+                    GLOBAL_GROUPS,
+                    NonZeroUsize::MIN,
+                    |event, out| {
+                        match event {
+                            CheckedNotifyEvent::Input(_, _) => out.notify()?,
+                            CheckedNotifyEvent::Notification(_) => {
+                                let row: OutputRow = (Some(0), (1, Some(1.0)), Some(1.0));
+                                out.push(row)?;
+                            }
+                        }
+                        Ok(())
+                    },
+                )
+                .with_capacity(1)
+                .unwrap()
+                .output("checked-sink")
+                .unwrap();
+            b.build().unwrap()
+        };
+
+        let mut dataflows = vec![build_pipeline(), build_pipeline()];
+        let plan = PhysicalPlan::new(
+            &dataflows[0].graph,
+            &dataflows[0].stages,
+            Parallelism::Uniform(4),
+        )
+        .unwrap();
+        let worker_completed: Vec<Arc<AtomicBool>> = (0..total_workers)
+            .map(|_| Arc::new(AtomicBool::new(false)))
+            .collect();
+        let network_creators = std::mem::take(&mut dataflows[0].exchange_network_creators);
+        assert_eq!(network_creators.len(), 2);
+        for (edge_order, (edge_idx, edge_capacity, creator)) in
+            network_creators.into_iter().enumerate()
+        {
+            let all_factories = creator
+                .create(NetworkMaterializerParams {
+                    dataflow_id,
+                    topology: topology.clone(),
+                    local_node_id: "node-a".into(),
+                    transport: None,
+                    checked: Some(CheckedMaterializerParams {
+                        session: Arc::clone(&session),
+                        tasks: tasks.clone(),
+                        receivers: &mut receivers,
+                    }),
+                    receivers: HashMap::new(),
+                    capacity: edge_capacity,
+                    num_workers: total_workers,
+                    edge_index: edge_order,
+                    wake_handles: wakes.clone(),
+                    runtime_handle: tokio_handle.clone(),
+                    channel_metrics: None,
+                    peer_outboxes: HashMap::new(),
+                    inbound_bridges: None,
+                    worker_completed: worker_completed.clone(),
+                })
+                .unwrap();
+            for (local_idx, factory) in all_factories
+                .into_iter()
+                .skip(local_start)
+                .take(local_end - local_start)
+                .enumerate()
+            {
+                let pos = dataflows[local_idx]
+                    .channel_factories
+                    .iter()
+                    .position(|(idx, _)| *idx == edge_idx)
+                    .unwrap();
+                dataflows[local_idx].channel_factories[pos].1 = factory;
+            }
+        }
+        for df in &mut dataflows {
+            df.exchange_creators.clear();
+            df.exchange_network_creators.clear();
+        }
+
+        let runtime = RuntimeHandle::new(RuntimeConfig {
+            worker_threads: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut prepared = Vec::new();
+        for (local_idx, mut df) in dataflows.into_iter().enumerate() {
+            let global_idx = local_start + local_idx;
+            let channels = progress_channels.remove(0);
+            prepared.push(
+                runtime
+                    .prepare_worker_deferred(
+                        &mut df,
+                        &plan,
+                        ChannelMode::Async,
+                        WorkerContext::new(global_idx, total_workers).unwrap(),
+                        WorkerProgress::Checked {
+                            channels,
+                            tasks: tasks.clone(),
+                        },
+                        Some(wakes[global_idx].clone()),
+                        None,
+                        None,
+                        None,
+                    )
+                    .unwrap(),
+            );
+        }
+
+        // Reserve headroom for the output-EOF watch and 3 cluster supervisor
+        // tasks (dispatcher, worker observer, lifecycle) before opening windows.
+        let _supervisor_reserve = budget
+            .try_reserve(4_352 + 3 * 1_536, BudgetClass::Metadata)
+            .unwrap();
+        session.initialize_receive_windows().unwrap();
+
+        // Verify all seven dynamic shares fit a full 44-record Wire frame and
+        // progress traffic simultaneously while leaving 128 KiB for caller state.
+        let required_wire_frame = 13 + GLOBAL_GROUPS * 33 + FRAME_SLOT_BYTES;
+        let required_decoded_batch = GLOBAL_GROUPS * std::mem::size_of::<Wire>() + 128;
+        let required_scratch = GLOBAL_GROUPS * std::mem::size_of::<Wire>();
+        let required_progress_frame = 45 + FRAME_SLOT_BYTES;
+        let required_progress_decoded = 17 * 40;
+
+        let snap = budget.snapshot();
+        assert!(
+            budget.maximum(BudgetClass::Normal) >= required_wire_frame,
+            "normal={} < required={}, snap={snap:?}",
+            budget.maximum(BudgetClass::Normal),
+            required_wire_frame,
+        );
+        assert!(
+            budget.maximum(BudgetClass::Inbound) >= required_wire_frame,
+            "inbound={} < required={}, snap={snap:?}",
+            budget.maximum(BudgetClass::Inbound),
+            required_wire_frame,
+        );
+        assert!(
+            budget.maximum(BudgetClass::Scratch) >= required_scratch,
+            "scratch={} < required={}, snap={snap:?}",
+            budget.maximum(BudgetClass::Scratch),
+            required_scratch,
+        );
+        assert!(
+            budget.maximum(BudgetClass::Decoded) >= required_decoded_batch,
+            "decoded={} < required={}, snap={snap:?}",
+            budget.maximum(BudgetClass::Decoded),
+            required_decoded_batch,
+        );
+        assert!(
+            budget.maximum(BudgetClass::Progress) >= required_progress_frame,
+            "progress={} < required={}, snap={snap:?}",
+            budget.maximum(BudgetClass::Progress),
+            required_progress_frame,
+        );
+        assert!(
+            budget.maximum(BudgetClass::ProgressInbound) >= required_progress_frame,
+            "progress_in={} < required={}, snap={snap:?}",
+            budget.maximum(BudgetClass::ProgressInbound),
+            required_progress_frame,
+        );
+        assert!(
+            budget.maximum(BudgetClass::ProgressDecoded) >= required_progress_decoded,
+            "progress_dec={} < required={}, snap={snap:?}",
+            budget.maximum(BudgetClass::ProgressDecoded),
+            required_progress_decoded,
+        );
+        assert_eq!(TOTAL_GRANT - NATIVE_SLICE, 128 * 1024);
+
+        drop(prepared);
+        drop(_peer_stream);
+        owner.close();
+        let _ = owner
+            .join_until(tokio::time::Instant::now() + Duration::from_secs(2))
+            .await;
     }
 
     #[cfg(feature = "transport")]

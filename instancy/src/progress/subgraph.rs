@@ -44,6 +44,12 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
+#[cfg(feature = "transport")]
+use crate::communication::checked_budget::{BudgetClass, BudgetError, BudgetLease};
+#[cfg(feature = "transport")]
+use crate::communication::checked_tasks::{CheckedFailure, CheckedTasks};
+#[cfg(feature = "transport")]
+use crate::dataflow::channels::wake::WakeHandle;
 use crate::dataflow::graph::DataflowGraph;
 use crate::dataflow::plan::PhysicalPlan;
 use crate::dataflow::probe::{AttachedProbe, ProbeRegistration};
@@ -52,9 +58,15 @@ use crate::order::Product;
 use crate::progress::change_batch::ChangeBatch;
 use crate::progress::frontier::Antichain;
 use crate::progress::operate::{OperatorProgress, PortConnectivity, PortLedger, ProgressReporter};
+#[cfg(feature = "transport")]
+use crate::progress::progress_channel::{
+    CheckedCommitPermit, CheckedCommitSlot, CheckedProgressBroadcast,
+};
 use crate::progress::progress_channel::{
     LaneState, ProgressBatch, ProgressChange, ProgressKind, WorkerProgressChannels,
 };
+#[cfg(feature = "transport")]
+use crate::progress::reachability::CheckedPortSlots;
 use crate::progress::reachability::{Builder as ReachabilityBuilder, Location, Tracker};
 use crate::progress::timestamp::Timestamp;
 
@@ -189,6 +201,10 @@ pub struct SubgraphBuilder<T: Timestamp> {
     initial_capabilities: HashMap<usize, Vec<ChangeBatch<T>>>,
     /// Edges: (source_node, source_port) → (target_node, target_port).
     edges: Vec<(Location, Location)>,
+    /// Per-edge channel capacities and exchange flags recorded for checked
+    /// tracker sizing.
+    #[cfg(feature = "transport")]
+    edge_capacities: HashMap<(Location, Location), (usize, bool)>,
     /// Edges every materialization keeps (a loop's `leave` → node 0).
     fixed_edges: Vec<(Location, Location)>,
     /// Where each produced record is counted: for each source location, the
@@ -224,6 +240,8 @@ impl<T: Timestamp> Clone for SubgraphBuilder<T> {
             connectivity: self.connectivity.clone(),
             initial_capabilities: self.initial_capabilities.clone(),
             edges: self.edges.clone(),
+            #[cfg(feature = "transport")]
+            edge_capacities: self.edge_capacities.clone(),
             fixed_edges: self.fixed_edges.clone(),
             routes: self.routes.clone(),
             progress_buffers: self
@@ -257,6 +275,8 @@ impl<T: Timestamp> SubgraphBuilder<T> {
             connectivity: HashMap::new(),
             initial_capabilities: HashMap::new(),
             edges: Vec::new(),
+            #[cfg(feature = "transport")]
+            edge_capacities: HashMap::new(),
             fixed_edges: Vec::new(),
             routes: None,
             progress_buffers: HashMap::new(),
@@ -392,6 +412,39 @@ impl<T: Timestamp> SubgraphBuilder<T> {
             child.claim_edges(graph, plan, claimed)?;
         }
         Ok(())
+    }
+
+    /// Records materialized channel capacities for checked tracker sizing.
+    #[cfg(feature = "transport")]
+    pub(crate) fn record_checked_edge_capacities(
+        &mut self,
+        graph: &DataflowGraph,
+        factories: &[(usize, crate::dataflow::schedulable::ChannelFactory)],
+    ) {
+        self.edge_capacities.clear();
+        let all_edges: Vec<_> = graph.edges().iter().chain(graph.feedback_edges()).collect();
+        for (edge_idx, factory) in factories {
+            let Some(edge) = all_edges.get(*edge_idx) else {
+                continue;
+            };
+            let source = self.output_location(edge.source.operator_index, edge.source.slot_index);
+            let target = self.input_location(edge.target.operator_index, edge.target.slot_index);
+            if let (Some(source), Some(target)) = (source, target) {
+                let cap = factory.checked_capacity();
+                let is_exchange =
+                    edge.channel_kind == crate::dataflow::graph::ChannelKind::Exchange;
+                self.edge_capacities
+                    .entry((source, target))
+                    .and_modify(|(existing_cap, existing_exch)| {
+                        *existing_cap = (*existing_cap).max(cap);
+                        *existing_exch |= is_exchange;
+                    })
+                    .or_insert((cap, is_exchange));
+            }
+        }
+        for child in &mut self.children {
+            child.record_checked_edge_capacities(graph, factories);
+        }
     }
 
     /// Returns clones of every scope's per-output capability reporters and
@@ -774,6 +827,12 @@ impl<T: Timestamp> SubgraphBuilder<T> {
             completed: false,
             dirty_operators: Vec::new(),
             progress_channels: None,
+            #[cfg(feature = "transport")]
+            checked_progress: None,
+            #[cfg(feature = "transport")]
+            checked_scope: None,
+            #[cfg(feature = "transport")]
+            checked_section_capacity: 0,
             peer_lanes: Vec::new(),
             sealed: false,
             peer_names: Vec::new(),
@@ -781,6 +840,8 @@ impl<T: Timestamp> SubgraphBuilder<T> {
             stopped_quiet: None,
             local_changes: ChangeBatch::new(),
             edges: self.edges,
+            #[cfg(feature = "transport")]
+            edge_capacities: self.edge_capacities,
             routes,
             scope: None,
             derived,
@@ -898,6 +959,12 @@ pub struct ProgressTracker<T: Timestamp> {
     /// workers, and peer workers' changes are absorbed into every scope's
     /// tracker, so every view covers every worker.
     progress_channels: Option<WorkerProgressChannels<T>>,
+    #[cfg(feature = "transport")]
+    checked_progress: Option<CheckedTrackerProgress<T>>,
+    #[cfg(feature = "transport")]
+    checked_scope: Option<CheckedScopeStorage<T>>,
+    #[cfg(feature = "transport")]
+    checked_section_capacity: usize,
     /// Each peer's lane state (by worker index), as of the batches applied.
     peer_lanes: Vec<Option<LaneState>>,
     /// This worker sealed its progress stream (the root tracker only).
@@ -914,6 +981,10 @@ pub struct ProgressTracker<T: Timestamp> {
     local_changes: ChangeBatch<(ProgressKind, usize, usize, T)>,
     /// This scope's progress edges.
     edges: Vec<(Location, Location)>,
+    /// Per-edge capacities and exchange flags consumed once by
+    /// `prepare_checked_scope`.
+    #[cfg(feature = "transport")]
+    edge_capacities: HashMap<(Location, Location), (usize, bool)>,
     /// Where produced records are counted: for each source location, the
     /// target of each of its data edges and the edge's multiplicity
     /// (`hosts(target)` for a broadcast, 1 otherwise).
@@ -939,6 +1010,79 @@ pub struct ProgressTracker<T: Timestamp> {
     /// [`trace`](crate::progress::trace)); the root tracker's.
     #[cfg(any(debug_assertions, feature = "progress-check", feature = "test-utils"))]
     trace: TraceState,
+}
+
+#[cfg(feature = "transport")]
+struct CheckedTrackerProgress<T: Timestamp> {
+    permit: Option<CheckedCommitPermit>,
+    broadcast: CheckedProgressBroadcast<T>,
+    slot: CheckedCommitSlot,
+    sections: usize,
+    executor_backing: Option<BudgetLease>,
+}
+
+#[cfg(feature = "transport")]
+struct CheckedScopeStorage<T: Timestamp> {
+    tasks: CheckedTasks,
+    meet_scratch: Antichain<T>,
+    setup_metadata: Option<BudgetLease>,
+    _metadata: BudgetLease,
+}
+
+#[cfg(feature = "transport")]
+#[derive(Default)]
+pub(crate) struct CheckedSectionLayout {
+    bytes: usize,
+    nested: usize,
+}
+
+#[cfg(feature = "transport")]
+impl CheckedSectionLayout {
+    fn add(&mut self, child: Self) -> Result<(), CheckedFailure> {
+        let overflow = CheckedFailure::Protocol("checked progress section layout overflow");
+        self.bytes = self
+            .bytes
+            .checked_add(child.bytes)
+            .ok_or_else(|| overflow.clone())?;
+        self.nested = self.nested.checked_add(child.nested).ok_or(overflow)?;
+        Ok(())
+    }
+}
+
+#[cfg(feature = "transport")]
+fn checked_progress_error(error: CheckedFailure) -> crate::Error {
+    crate::error::CommunicationError::InvalidSetup(error.to_string()).into()
+}
+
+#[cfg(feature = "transport")]
+fn hashmap_backing_bytes<K, V>(map: &HashMap<K, V>) -> Option<usize> {
+    let cap = map.capacity();
+    if cap == 0 {
+        return Some(0);
+    }
+    // hashbrown allocates power-of-two bucket arrays at <= 7/8 load factor
+    // plus one control byte per bucket and a 16-byte SIMD mirror group.
+    let min_buckets = cap.checked_mul(8)?.div_ceil(7).max(4);
+    let buckets = min_buckets.checked_next_power_of_two()?;
+    let entry = std::mem::size_of::<(K, V)>().checked_add(1)?;
+    buckets.checked_mul(entry)?.checked_add(16)
+}
+
+#[cfg(feature = "transport")]
+fn push_dirty_prepaid(dirty: &mut Vec<usize>, op: usize) -> Result<(), CheckedFailure> {
+    if dirty.contains(&op) {
+        return Ok(());
+    }
+    if dirty.len() == dirty.capacity() {
+        let elem_bytes = std::mem::size_of::<usize>();
+        return Err(BudgetError::TooLarge {
+            requested: (dirty.len() + 1).saturating_mul(elem_bytes),
+            limit: dirty.capacity().saturating_mul(elem_bytes),
+        }
+        .into());
+    }
+    dirty.push(op);
+    Ok(())
 }
 
 /// What the flight recorder needs to number a worker's commits and the
@@ -1173,23 +1317,41 @@ impl<T: Timestamp> ProgressTracker<T> {
 
         // Seed every declared initial capability once per worker that runs
         // its operator.
-        self.seed(&multiplicity);
+        self.seed(&multiplicity)?;
 
-        // Every initial capability is declared: nothing may have been
-        // reported yet. (Release builds account for it as before.)
-        let undeclared = self.collect();
-        debug_assert!(
-            undeclared == 0,
-            "{undeclared} progress change(s) were reported before the tracker was \
-             initialized: an operator created a capability at materialization instead of \
-             declaring it with `add_operator_with_capabilities` (audit H13)"
-        );
+        #[cfg(feature = "transport")]
+        let checked = self.is_checked();
+        #[cfg(not(feature = "transport"))]
+        let checked = false;
+        if checked {
+            #[cfg(feature = "transport")]
+            {
+                self.release_checked_setup_metadata();
+                if self.uncollected() {
+                    return Err(self.fail_checked(CheckedFailure::Protocol(
+                        "checked operator reported progress before tracker initialization",
+                    )));
+                }
+                self.receive_checked_peer_changes()?;
+                self.export_and_propagate_checked()?;
+            }
+        } else {
+            // Every initial capability is declared: nothing may have been
+            // reported yet. (Release builds account for it as before.)
+            let undeclared = self.collect();
+            debug_assert!(
+                undeclared == 0,
+                "{undeclared} progress change(s) were reported before the tracker was \
+                 initialized: an operator created a capability at materialization instead of \
+                 declaring it with `add_operator_with_capabilities` (audit H13)"
+            );
 
-        // Absorb anything a peer that already runs has sent.
-        self.broadcast_local_changes();
-        self.receive_peer_changes()?;
+            // Absorb anything a peer that already runs has sent.
+            self.broadcast_local_changes();
+            self.receive_peer_changes()?;
 
-        self.export_and_propagate();
+            self.export_and_propagate();
+        }
         #[cfg(any(debug_assertions, feature = "progress-check"))]
         self.check_publish(true);
 
@@ -1200,7 +1362,7 @@ impl<T: Timestamp> ProgressTracker<T> {
 
     /// Seeds this scope's (and every nested scope's) initial capabilities;
     /// every nested tracker is initialized with its root.
-    fn seed(&mut self, multiplicity: &dyn Fn(usize) -> usize) {
+    fn seed(&mut self, multiplicity: &dyn Fn(usize) -> usize) -> crate::Result<()> {
         self.initialized = true;
         let initial_caps = std::mem::take(&mut self.initial_capabilities);
         for (index, mut caps) in initial_caps {
@@ -1224,6 +1386,23 @@ impl<T: Timestamp> ProgressTracker<T> {
                             recorder.change(Kind::Seed, &seeded, 0, index as u64);
                         });
                     }
+                    #[cfg(feature = "transport")]
+                    if self.tracker.is_checked() {
+                        let count = diff.checked_mul(copies).ok_or_else(|| {
+                            self.fail_checked(CheckedFailure::Protocol(
+                                "checked initial capability count overflow",
+                            ))
+                        })?;
+                        self.tracker
+                            .update_source_checked(
+                                location.node(),
+                                location_port(&location),
+                                time,
+                                count,
+                            )
+                            .map_err(|error| self.fail_checked(error))?;
+                        continue;
+                    }
                     self.tracker.update_source(
                         location.node(),
                         location_port(&location),
@@ -1234,8 +1413,9 @@ impl<T: Timestamp> ProgressTracker<T> {
             }
         }
         for child in &mut self.children {
-            child.seed(multiplicity);
+            child.seed(multiplicity)?;
         }
+        Ok(())
     }
 
     /// Returns whether this tracker has been initialized.
@@ -1352,6 +1532,29 @@ impl<T: Timestamp> ProgressTracker<T> {
             )));
         }
 
+        #[cfg(feature = "transport")]
+        let checked = self.is_checked();
+        #[cfg(not(feature = "transport"))]
+        let checked = false;
+        if checked {
+            #[cfg(feature = "transport")]
+            {
+                self.propagate_checked()?;
+                self.export_and_propagate_checked()?;
+            }
+        } else {
+            self.propagate_legacy()?;
+            self.export_and_propagate();
+        }
+        #[cfg(any(debug_assertions, feature = "progress-check"))]
+        self.check_publish(false);
+
+        self.completed = self.raw_zero();
+        self.debug_assert_derived_zero();
+        Ok(&self.dirty_operators)
+    }
+
+    fn propagate_legacy(&mut self) -> crate::Result<()> {
         // 1. Commit this worker's changes since the last commit, in every
         //    scope, and apply them to this view (self-application).
         if self.collect() > 0 {
@@ -1362,18 +1565,7 @@ impl<T: Timestamp> ProgressTracker<T> {
         self.broadcast_local_changes();
 
         // 3. Receive and apply peer workers' changes.
-        self.receive_peer_changes()?;
-
-        // 4. Exports bottom-up, then propagation top-down with the import.
-        self.export_and_propagate();
-        #[cfg(any(debug_assertions, feature = "progress-check"))]
-        self.check_publish(false);
-
-        // 5. Exact zero over the worker's scope.
-        self.completed = self.raw_zero();
-        self.debug_assert_derived_zero();
-
-        Ok(&self.dirty_operators)
+        self.receive_peer_changes()
     }
 
     /// Applies every scope's pending changes with the exports bottom-up,
@@ -1431,6 +1623,11 @@ impl<T: Timestamp> ProgressTracker<T> {
         self.progress_channels.is_some()
     }
 
+    #[cfg(feature = "transport")]
+    pub(crate) fn awaiting_checked_seals(&self) -> bool {
+        self.is_checked() && !self.all_sealed()
+    }
+
     /// Returns `true` if there are any outstanding capabilities or pending changes.
     pub fn is_tracking(&self) -> bool {
         self.tracker.tracking_anything() || self.children.iter().any(|c| c.is_tracking())
@@ -1448,8 +1645,1240 @@ impl<T: Timestamp> ProgressTracker<T> {
                 "set_progress_channels must be called before initialize()".into(),
             )));
         }
+        #[cfg(feature = "transport")]
+        if channels
+            .senders
+            .iter()
+            .flatten()
+            .any(|sender| sender.is_checked())
+            || channels
+                .receivers
+                .iter()
+                .flatten()
+                .any(|receiver| receiver.is_checked())
+        {
+            return Err(crate::Error::Dataflow(DataflowError::InvalidConfig(
+                "checked progress requires a producer admission plan".into(),
+            )));
+        }
         self.progress_channels = Some(channels);
         Ok(())
+    }
+
+    #[cfg(feature = "transport")]
+    pub(crate) fn set_checked_progress_channels(
+        &mut self,
+        mut channels: WorkerProgressChannels<T>,
+        tasks: &CheckedTasks,
+        wake: WakeHandle,
+        worker: crate::worker::WorkerContext,
+    ) -> crate::Result<()> {
+        let valid_lanes = channels
+            .senders
+            .iter()
+            .zip(&channels.receivers)
+            .enumerate()
+            .all(|(index, (sender, receiver))| {
+                if index == worker.worker_index() {
+                    sender.is_none() && receiver.is_none()
+                } else {
+                    sender.as_ref().is_some_and(|sender| sender.is_checked())
+                        && receiver
+                            .as_ref()
+                            .is_some_and(|receiver| receiver.is_checked())
+                }
+            });
+        if self.initialized
+            || self.progress_channels.is_some()
+            || channels.senders.len() != worker.num_workers()
+            || channels.receivers.len() != worker.num_workers()
+            || !valid_lanes
+        {
+            return Err(checked_progress_error(CheckedFailure::Protocol(
+                "invalid checked progress channels at materialization",
+            )));
+        }
+        let layout = self
+            .checked_section_layout()
+            .map_err(checked_progress_error)?;
+        let bytes = layout
+            .nested
+            .checked_mul(std::mem::size_of::<(usize, Arc<dyn Any + Send + Sync>)>())
+            .and_then(|bytes| bytes.checked_add(layout.bytes))
+            .ok_or_else(|| {
+                checked_progress_error(CheckedFailure::Protocol(
+                    "checked progress commit storage overflow",
+                ))
+            })?;
+        let slot =
+            CheckedCommitSlot::new::<T>(tasks, wake, bytes).map_err(checked_progress_error)?;
+        let broadcast =
+            CheckedProgressBroadcast::new(tasks.clone(), std::mem::take(&mut channels.senders))
+                .map_err(checked_progress_error)?;
+        let _ = self
+            .prepare_checked_scope(tasks, worker.num_workers(), 0)
+            .map_err(checked_progress_error)?;
+        self.peer_lanes = vec![None; worker.num_workers()];
+        self.progress_channels = Some(channels);
+        self.checked_progress = Some(CheckedTrackerProgress {
+            permit: None,
+            broadcast,
+            slot,
+            sections: layout.nested,
+            executor_backing: None,
+        });
+        Ok(())
+    }
+
+    #[cfg(feature = "transport")]
+    pub(crate) fn attach_checked_executor_backing(
+        &mut self,
+        lease: BudgetLease,
+    ) -> Result<(), CheckedFailure> {
+        let Some(checked) = self.checked_progress.as_mut() else {
+            return Err(CheckedFailure::Protocol(
+                "checked executor backing attached to unchecked tracker",
+            ));
+        };
+        if checked.executor_backing.is_some() {
+            return Err(CheckedFailure::Protocol(
+                "checked executor backing attached twice",
+            ));
+        }
+        checked.executor_backing = Some(lease);
+        Ok(())
+    }
+
+    #[cfg(feature = "transport")]
+    fn fail_checked(&self, error: CheckedFailure) -> crate::Error {
+        if let Some(scope) = &self.checked_scope {
+            scope.tasks.fail(error.clone());
+        }
+        checked_progress_error(error)
+    }
+
+    #[cfg(feature = "transport")]
+    fn subtree_operator_count(&self) -> usize {
+        let mut count = self.operator_indices.len();
+        for op in self.input_ports.keys() {
+            if !self.operators.contains_key(op) {
+                count += 1;
+            }
+        }
+        for child in &self.children {
+            count += child.subtree_operator_count();
+        }
+        count
+    }
+
+    #[cfg(feature = "transport")]
+    fn estimated_export_slots(&self, total_workers: usize) -> Result<usize, CheckedFailure> {
+        let overflow = || CheckedFailure::Protocol("checked scope slot count overflow");
+        let mut max_local = 1usize;
+        for &index in &self.materialized_indices {
+            if let Some(progress) = self.progress_buffers.get(&index) {
+                for reporter in &progress.internal {
+                    if let Some(cap) = reporter.checked_capacity() {
+                        max_local = max_local.max(cap);
+                    }
+                }
+            }
+        }
+        for child in &self.children {
+            max_local = max_local.max(child.estimated_export_slots(total_workers)?);
+        }
+        total_workers.checked_mul(max_local).ok_or_else(overflow)
+    }
+
+    #[cfg(feature = "transport")]
+    fn prepare_checked_scope(
+        &mut self,
+        tasks: &CheckedTasks,
+        total_workers: usize,
+        parent_import_slots: usize,
+    ) -> Result<usize, CheckedFailure> {
+        let overflow = || CheckedFailure::Protocol("checked tracker layout overflow");
+        let shape = self.tracker.shape().to_vec();
+        let total_ports: usize = shape
+            .iter()
+            .try_fold(0usize, |acc, &(i, o)| acc.checked_add(i)?.checked_add(o))
+            .ok_or_else(overflow)?;
+
+        let mut source_ps: Vec<Vec<usize>> = shape.iter().map(|&(_, o)| vec![0; o]).collect();
+        let mut target_ps: Vec<Vec<usize>> = shape.iter().map(|&(i, _)| vec![0; i]).collect();
+
+        if self.scope_id != 0 {
+            let import_slots = parent_import_slots.max(2);
+            for slot in &mut source_ps[0] {
+                *slot = import_slots;
+            }
+        }
+        for child in &self.children {
+            let child_node = child.node();
+            let export_est = child.estimated_export_slots(total_workers)?;
+            for output in 0..child.outputs() {
+                if let Some(slot) = source_ps
+                    .get_mut(child_node)
+                    .and_then(|ports| ports.get_mut(output))
+                {
+                    *slot = export_est;
+                }
+            }
+        }
+        for (&(op, output), location) in &self.output_ports {
+            let cap_slots = self
+                .progress_buffers
+                .get(&op)
+                .and_then(|progress| progress.internal.get(output))
+                .and_then(ProgressReporter::checked_capacity)
+                .unwrap_or(0);
+            let initial_slots = self
+                .initial_capabilities
+                .get(&op)
+                .and_then(|caps| caps.get(output))
+                .map(|batch| batch.unstable_internal_updates().len())
+                .unwrap_or(0);
+            let local_slots = cap_slots.max(initial_slots);
+            let global_slots = total_workers
+                .checked_mul(local_slots)
+                .ok_or_else(overflow)?;
+            let node = location.node();
+            let port = location_port(location);
+            if let Some(slot) = source_ps
+                .get_mut(node)
+                .and_then(|ports| ports.get_mut(port))
+            {
+                *slot = (*slot).max(global_slots);
+            }
+        }
+
+        // Consume and immediately drop the temporary sizing map before any
+        // checked table is allocated. Local pipeline edges hold at most
+        // `edge_cap + 2` batches per worker (retry + channel + input handle),
+        // summed across converging edges targeting each input port. Exchange
+        // target ports additionally add the closed-form post-tracker `Inbound`
+        // receive-credit frame bound below without inflating downstream
+        // local pipeline targets.
+        let edge_capacities = std::mem::take(&mut self.edge_capacities);
+        let mut exchange_targets: Vec<(usize, usize)> = Vec::new();
+        for (src, dst) in &self.edges {
+            if let Location::Target { node: tn, port: tp } = dst {
+                let (cap, is_exchange) = edge_capacities
+                    .get(&(src.clone(), dst.clone()))
+                    .copied()
+                    .unwrap_or((1, false));
+                let per_worker = cap.max(1).checked_add(2).ok_or_else(overflow)?;
+                let edge_slots = total_workers.checked_mul(per_worker).ok_or_else(overflow)?;
+                target_ps[*tn][*tp] = target_ps[*tn][*tp]
+                    .checked_add(edge_slots)
+                    .ok_or_else(overflow)?;
+                if is_exchange {
+                    exchange_targets.push((*tn, *tp));
+                }
+            }
+        }
+        drop(edge_capacities);
+
+        let (mut target_im, mut source_im) =
+            self.compute_checked_implications(&shape, total_ports, &target_ps, &source_ps)?;
+
+        let mut child_export_total = 0usize;
+        // Prepare nested child scopes with the parent's exact import bound.
+        let mut child_bumped = false;
+        for child in &mut self.children {
+            let child_node = child.node();
+            let import_slots = target_im
+                .get(child_node)
+                .and_then(|ports| ports.iter().copied().max())
+                .unwrap_or(2);
+            let child_export = child.prepare_checked_scope(tasks, total_workers, import_slots)?;
+            child_export_total = child_export_total
+                .checked_add(
+                    child
+                        .outputs()
+                        .checked_mul(child_export)
+                        .ok_or_else(overflow)?,
+                )
+                .ok_or_else(overflow)?;
+            for output in 0..child.outputs() {
+                if let Some(slot) = source_ps
+                    .get_mut(child_node)
+                    .and_then(|ports| ports.get_mut(output))
+                {
+                    if child_export > *slot {
+                        *slot = child_export;
+                        child_bumped = true;
+                    }
+                }
+            }
+        }
+        if child_bumped {
+            (target_im, source_im) =
+                self.compute_checked_implications(&shape, total_ports, &target_ps, &source_ps)?;
+        }
+
+        // `pending` is drained after every single commit, peer batch, seed,
+        // child export or import, so it never accumulates across batches.
+        let initial_cap_entries: usize = self
+            .initial_capabilities
+            .values()
+            .flat_map(|caps| caps.iter())
+            .try_fold(0usize, |acc, batch| {
+                acc.checked_add(batch.unstable_internal_updates().len())
+            })
+            .ok_or_else(overflow)?;
+        let import_pending = if self.scope_id == 0 {
+            0
+        } else {
+            self.scope_inputs
+                .checked_mul(parent_import_slots.max(2))
+                .and_then(|n| n.checked_mul(2))
+                .ok_or_else(overflow)?
+        };
+        let pending_cap = self
+            .checked_section_capacity
+            .max(initial_cap_entries)
+            .max(child_export_total)
+            .max(import_pending)
+            .max(total_ports);
+
+        // Compact static topology tables before measuring so neither `Tracker`
+        // nor `ProgressTracker` carries spare `Vec::push` slack into windows.
+        self.tracker.compact_static_for_checked();
+        self.operator_indices.shrink_to_fit();
+        self.materialized_indices.shrink_to_fit();
+        self.derived.shrink_to_fit();
+        self.children.shrink_to_fit();
+        for locations in self.input_ports.values_mut() {
+            locations.shrink_to_fit();
+        }
+        for frontiers in self.op_inputs.values_mut() {
+            frontiers.shrink_to_fit();
+        }
+        for state in self.operator_frontiers.values_mut() {
+            state.output_frontiers.shrink_to_fit();
+        }
+        for targets in self.routes.values_mut() {
+            targets.shrink_to_fit();
+        }
+        let frontier_cap = |im_slots: usize| {
+            if T::IS_TOTAL_ORDER {
+                1
+            } else {
+                im_slots.max(1)
+            }
+        };
+        let dirty_cap = self.subtree_operator_count();
+        let peer_lanes_cap = if self.scope_id == 0 { total_workers } else { 0 };
+        let retained_bytes = self.retained_scope_backing_bytes().ok_or_else(overflow)?;
+        let setup_bytes = self.setup_scope_backing_bytes().ok_or_else(overflow)?;
+        let compute_scope_bytes = |t_im: &[Vec<usize>],
+                                   s_im: &[Vec<usize>]|
+         -> Result<(usize, usize), CheckedFailure> {
+            let mut frontier_elem_slots = 0usize;
+            let mut max_meet_slots = 1usize;
+            for locations in self.input_ports.values() {
+                let mut op_meet = 0usize;
+                for location in locations {
+                    let s = frontier_cap(t_im[location.node()][location_port(location)]);
+                    frontier_elem_slots =
+                        frontier_elem_slots.checked_add(s).ok_or_else(overflow)?;
+                    op_meet = op_meet.checked_add(s).ok_or_else(overflow)?;
+                }
+                if !T::IS_TOTAL_ORDER {
+                    max_meet_slots = max_meet_slots.max(op_meet);
+                }
+            }
+            for &index in &self.operator_indices {
+                let shape = &self.operators[&index];
+                for output in 0..shape.outputs {
+                    let s = frontier_cap(s_im[index][output]);
+                    frontier_elem_slots =
+                        frontier_elem_slots.checked_add(s).ok_or_else(overflow)?;
+                }
+            }
+            let scope_bytes = retained_bytes
+                .checked_add(
+                    frontier_elem_slots
+                        .checked_add(max_meet_slots)
+                        .and_then(|elems| elems.checked_mul(std::mem::size_of::<T>()))
+                        .ok_or_else(overflow)?,
+                )
+                .and_then(|b| b.checked_add(dirty_cap.checked_mul(std::mem::size_of::<usize>())?))
+                .and_then(|b| {
+                    b.checked_add(
+                        peer_lanes_cap.checked_mul(std::mem::size_of::<Option<LaneState>>())?,
+                    )
+                })
+                .and_then(|b| {
+                    b.checked_add(total_ports.checked_mul(std::mem::size_of::<Location>())?)
+                })
+                .and_then(|b| b.checked_add(std::mem::size_of::<CheckedScopeStorage<T>>()))
+                .filter(|&b| b <= isize::MAX as usize)
+                .ok_or_else(overflow)?;
+            Ok((scope_bytes, max_meet_slots))
+        };
+
+        if !exchange_targets.is_empty() {
+            // Bound remote exchange target slots by the exact post-tracker
+            // `Inbound` receive-credit limit: after reserving `base + K*E*R`,
+            // `Inbound_after <= (2/9) * (avail - K*E*R)`, so solving for `R`
+            // gives a strict upper bound on simultaneous remote wire frames.
+            let base_im_slots: usize = target_im
+                .iter()
+                .chain(source_im.iter())
+                .flat_map(|ports| ports.iter())
+                .try_fold(0usize, |acc, &s| acc.checked_add(s))
+                .ok_or_else(overflow)?;
+            let base_max_im = target_im
+                .iter()
+                .chain(source_im.iter())
+                .flat_map(|ports| ports.iter())
+                .copied()
+                .max()
+                .unwrap_or(2);
+            let base_worklist = base_im_slots.checked_mul(2).ok_or_else(overflow)?;
+            let base_export = if self.scope_id == 0 {
+                0
+            } else {
+                base_max_im.checked_mul(2).ok_or_else(overflow)?
+            };
+            let base_port_slots = CheckedPortSlots {
+                target_pointstamps: target_ps.clone(),
+                source_pointstamps: source_ps.clone(),
+                target_implications: target_im.clone(),
+                source_implications: source_im.clone(),
+            };
+            let base_tracker_bytes = self.tracker.checked_backing_bytes(
+                &base_port_slots,
+                pending_cap,
+                base_worklist,
+                base_export,
+            )?;
+            let (base_scope_bytes, _) = compute_scope_bytes(&target_im, &source_im)?;
+            let base_total = base_tracker_bytes
+                .checked_add(base_scope_bytes)
+                .ok_or_else(overflow)?;
+            let avail = tasks
+                .budget()
+                .maximum(BudgetClass::Metadata)
+                .saturating_sub(base_total);
+            let min_remote_frame = crate::communication::checked_budget::FRAME_SLOT_BYTES + 13;
+            let per_slot_bytes = std::mem::size_of::<(T, i64)>()
+                + if T::IS_TOTAL_ORDER {
+                    0
+                } else {
+                    std::mem::size_of::<T>()
+                };
+            let denom = min_remote_frame
+                .checked_mul(9)
+                .and_then(|d| {
+                    d.checked_add(
+                        exchange_targets
+                            .len()
+                            .checked_mul(per_slot_bytes)?
+                            .checked_mul(2)?,
+                    )
+                })
+                .ok_or_else(overflow)?;
+            let remote_inbound_slots = if avail == 0 {
+                0
+            } else {
+                avail
+                    .checked_mul(2)
+                    .map(|n| n / denom)
+                    .and_then(|r| r.checked_add(1))
+                    .ok_or_else(overflow)?
+            };
+            for &(tn, tp) in &exchange_targets {
+                target_ps[tn][tp] = target_ps[tn][tp]
+                    .checked_add(remote_inbound_slots)
+                    .ok_or_else(overflow)?;
+            }
+            if !T::IS_TOTAL_ORDER {
+                (target_im, source_im) =
+                    self.compute_checked_implications(&shape, total_ports, &target_ps, &source_ps)?;
+            }
+        }
+        drop(exchange_targets);
+
+        let total_im_slots: usize = target_im
+            .iter()
+            .chain(source_im.iter())
+            .flat_map(|ports| ports.iter())
+            .try_fold(0usize, |acc, &s| acc.checked_add(s))
+            .ok_or_else(overflow)?;
+        let max_im_slots = target_im
+            .iter()
+            .chain(source_im.iter())
+            .flat_map(|ports| ports.iter())
+            .copied()
+            .max()
+            .unwrap_or(2);
+        let worklist_cap = total_im_slots.checked_mul(2).ok_or_else(overflow)?;
+        let export_slots = if self.scope_id == 0 {
+            0
+        } else {
+            max_im_slots.checked_mul(2).ok_or_else(overflow)?
+        };
+
+        let port_slots = CheckedPortSlots {
+            target_pointstamps: target_ps,
+            source_pointstamps: source_ps,
+            target_implications: target_im,
+            source_implications: source_im,
+        };
+        self.tracker.prepare_checked(
+            tasks.budget(),
+            &port_slots,
+            pending_cap,
+            worklist_cap,
+            export_slots,
+        )?;
+
+        let (scope_bytes, max_meet_slots) = compute_scope_bytes(
+            &port_slots.target_implications,
+            &port_slots.source_implications,
+        )?;
+        let setup_metadata = if setup_bytes > 0 {
+            Some(
+                tasks
+                    .budget()
+                    .try_reserve(setup_bytes, BudgetClass::Metadata)?,
+            )
+        } else {
+            None
+        };
+        let metadata = tasks
+            .budget()
+            .try_reserve(scope_bytes, BudgetClass::Metadata)?;
+
+        for (&op, locations) in &self.input_ports {
+            let frontiers = self
+                .op_inputs
+                .get_mut(&op)
+                .expect("frontiers per counted input");
+            for (input, location) in locations.iter().enumerate() {
+                let s = frontier_cap(
+                    port_slots.target_implications[location.node()][location_port(location)],
+                );
+                frontiers[input] = Antichain::with_capacity(s);
+            }
+        }
+        for &index in &self.operator_indices {
+            let shape = &self.operators[&index];
+            let state = self
+                .operator_frontiers
+                .get_mut(&index)
+                .expect("frontier state exists for tracked operator");
+            for output in 0..shape.outputs {
+                let s = frontier_cap(port_slots.source_implications[index][output]);
+                state.output_frontiers[output] = Antichain::with_capacity(s);
+            }
+        }
+        self.dirty_operators = Vec::with_capacity(dirty_cap);
+        self.checked_scope = Some(CheckedScopeStorage {
+            tasks: tasks.clone(),
+            meet_scratch: Antichain::with_capacity(max_meet_slots),
+            setup_metadata,
+            _metadata: metadata,
+        });
+        Ok(export_slots)
+    }
+
+    #[cfg(feature = "transport")]
+    fn release_checked_setup_metadata(&mut self) {
+        self.connectivity = HashMap::new();
+        self.edges = Vec::new();
+        self.initial_capabilities = HashMap::new();
+        if let Some(scope) = &mut self.checked_scope {
+            scope.setup_metadata = None;
+        }
+        for child in &mut self.children {
+            child.release_checked_setup_metadata();
+        }
+    }
+
+    #[cfg(feature = "transport")]
+    fn compute_checked_implications(
+        &self,
+        shape: &[(usize, usize)],
+        total_ports: usize,
+        target_ps: &[Vec<usize>],
+        source_ps: &[Vec<usize>],
+    ) -> Result<(Vec<Vec<usize>>, Vec<Vec<usize>>), CheckedFailure> {
+        let overflow = || CheckedFailure::Protocol("checked implication layout overflow");
+        let nodes = shape.len();
+        if T::IS_TOTAL_ORDER {
+            // For a total order every antichain frontier has at most one element,
+            // so a port's implications hold at most one element from its own
+            // pointstamps plus one from each converging incoming edge or path
+            // (doubled to cover transient frontier retreats during propagation).
+            let mut target_in: Vec<Vec<usize>> = shape.iter().map(|&(i, _)| vec![0; i]).collect();
+            let mut source_in: Vec<Vec<usize>> = shape.iter().map(|&(_, o)| vec![0; o]).collect();
+            for (_, dst) in &self.edges {
+                if let Location::Target { node, port } = dst {
+                    target_in[*node][*port] = target_in[*node][*port]
+                        .checked_add(1)
+                        .ok_or_else(overflow)?;
+                }
+            }
+            for (&op, conn) in &self.connectivity {
+                if op < nodes {
+                    for (_, output, path) in conn.iter() {
+                        let mult = path.len();
+                        if mult > 0 {
+                            source_in[op][output] = source_in[op][output]
+                                .checked_add(mult)
+                                .ok_or_else(overflow)?;
+                        }
+                    }
+                }
+            }
+            for child in &self.children {
+                let node = child.node();
+                if node < nodes {
+                    for (_, output, path) in child.outer_summary().iter() {
+                        let mult = path.len();
+                        if mult > 0 {
+                            source_in[node][output] = source_in[node][output]
+                                .checked_add(mult)
+                                .ok_or_else(overflow)?;
+                        }
+                    }
+                }
+            }
+            let mut target_im: Vec<Vec<usize>> = Vec::with_capacity(nodes);
+            let mut source_im: Vec<Vec<usize>> = Vec::with_capacity(nodes);
+            for (node, &(inputs, outputs)) in shape.iter().enumerate() {
+                let mut t_ports = Vec::with_capacity(inputs);
+                for port in 0..inputs {
+                    let sources = usize::from(target_ps[node][port] > 0)
+                        .checked_add(target_in[node][port])
+                        .ok_or_else(overflow)?
+                        .max(1);
+                    t_ports.push(sources.checked_mul(2).ok_or_else(overflow)?);
+                }
+                target_im.push(t_ports);
+                let mut s_ports = Vec::with_capacity(outputs);
+                for port in 0..outputs {
+                    let sources = usize::from(source_ps[node][port] > 0)
+                        .checked_add(source_in[node][port])
+                        .ok_or_else(overflow)?
+                        .max(1);
+                    s_ports.push(sources.checked_mul(2).ok_or_else(overflow)?);
+                }
+                source_im.push(s_ports);
+            }
+            return Ok((target_im, source_im));
+        }
+
+        // General partial order (e.g. nested Product): sum all converging inputs
+        // multiplied by each path's incomparable summary multiplicity plus own
+        // pointstamps, bounded deterministically so cyclic summaries converge.
+        let total_ps_slots: usize = target_ps
+            .iter()
+            .chain(source_ps.iter())
+            .flat_map(|ports| ports.iter())
+            .try_fold(0usize, |acc, &s| acc.checked_add(s))
+            .ok_or_else(overflow)?;
+        let mut summary_mult = 1usize;
+        for conn in self.connectivity.values() {
+            for (_, _, path) in conn.iter() {
+                if path.len() > 1 {
+                    summary_mult = summary_mult.checked_mul(path.len()).ok_or_else(overflow)?;
+                }
+            }
+        }
+        for child in &self.children {
+            for (_, _, path) in child.outer_summary().iter() {
+                if path.len() > 1 {
+                    summary_mult = summary_mult.checked_mul(path.len()).ok_or_else(overflow)?;
+                }
+            }
+        }
+        let scope_cap = total_ps_slots
+            .checked_mul(summary_mult)
+            .and_then(|n| n.checked_mul(2))
+            .ok_or_else(overflow)?
+            .max(2);
+        let mut target_im: Vec<Vec<usize>> = target_ps
+            .iter()
+            .map(|ports| ports.iter().map(|&s| s.max(2).min(scope_cap)).collect())
+            .collect();
+        let mut source_im: Vec<Vec<usize>> = source_ps
+            .iter()
+            .map(|ports| ports.iter().map(|&s| s.max(2).min(scope_cap)).collect())
+            .collect();
+        for _ in 0..=total_ports {
+            let mut changed = false;
+            let mut next_target: Vec<Vec<usize>> = target_ps.to_vec();
+            for (src, dst) in &self.edges {
+                if let (
+                    Location::Source { node: sn, port: sp },
+                    Location::Target { node: tn, port: tp },
+                ) = (src, dst)
+                {
+                    next_target[*tn][*tp] = next_target[*tn][*tp]
+                        .saturating_add(source_im[*sn][*sp])
+                        .min(scope_cap);
+                }
+            }
+            for node in 0..nodes {
+                for port in 0..next_target[node].len() {
+                    let candidate = next_target[node][port].max(2);
+                    if candidate > target_im[node][port] {
+                        target_im[node][port] = candidate;
+                        changed = true;
+                    }
+                }
+            }
+
+            let mut next_source: Vec<Vec<usize>> = source_ps.to_vec();
+            for (&op, conn) in &self.connectivity {
+                if op < nodes {
+                    for (input, output, path) in conn.iter() {
+                        let mult = path.len();
+                        if mult > 0 {
+                            next_source[op][output] = next_source[op][output]
+                                .saturating_add(target_im[op][input].saturating_mul(mult))
+                                .min(scope_cap);
+                        }
+                    }
+                }
+            }
+            for child in &self.children {
+                let node = child.node();
+                if node < nodes {
+                    for (input, output, path) in child.outer_summary().iter() {
+                        let mult = path.len();
+                        if mult > 0 {
+                            next_source[node][output] = next_source[node][output]
+                                .saturating_add(target_im[node][input].saturating_mul(mult))
+                                .min(scope_cap);
+                        }
+                    }
+                }
+            }
+            for node in 0..nodes {
+                for port in 0..next_source[node].len() {
+                    let candidate = next_source[node][port].max(2);
+                    if candidate > source_im[node][port] {
+                        source_im[node][port] = candidate;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        Ok((target_im, source_im))
+    }
+
+    /// Setup-only maps/vectors (`connectivity`, `edges`, `initial_capabilities`)
+    /// released immediately after `set_scope` and `seed` in `initialize_for_plan`.
+    #[cfg(feature = "transport")]
+    fn setup_scope_backing_bytes(&self) -> Option<usize> {
+        let mut bytes = hashmap_backing_bytes(&self.connectivity)?
+            .checked_add(hashmap_backing_bytes(&self.initial_capabilities)?)?
+            .checked_add(
+                self.edges
+                    .capacity()
+                    .checked_mul(std::mem::size_of::<(Location, Location)>())?,
+            )?;
+        for conn in self.connectivity.values() {
+            bytes = bytes.checked_add(conn.backing_bytes()?)?;
+        }
+        for caps in self.initial_capabilities.values() {
+            bytes = bytes.checked_add(
+                caps.capacity()
+                    .checked_mul(std::mem::size_of::<ChangeBatch<T>>())?,
+            )?;
+            for batch in caps {
+                bytes = bytes.checked_add(
+                    batch
+                        .capacity()
+                        .checked_mul(std::mem::size_of::<(T, i64)>())?,
+                )?;
+            }
+        }
+        Some(bytes)
+    }
+
+    /// Runtime-retained `ProgressTracker` allocations excluding the inline
+    /// `Tracker<T>` (charged by `Tracker::prepare_checked`) and setup-only maps.
+    #[cfg(feature = "transport")]
+    fn retained_scope_backing_bytes(&self) -> Option<usize> {
+        let mut bytes = std::mem::size_of::<Self>()
+            .saturating_sub(std::mem::size_of::<Tracker<T>>())
+            .checked_add(self.scope_summary.backing_bytes()?)?
+            .checked_add(hashmap_backing_bytes(&self.operators)?)?
+            .checked_add(hashmap_backing_bytes(&self.progress_buffers)?)?
+            .checked_add(hashmap_backing_bytes(&self.operator_frontiers)?)?
+            .checked_add(hashmap_backing_bytes(&self.input_ports)?)?
+            .checked_add(hashmap_backing_bytes(&self.output_ports)?)?
+            .checked_add(hashmap_backing_bytes(&self.op_inputs)?)?
+            .checked_add(hashmap_backing_bytes(&self.routes)?)?
+            .checked_add(
+                self.operator_indices
+                    .capacity()
+                    .checked_mul(std::mem::size_of::<usize>())?,
+            )?
+            .checked_add(
+                self.materialized_indices
+                    .capacity()
+                    .checked_mul(std::mem::size_of::<usize>())?,
+            )?
+            .checked_add(
+                self.derived
+                    .capacity()
+                    .checked_mul(std::mem::size_of::<Location>())?,
+            )?
+            .checked_add(
+                self.children
+                    .capacity()
+                    .checked_mul(std::mem::size_of::<Box<dyn ChildScope<T>>>())?,
+            )?
+            .checked_add(
+                self.peer_names
+                    .capacity()
+                    .checked_mul(std::mem::size_of::<String>())?,
+            )?;
+        for shape in self.operators.values() {
+            bytes = bytes.checked_add(shape.name.capacity())?;
+        }
+        for progress in self.progress_buffers.values() {
+            bytes = bytes
+                .checked_add(
+                    progress
+                        .consumed
+                        .capacity()
+                        .checked_mul(std::mem::size_of::<PortLedger<T>>())?,
+                )?
+                .checked_add(
+                    progress
+                        .produced
+                        .capacity()
+                        .checked_mul(std::mem::size_of::<PortLedger<T>>())?,
+                )?
+                .checked_add(
+                    progress
+                        .internal
+                        .capacity()
+                        .checked_mul(std::mem::size_of::<ProgressReporter<T>>())?,
+                )?;
+        }
+        for state in self.operator_frontiers.values() {
+            bytes = bytes.checked_add(
+                state
+                    .output_frontiers
+                    .capacity()
+                    .checked_mul(std::mem::size_of::<Antichain<T>>())?,
+            )?;
+        }
+        for locations in self.input_ports.values() {
+            bytes = bytes.checked_add(
+                locations
+                    .capacity()
+                    .checked_mul(std::mem::size_of::<Location>())?,
+            )?;
+        }
+        for frontiers in self.op_inputs.values() {
+            bytes = bytes.checked_add(
+                frontiers
+                    .capacity()
+                    .checked_mul(std::mem::size_of::<Antichain<T>>())?,
+            )?;
+        }
+        for targets in self.routes.values() {
+            bytes = bytes.checked_add(
+                targets
+                    .capacity()
+                    .checked_mul(std::mem::size_of::<(Location, i64)>())?,
+            )?;
+        }
+        for name in &self.peer_names {
+            bytes = bytes.checked_add(name.capacity())?;
+        }
+        Some(bytes)
+    }
+
+    #[cfg(feature = "transport")]
+    fn export_and_propagate_checked(&mut self) -> crate::Result<()> {
+        self.apply_and_export_children_checked()
+            .map_err(|error| self.fail_checked(error))?;
+        self.tracker
+            .apply_pending_checked()
+            .map_err(|error| self.fail_checked(error))?;
+        self.propagate_and_import_checked()
+            .map_err(|error| self.fail_checked(error))?;
+        let children = &self.children;
+        let dirty_operators = &mut self.dirty_operators;
+        let mut push_err = None;
+        for child in children {
+            child.visit_dirty(&mut |op| {
+                if push_err.is_none() {
+                    if let Err(error) = push_dirty_prepaid(dirty_operators, op) {
+                        push_err = Some(error);
+                    }
+                }
+            });
+            if let Some(error) = push_err {
+                return Err(self.fail_checked(error));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "transport")]
+    fn apply_and_export_children_checked(&mut self) -> Result<(), CheckedFailure> {
+        for child in &mut self.children {
+            let node = child.node();
+            child.apply_and_export_checked(&mut self.tracker, node)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "transport")]
+    fn propagate_and_import_checked(&mut self) -> Result<(), CheckedFailure> {
+        self.tracker.propagate_worklist_checked()?;
+        self.update_operator_frontiers_checked()?;
+        for child in &mut self.children {
+            let node = child.node();
+            child.import_and_propagate_checked(&self.tracker, node)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "transport")]
+    fn update_operator_frontiers_checked(&mut self) -> Result<(), CheckedFailure> {
+        self.dirty_operators.clear();
+
+        for (&op, locations) in &self.input_ports {
+            let frontiers = self
+                .op_inputs
+                .get_mut(&op)
+                .expect("frontiers per counted input");
+            let mut changed = false;
+            for (input, location) in locations.iter().enumerate() {
+                let slice = self
+                    .tracker
+                    .target_frontier(location.node(), location_port(location));
+                if frontiers[input].replace_sorted_slice_prepaid(slice)? {
+                    changed = true;
+                }
+            }
+            if changed {
+                push_dirty_prepaid(&mut self.dirty_operators, op)?;
+            }
+        }
+
+        for &index in &self.operator_indices {
+            let shape = &self.operators[&index];
+            let state = self
+                .operator_frontiers
+                .get_mut(&index)
+                .expect("frontier state exists for tracked operator");
+            let mut changed = false;
+            for output in 0..shape.outputs {
+                let slice = self.tracker.source_frontier(index, output);
+                if state.output_frontiers[output].replace_sorted_slice_prepaid(slice)? {
+                    changed = true;
+                }
+            }
+            if changed {
+                push_dirty_prepaid(&mut self.dirty_operators, index)?;
+            }
+        }
+        self.dirty_operators.sort_unstable();
+        Ok(())
+    }
+
+    #[cfg(feature = "transport")]
+    pub(crate) fn checked_input_port_count(&self, operator: usize) -> usize {
+        if let Some(frontiers) = self.op_inputs.get(&operator) {
+            return frontiers.len();
+        }
+        self.children
+            .iter()
+            .find_map(|child| {
+                let count = child.checked_input_port_count(operator);
+                (count > 0).then_some(count)
+            })
+            .unwrap_or(0)
+    }
+
+    #[cfg(feature = "transport")]
+    pub(crate) fn checked_input_frontier_slots(
+        &self,
+        operator: usize,
+        input: usize,
+    ) -> Option<usize> {
+        if let Some(frontiers) = self.op_inputs.get(&operator) {
+            return frontiers.get(input).map(Antichain::capacity);
+        }
+        self.children
+            .iter()
+            .find_map(|child| child.checked_input_frontier_slots(operator, input))
+    }
+
+    /// Borrows each input frontier and their meet directly for a dirty
+    /// operator without allocating vectors or boxing antichains.
+    /// `Some(port)` visits a single input port; `None` visits their meet.
+    #[cfg(feature = "transport")]
+    pub(crate) fn visit_checked_input_frontiers(
+        &mut self,
+        operator: usize,
+        visit: &mut dyn FnMut(Option<usize>, &dyn Any),
+    ) -> Result<bool, CheckedFailure> {
+        if let Some(frontiers) = self.op_inputs.get(&operator) {
+            for (port, frontier) in frontiers.iter().enumerate() {
+                visit(Some(port), frontier);
+            }
+            match frontiers.as_slice() {
+                [] => {
+                    let Some(scope) = self.checked_scope.as_mut() else {
+                        return Err(CheckedFailure::Protocol(
+                            "checked frontier visit on unchecked scope",
+                        ));
+                    };
+                    scope.meet_scratch.clear();
+                    scope.meet_scratch.insert_prepaid(T::minimum())?;
+                    visit(None, &scope.meet_scratch);
+                }
+                [one] => visit(None, one),
+                many => {
+                    let Some(scope) = self.checked_scope.as_mut() else {
+                        return Err(CheckedFailure::Protocol(
+                            "checked frontier visit on unchecked scope",
+                        ));
+                    };
+                    scope.meet_scratch.clear();
+                    for frontier in many {
+                        for elem in frontier.elements() {
+                            scope.meet_scratch.insert_prepaid(elem.clone())?;
+                        }
+                    }
+                    visit(None, &scope.meet_scratch);
+                }
+            }
+            return Ok(true);
+        }
+        for child in &mut self.children {
+            if child.visit_checked_input_frontiers(operator, visit)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    #[cfg(feature = "transport")]
+    pub(crate) fn is_checked(&self) -> bool {
+        self.checked_progress.is_some()
+    }
+
+    #[cfg(feature = "transport")]
+    pub(crate) fn admit_checked_sweep(&mut self) -> crate::Result<bool> {
+        let Some(checked) = &mut self.checked_progress else {
+            return Ok(true);
+        };
+        if self.sealed
+            || !checked
+                .broadcast
+                .try_flush()
+                .map_err(checked_progress_error)?
+        {
+            return Ok(false);
+        }
+        if checked.permit.is_none() {
+            checked.permit = checked.slot.try_begin();
+        }
+        Ok(checked.permit.is_some())
+    }
+
+    #[cfg(feature = "transport")]
+    pub(crate) fn can_close_checked_outputs(&mut self) -> crate::Result<bool> {
+        match &mut self.checked_progress {
+            Some(checked) => checked
+                .broadcast
+                .try_flush()
+                .map_err(checked_progress_error),
+            None => Ok(true),
+        }
+    }
+
+    #[cfg(feature = "transport")]
+    fn propagate_checked(&mut self) -> crate::Result<()> {
+        if self.admit_checked_sweep()? {
+            let checked = self.checked_progress.as_mut().expect("checked propagation");
+            let permit = checked.permit.take().expect("admitted checked progress");
+            let mut scopes = Vec::with_capacity(checked.sections);
+            let root = self
+                .collect_checked_section()
+                .map_err(checked_progress_error)?;
+            for child in &mut self.children {
+                child
+                    .take_checked_sections(&mut scopes)
+                    .map_err(checked_progress_error)?;
+            }
+            let batch = ProgressBatch { root, scopes };
+            if !batch.is_empty() {
+                self.apply_peer_batch(&batch)?;
+                self.apply_and_export_children_checked()
+                    .map_err(|error| self.fail_checked(error))?;
+                self.tracker
+                    .apply_pending_checked()
+                    .map_err(|error| self.fail_checked(error))?;
+                self.activity += 1;
+                let checked = self.checked_progress.as_mut().expect("checked propagation");
+                checked
+                    .broadcast
+                    .queue(permit.finish(|| batch))
+                    .map_err(checked_progress_error)?;
+                checked
+                    .broadcast
+                    .try_flush()
+                    .map_err(checked_progress_error)?;
+            }
+        } else if self.sealed && self.uncollected() {
+            return Err(checked_progress_error(CheckedFailure::Protocol(
+                "checked producer changed progress after sealing",
+            )));
+        }
+        // Reading and applying progress cannot depend on our own send credit.
+        self.receive_checked_peer_changes()
+    }
+
+    #[cfg(feature = "transport")]
+    fn checked_section_layout(&mut self) -> Result<CheckedSectionLayout, CheckedFailure> {
+        let overflow = CheckedFailure::Protocol("checked progress layout overflow");
+        let mut changes = 0usize;
+        for &index in &self.materialized_indices {
+            let progress = &self.progress_buffers[&index];
+            changes = changes
+                .checked_add(
+                    progress
+                        .consumed
+                        .iter()
+                        .filter(|ledger| ledger.is_checked())
+                        .count(),
+                )
+                .ok_or_else(|| overflow.clone())?;
+            for (output, ledger) in progress.produced.iter().enumerate() {
+                if ledger.is_checked() {
+                    let routes = self
+                        .output_ports
+                        .get(&(index, output))
+                        .and_then(|location| self.routes.get(location))
+                        .map_or(0, Vec::len);
+                    changes = changes
+                        .checked_add(routes)
+                        .ok_or_else(|| overflow.clone())?;
+                }
+            }
+            for reporter in &progress.internal {
+                changes = changes
+                    .checked_add(reporter.checked_capacity().unwrap_or(0))
+                    .ok_or_else(|| overflow.clone())?;
+            }
+        }
+        self.checked_section_capacity = changes;
+        let bytes = changes
+            .checked_mul(std::mem::size_of::<ProgressChange<T>>())
+            .filter(|&bytes| bytes <= isize::MAX as usize)
+            .ok_or_else(|| overflow.clone())?;
+        let mut layout = CheckedSectionLayout { bytes, nested: 0 };
+        if self.scope_id != 0 && changes > 0 {
+            layout.bytes = layout
+                .bytes
+                .checked_add(
+                    std::mem::size_of::<Vec<ProgressChange<T>>>()
+                        + 2 * std::mem::size_of::<usize>(),
+                )
+                .ok_or(overflow)?;
+            layout.nested = 1;
+        }
+        for child in &mut self.children {
+            layout.add(child.checked_section_layout()?)?;
+        }
+        Ok(layout)
+    }
+
+    #[cfg(feature = "transport")]
+    fn collect_checked_section(&mut self) -> Result<Vec<ProgressChange<T>>, CheckedFailure> {
+        let limit = self.checked_section_capacity;
+        let mut changes = Vec::new();
+        let mut overflow = false;
+        let mut add = |kind, location: &Location, time, diff| {
+            if changes.len() == limit {
+                overflow = true;
+                return;
+            }
+            if changes.capacity() == 0 {
+                changes.reserve_exact(limit);
+            }
+            changes.push(ProgressChange {
+                kind,
+                node: location.node(),
+                port: location_port(location),
+                time,
+                diff,
+            });
+        };
+        for &index in &self.materialized_indices {
+            let progress = &self.progress_buffers[&index];
+            for (port, ledger) in progress.consumed.iter().enumerate() {
+                if let Some((time, count)) = ledger.take_checked()? {
+                    let location = self
+                        .input_ports
+                        .get(&index)
+                        .and_then(|ports| ports.get(port))
+                        .ok_or(CheckedFailure::Protocol(
+                            "checked input ledger is in the wrong scope",
+                        ))?;
+                    add(ProgressKind::Target, location, time, -count);
+                }
+            }
+            for (port, ledger) in progress.produced.iter().enumerate() {
+                if let Some((time, count)) = ledger.take_checked()? {
+                    let location =
+                        self.output_ports
+                            .get(&(index, port))
+                            .ok_or(CheckedFailure::Protocol(
+                                "checked output ledger is in the wrong scope",
+                            ))?;
+                    for (target, multiplicity) in self.routes.get(location).into_iter().flatten() {
+                        let diff = count
+                            .checked_mul(*multiplicity)
+                            .ok_or(CheckedFailure::Protocol("checked output count overflow"))?;
+                        add(ProgressKind::Target, target, time.clone(), diff);
+                    }
+                }
+            }
+            for (port, reporter) in progress.internal.iter().enumerate() {
+                let location = self.output_ports.get(&(index, port));
+                let mut missing_location = false;
+                reporter.drain_checked(|time, diff| {
+                    if let Some(location) = location {
+                        add(ProgressKind::Source, location, time.clone(), diff);
+                    } else {
+                        missing_location = true;
+                    }
+                })?;
+                if missing_location {
+                    return Err(CheckedFailure::Protocol(
+                        "checked capability is in the wrong scope",
+                    ));
+                }
+            }
+        }
+        if overflow {
+            return Err(CheckedFailure::Protocol(
+                "checked commit exceeded its prepaid section",
+            ));
+        }
+        Ok(changes)
     }
 
     // -- commit and exchange --
@@ -1731,8 +3160,15 @@ impl<T: Timestamp> ProgressTracker<T> {
         };
         let mut batches = Vec::new();
         let mut lanes = Vec::new();
+        #[cfg(feature = "transport")]
+        let mut has_checked = false;
         for (worker, receiver) in channels.receivers.iter().enumerate() {
             if let Some(receiver) = receiver {
+                #[cfg(feature = "transport")]
+                if receiver.is_checked() {
+                    has_checked = true;
+                    continue;
+                }
                 let (drained, state) = receiver.drain_with_state()?;
                 traced! {
                     trace_lane(
@@ -1750,22 +3186,83 @@ impl<T: Timestamp> ProgressTracker<T> {
         }
         self.activity += batches.len() as u64;
         for batch in batches {
-            self.apply_changes(&batch.root);
-            for (scope, section) in &batch.scopes {
-                if !self.apply_section(*scope, section.as_ref()) {
-                    return Err(crate::Error::Dataflow(DataflowError::InvalidGraph(
-                        format!(
-                            "a peer sent progress for scope {scope}, which this worker does not have"
-                        ),
-                    )));
-                }
-            }
+            self.apply_peer_batch(&batch)?;
         }
         // A peer's seal counts once the batches before it are applied (here,
         // just above).
         for (worker, state) in lanes {
             if self.peer_lanes.len() <= worker {
                 self.peer_lanes.resize(worker + 1, None);
+            }
+            self.peer_lanes[worker] = Some(state);
+        }
+        #[cfg(feature = "transport")]
+        if has_checked {
+            self.receive_checked_peer_changes()?;
+        }
+        Ok(())
+    }
+
+    fn apply_peer_batch(&mut self, batch: &ProgressBatch<T>) -> crate::Result<()> {
+        self.apply_changes(&batch.root)?;
+        for (scope, section) in &batch.scopes {
+            if !self.apply_section(*scope, section.as_ref())? {
+                return Err(crate::Error::Dataflow(DataflowError::InvalidGraph(
+                    format!(
+                        "a peer sent progress for scope {scope}, which this worker does not have"
+                    ),
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "transport")]
+    fn receive_checked_peer_changes(&mut self) -> crate::Result<()> {
+        let Some(channels) = &self.progress_channels else {
+            return Ok(());
+        };
+        let count = channels.receivers.len();
+        for worker in 0..count {
+            let Some(receiver) = self
+                .progress_channels
+                .as_ref()
+                .and_then(|channels| channels.receivers[worker].as_ref())
+            else {
+                continue;
+            };
+            if !receiver.is_checked() {
+                continue;
+            }
+            let (batch, state) = receiver.take_checked_with_state()?;
+            traced! {
+                let batches = batch.as_ref().map_or(
+                    &[][..],
+                    |delivery| std::slice::from_ref(delivery.batch()),
+                );
+                trace_lane(
+                    &mut self.trace,
+                    self.scope_id,
+                    &self.children,
+                    worker,
+                    batches,
+                    state,
+                );
+            }
+            if let Some(batch) = batch {
+                self.activity += 1;
+                self.apply_peer_batch(batch.batch())?;
+                self.apply_and_export_children_checked()
+                    .map_err(|error| self.fail_checked(error))?;
+                self.tracker
+                    .apply_pending_checked()
+                    .map_err(|error| self.fail_checked(error))?;
+                batch.applied();
+            }
+            if worker >= self.peer_lanes.len() {
+                return Err(self.fail_checked(CheckedFailure::Protocol(
+                    "checked peer lane index out of prepaid bounds",
+                )));
             }
             self.peer_lanes[worker] = Some(state);
         }
@@ -1805,6 +3302,21 @@ impl<T: Timestamp> ProgressTracker<T> {
         self.check_sealed();
     }
 
+    pub(crate) fn try_seal(&mut self) -> crate::Result<bool> {
+        #[cfg(feature = "transport")]
+        if let Some(checked) = &mut self.checked_progress {
+            if !checked
+                .broadcast
+                .try_seal()
+                .map_err(checked_progress_error)?
+            {
+                return Ok(false);
+            }
+        }
+        self.seal();
+        Ok(true)
+    }
+
     /// This worker sealed: no store of its operators, in any scope, may
     /// hold work (V4).
     #[cfg(any(debug_assertions, feature = "progress-check"))]
@@ -1840,7 +3352,7 @@ impl<T: Timestamp> ProgressTracker<T> {
     /// included: no further progress update can arrive, so a non-zero raw
     /// count in its scope is a proven residual.
     pub(crate) fn all_sealed(&self) -> bool {
-        self.sealed && self.peer_lanes_where(|lane| !lane.sealed).is_empty()
+        self.sealed && !self.any_peer_lane(|lane| !lane.sealed)
     }
 
     /// The peers whose progress lane closed without a seal: they stopped
@@ -1852,8 +3364,7 @@ impl<T: Timestamp> ProgressTracker<T> {
     /// Whether no further progress update can arrive from any peer: every
     /// peer's lane is sealed or closed.
     pub(crate) fn peer_lanes_final(&self) -> bool {
-        self.peer_lanes_where(|lane| !lane.sealed && !lane.closed)
-            .is_empty()
+        !self.any_peer_lane(|lane| !lane.sealed && !lane.closed)
     }
 
     /// R48: a stopped peer leaves this worker's drain waiting. Called while
@@ -1876,6 +3387,26 @@ impl<T: Timestamp> ProgressTracker<T> {
     /// R48 no longer holds (see [`stopped_and_quiet`](Self::stopped_and_quiet)).
     pub(crate) fn not_stopped(&mut self) {
         self.stopped_quiet = None;
+    }
+
+    fn any_peer_lane(&self, pred: impl Fn(&LaneState) -> bool) -> bool {
+        let Some(channels) = &self.progress_channels else {
+            return false;
+        };
+        channels
+            .receivers
+            .iter()
+            .enumerate()
+            .filter(|(_, receiver)| receiver.is_some())
+            .any(|(worker, _)| {
+                let state = self
+                    .peer_lanes
+                    .get(worker)
+                    .copied()
+                    .flatten()
+                    .unwrap_or_default();
+                pred(&state)
+            })
     }
 
     /// The peers (worker indices) whose lane state matches `pred`; a peer
@@ -1902,7 +3433,30 @@ impl<T: Timestamp> ProgressTracker<T> {
             .collect()
     }
 
-    fn apply_changes(&mut self, changes: &[ProgressChange<T>]) {
+    fn apply_changes(&mut self, changes: &[ProgressChange<T>]) -> crate::Result<()> {
+        #[cfg(feature = "transport")]
+        if self.tracker.is_checked() {
+            for change in changes {
+                let result = match change.kind {
+                    ProgressKind::Source => self.tracker.update_source_checked(
+                        change.node,
+                        change.port,
+                        change.time.clone(),
+                        change.diff,
+                    ),
+                    ProgressKind::Target => self.tracker.update_target_checked(
+                        change.node,
+                        change.port,
+                        change.time.clone(),
+                        change.diff,
+                    ),
+                };
+                if let Err(error) = result {
+                    return Err(self.fail_checked(error));
+                }
+            }
+            return Ok(());
+        }
         for change in changes {
             match change.kind {
                 ProgressKind::Source => self.tracker.update_source(
@@ -1919,23 +3473,31 @@ impl<T: Timestamp> ProgressTracker<T> {
                 ),
             }
         }
+        Ok(())
     }
 
     /// Applies a peer's section for scope `scope` (this one or a nested
     /// one). Returns whether some scope took it.
-    fn apply_section(&mut self, scope: usize, section: &(dyn Any + Send + Sync)) -> bool {
+    fn apply_section(
+        &mut self,
+        scope: usize,
+        section: &(dyn Any + Send + Sync),
+    ) -> crate::Result<bool> {
         if scope == self.scope_id {
             match section.downcast_ref::<Vec<ProgressChange<T>>>() {
                 Some(changes) => {
-                    self.apply_changes(changes);
-                    true
+                    self.apply_changes(changes)?;
+                    Ok(true)
                 }
-                None => false,
+                None => Ok(false),
             }
         } else {
-            self.children
-                .iter_mut()
-                .any(|child| child.apply_section(scope, section))
+            for child in &mut self.children {
+                if child.apply_section(scope, section)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
         }
     }
 
@@ -2586,6 +4148,12 @@ pub(crate) trait ChildBuilder<TP: Timestamp>: Send + Sync {
         plan: Option<&PhysicalPlan>,
         claimed: &mut [bool],
     ) -> crate::Result<()>;
+    #[cfg(feature = "transport")]
+    fn record_checked_edge_capacities(
+        &mut self,
+        graph: &DataflowGraph,
+        factories: &[(usize, crate::dataflow::schedulable::ChannelFactory)],
+    );
     fn collect_handles(&self, out: &mut Vec<Box<dyn Any + Send + Sync>>);
     #[cfg(any(debug_assertions, feature = "progress-check"))]
     fn attach_check_reporters(&self, ctx: &crate::progress::check::Ctx);
@@ -2604,19 +4172,55 @@ pub(crate) trait ChildScope<TP: Timestamp>: Send {
     /// time: the node's connectivity in the parent.
     fn outer_summary(&self) -> &PortConnectivity<TP::Summary>;
 
-    fn seed(&mut self, multiplicity: &dyn Fn(usize) -> usize);
+    fn seed(&mut self, multiplicity: &dyn Fn(usize) -> usize) -> crate::Result<()>;
     fn collect(&mut self) -> usize;
     fn uncollected(&self) -> bool;
     /// Takes this scope's (and every nested scope's) non-empty section.
     fn take_sections(&mut self, out: &mut Vec<(usize, Arc<dyn Any + Send + Sync>)>);
-    fn apply_section(&mut self, scope: usize, section: &(dyn Any + Send + Sync)) -> bool;
+    #[cfg(feature = "transport")]
+    fn checked_section_layout(&mut self) -> Result<CheckedSectionLayout, CheckedFailure>;
+    #[cfg(feature = "transport")]
+    fn take_checked_sections(
+        &mut self,
+        out: &mut Vec<(usize, Arc<dyn Any + Send + Sync>)>,
+    ) -> Result<(), CheckedFailure>;
+    #[cfg(feature = "transport")]
+    fn subtree_operator_count(&self) -> usize;
+    #[cfg(feature = "transport")]
+    fn estimated_export_slots(&self, total_workers: usize) -> Result<usize, CheckedFailure>;
+    #[cfg(feature = "transport")]
+    fn prepare_checked_scope(
+        &mut self,
+        tasks: &CheckedTasks,
+        total_workers: usize,
+        parent_import_slots: usize,
+    ) -> Result<usize, CheckedFailure>;
+    #[cfg(feature = "transport")]
+    fn release_checked_setup_metadata(&mut self);
+    fn apply_section(
+        &mut self,
+        scope: usize,
+        section: &(dyn Any + Send + Sync),
+    ) -> crate::Result<bool>;
     /// Applies this scope's pending changes (after its nested scopes'
     /// exports) and returns its export, in the parent's time:
     /// `(output, time, diff)`.
     fn apply_and_export(&mut self) -> Vec<(usize, TP, i64)>;
+    #[cfg(feature = "transport")]
+    fn apply_and_export_checked(
+        &mut self,
+        parent: &mut Tracker<TP>,
+        child_node: usize,
+    ) -> Result<(), CheckedFailure>;
     /// Imports the parent's frontiers at the scope's inputs, then
     /// propagates (and so on for every nested scope).
     fn import_and_propagate(&mut self, inputs: &[Antichain<TP>]);
+    #[cfg(feature = "transport")]
+    fn import_and_propagate_checked(
+        &mut self,
+        parent: &Tracker<TP>,
+        child_node: usize,
+    ) -> Result<(), CheckedFailure>;
 
     fn raw_zero(&self) -> bool;
     fn derived_zero(&self) -> bool;
@@ -2624,6 +4228,18 @@ pub(crate) trait ChildScope<TP: Timestamp>: Send {
     fn residual(&self, out: &mut Vec<String>);
     fn is_tracking(&self) -> bool;
     fn dirty_into(&self, out: &mut Vec<usize>);
+    #[cfg(feature = "transport")]
+    fn visit_dirty(&self, visit: &mut dyn FnMut(usize));
+    #[cfg(feature = "transport")]
+    fn checked_input_port_count(&self, operator: usize) -> usize;
+    #[cfg(feature = "transport")]
+    fn checked_input_frontier_slots(&self, operator: usize, input: usize) -> Option<usize>;
+    #[cfg(feature = "transport")]
+    fn visit_checked_input_frontiers(
+        &mut self,
+        operator: usize,
+        visit: &mut dyn FnMut(Option<usize>, &dyn Any),
+    ) -> Result<bool, CheckedFailure>;
     fn input_frontiers_any(&self, operator: usize) -> Option<Vec<Box<dyn Any + Send>>>;
     fn input_meet_any(&self, operator: usize) -> Option<Box<dyn Any + Send>>;
     fn inputs_empty_opt(&self, operator: usize) -> Option<bool>;
@@ -2718,6 +4334,16 @@ impl<TP: Timestamp, TI: Timestamp> ChildBuilder<TP> for LoopBuilder<TP, TI> {
         self.builder.claim_edges(graph, plan, claimed)
     }
 
+    #[cfg(feature = "transport")]
+    fn record_checked_edge_capacities(
+        &mut self,
+        graph: &DataflowGraph,
+        factories: &[(usize, crate::dataflow::schedulable::ChannelFactory)],
+    ) {
+        self.builder
+            .record_checked_edge_capacities(graph, factories);
+    }
+
     fn collect_handles(&self, out: &mut Vec<Box<dyn Any + Send + Sync>>) {
         self.builder.collect_handles(out);
     }
@@ -2748,8 +4374,17 @@ impl<TP: Timestamp, TI: Timestamp> ChildBuilder<TP> for LoopBuilder<TP, TI> {
             tracker,
             outer_summary: outer,
             imported,
+            #[cfg(feature = "transport")]
+            checked_bridge: None,
         }))
     }
+}
+
+#[cfg(feature = "transport")]
+struct CheckedLoopBridge<TP: Timestamp, TI: Timestamp> {
+    import_scratch: Antichain<Product<TP, TI>>,
+    export_scratch: Vec<(TP, i64)>,
+    _metadata: BudgetLease,
 }
 
 /// An `iterate` loop's tracker, in `Product<TP, TI>` time, bridged to its
@@ -2761,6 +4396,8 @@ struct LoopScope<TP: Timestamp, TI: Timestamp> {
     /// The derived pointstamps at each `Source(0, i)`: the parent's frontier
     /// at `Target(S, i)`, at `(t, TI::minimum())`.
     imported: Vec<Antichain<Product<TP, TI>>>,
+    #[cfg(feature = "transport")]
+    checked_bridge: Option<CheckedLoopBridge<TP, TI>>,
 }
 
 impl<TP: Timestamp, TI: Timestamp> ChildScope<TP> for LoopScope<TP, TI> {
@@ -2784,8 +4421,8 @@ impl<TP: Timestamp, TI: Timestamp> ChildScope<TP> for LoopScope<TP, TI> {
         &self.outer_summary
     }
 
-    fn seed(&mut self, multiplicity: &dyn Fn(usize) -> usize) {
-        self.tracker.seed(multiplicity);
+    fn seed(&mut self, multiplicity: &dyn Fn(usize) -> usize) -> crate::Result<()> {
+        self.tracker.seed(multiplicity)
     }
 
     fn collect(&mut self) -> usize {
@@ -2804,7 +4441,91 @@ impl<TP: Timestamp, TI: Timestamp> ChildScope<TP> for LoopScope<TP, TI> {
         self.tracker.take_child_sections(out);
     }
 
-    fn apply_section(&mut self, scope: usize, section: &(dyn Any + Send + Sync)) -> bool {
+    #[cfg(feature = "transport")]
+    fn checked_section_layout(&mut self) -> Result<CheckedSectionLayout, CheckedFailure> {
+        self.tracker.checked_section_layout()
+    }
+
+    #[cfg(feature = "transport")]
+    fn take_checked_sections(
+        &mut self,
+        out: &mut Vec<(usize, Arc<dyn Any + Send + Sync>)>,
+    ) -> Result<(), CheckedFailure> {
+        let changes = self.tracker.collect_checked_section()?;
+        if !changes.is_empty() {
+            if out.len() == out.capacity() {
+                return Err(CheckedFailure::Protocol(
+                    "checked nested section exceeded its prepaid slot",
+                ));
+            }
+            out.push((self.tracker.scope_id, Arc::new(changes)));
+        }
+        for child in &mut self.tracker.children {
+            child.take_checked_sections(out)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "transport")]
+    fn subtree_operator_count(&self) -> usize {
+        self.tracker.subtree_operator_count()
+    }
+
+    #[cfg(feature = "transport")]
+    fn estimated_export_slots(&self, total_workers: usize) -> Result<usize, CheckedFailure> {
+        self.tracker.estimated_export_slots(total_workers)
+    }
+
+    #[cfg(feature = "transport")]
+    fn prepare_checked_scope(
+        &mut self,
+        tasks: &CheckedTasks,
+        total_workers: usize,
+        parent_import_slots: usize,
+    ) -> Result<usize, CheckedFailure> {
+        let overflow = || CheckedFailure::Protocol("checked loop bridge backing overflow");
+        let import_slots = parent_import_slots.max(2);
+        let export_slots =
+            self.tracker
+                .prepare_checked_scope(tasks, total_workers, import_slots)?;
+        let import_elems = self
+            .tracker
+            .scope_inputs
+            .checked_add(1)
+            .and_then(|count| count.checked_mul(import_slots))
+            .ok_or_else(overflow)?;
+        let bridge_bytes = import_elems
+            .checked_mul(std::mem::size_of::<Product<TP, TI>>())
+            .and_then(|b| {
+                b.checked_add(export_slots.checked_mul(std::mem::size_of::<(TP, i64)>())?)
+            })
+            .and_then(|b| b.checked_add(std::mem::size_of::<CheckedLoopBridge<TP, TI>>()))
+            .filter(|&b| b <= isize::MAX as usize)
+            .ok_or_else(overflow)?;
+        let metadata = tasks
+            .budget()
+            .try_reserve(bridge_bytes, BudgetClass::Metadata)?;
+        self.imported = (0..self.tracker.scope_inputs)
+            .map(|_| Antichain::with_capacity(import_slots))
+            .collect();
+        self.checked_bridge = Some(CheckedLoopBridge {
+            import_scratch: Antichain::with_capacity(import_slots),
+            export_scratch: Vec::with_capacity(export_slots),
+            _metadata: metadata,
+        });
+        Ok(export_slots)
+    }
+
+    #[cfg(feature = "transport")]
+    fn release_checked_setup_metadata(&mut self) {
+        self.tracker.release_checked_setup_metadata();
+    }
+
+    fn apply_section(
+        &mut self,
+        scope: usize,
+        section: &(dyn Any + Send + Sync),
+    ) -> crate::Result<bool> {
         self.tracker.apply_section(scope, section)
     }
 
@@ -2820,6 +4541,67 @@ impl<TP: Timestamp, TI: Timestamp> ChildScope<TP> for LoopScope<TP, TI> {
             exports.extend(projected.drain().map(|(time, diff)| (output, time, diff)));
         }
         exports
+    }
+
+    #[cfg(feature = "transport")]
+    fn apply_and_export_checked(
+        &mut self,
+        parent: &mut Tracker<TP>,
+        child_node: usize,
+    ) -> Result<(), CheckedFailure> {
+        self.tracker.apply_and_export_children_checked()?;
+        self.tracker.tracker.apply_pending_checked()?;
+        let outputs = self.outputs();
+        let Some(bridge) = self.checked_bridge.as_mut() else {
+            return Err(CheckedFailure::Protocol(
+                "checked loop export called on unchecked scope",
+            ));
+        };
+        for output in 0..outputs {
+            bridge.export_scratch.clear();
+            if let Some(changes) = self.tracker.tracker.export_changes_checked_mut(output) {
+                for (time, diff) in changes.drain(..) {
+                    if diff == 0 {
+                        continue;
+                    }
+                    let outer = time.outer;
+                    match bridge
+                        .export_scratch
+                        .binary_search_by(|(existing, _)| existing.cmp(&outer))
+                    {
+                        Ok(index) => {
+                            let next = bridge.export_scratch[index].1.checked_add(diff).ok_or(
+                                CheckedFailure::Protocol("checked loop export count overflow"),
+                            )?;
+                            if next == 0 {
+                                bridge.export_scratch.remove(index);
+                            } else {
+                                bridge.export_scratch[index].1 = next;
+                            }
+                        }
+                        Err(index) => {
+                            if bridge.export_scratch.len() == bridge.export_scratch.capacity() {
+                                let entry_bytes = std::mem::size_of::<(TP, i64)>();
+                                return Err(BudgetError::TooLarge {
+                                    requested: (bridge.export_scratch.len() + 1)
+                                        .saturating_mul(entry_bytes),
+                                    limit: bridge
+                                        .export_scratch
+                                        .capacity()
+                                        .saturating_mul(entry_bytes),
+                                }
+                                .into());
+                            }
+                            bridge.export_scratch.insert(index, (outer, diff));
+                        }
+                    }
+                }
+            }
+            for (time, diff) in bridge.export_scratch.drain(..) {
+                parent.update_source_checked(child_node, output, time, diff)?;
+            }
+        }
+        Ok(())
     }
 
     fn import_and_propagate(&mut self, inputs: &[Antichain<TP>]) {
@@ -2850,6 +4632,46 @@ impl<TP: Timestamp, TI: Timestamp> ChildScope<TP> for LoopScope<TP, TI> {
         self.tracker.propagate_and_import();
     }
 
+    #[cfg(feature = "transport")]
+    fn import_and_propagate_checked(
+        &mut self,
+        parent: &Tracker<TP>,
+        child_node: usize,
+    ) -> Result<(), CheckedFailure> {
+        let inputs = self.inputs();
+        let Some(bridge) = self.checked_bridge.as_mut() else {
+            return Err(CheckedFailure::Protocol(
+                "checked loop import called on unchecked scope",
+            ));
+        };
+        for input in 0..inputs {
+            bridge.import_scratch.clear();
+            for time in parent.target_frontier(child_node, input) {
+                bridge
+                    .import_scratch
+                    .insert_prepaid(Product::new(time.clone(), TI::minimum()))?;
+            }
+            for time in self.imported[input].elements() {
+                if !bridge.import_scratch.elements().contains(time) {
+                    self.tracker
+                        .tracker
+                        .update_source_checked(0, input, time.clone(), -1)?;
+                }
+            }
+            for time in bridge.import_scratch.elements() {
+                if !self.imported[input].elements().contains(time) {
+                    self.tracker
+                        .tracker
+                        .update_source_checked(0, input, time.clone(), 1)?;
+                }
+            }
+            std::mem::swap(&mut self.imported[input], &mut bridge.import_scratch);
+        }
+        // The import sits at node 0, which the export ignores.
+        self.tracker.tracker.apply_pending_checked()?;
+        self.tracker.propagate_and_import_checked()
+    }
+
     fn raw_zero(&self) -> bool {
         self.tracker.raw_zero()
     }
@@ -2872,6 +4694,35 @@ impl<TP: Timestamp, TI: Timestamp> ChildScope<TP> for LoopScope<TP, TI> {
 
     fn dirty_into(&self, out: &mut Vec<usize>) {
         self.tracker.dirty_into(out);
+    }
+
+    #[cfg(feature = "transport")]
+    fn visit_dirty(&self, visit: &mut dyn FnMut(usize)) {
+        for &op in &self.tracker.dirty_operators {
+            visit(op);
+        }
+        for child in &self.tracker.children {
+            child.visit_dirty(visit);
+        }
+    }
+
+    #[cfg(feature = "transport")]
+    fn checked_input_port_count(&self, operator: usize) -> usize {
+        self.tracker.checked_input_port_count(operator)
+    }
+
+    #[cfg(feature = "transport")]
+    fn checked_input_frontier_slots(&self, operator: usize, input: usize) -> Option<usize> {
+        self.tracker.checked_input_frontier_slots(operator, input)
+    }
+
+    #[cfg(feature = "transport")]
+    fn visit_checked_input_frontiers(
+        &mut self,
+        operator: usize,
+        visit: &mut dyn FnMut(Option<usize>, &dyn Any),
+    ) -> Result<bool, CheckedFailure> {
+        self.tracker.visit_checked_input_frontiers(operator, visit)
     }
 
     fn input_frontiers_any(&self, operator: usize) -> Option<Vec<Box<dyn Any + Send>>> {
@@ -4036,5 +5887,247 @@ pub(crate) mod tests {
         let error = cycle(0).unwrap_err().to_string();
         assert!(error.contains("identity cycle"), "{error}");
         assert!(cycle(1).is_ok());
+    }
+
+    #[cfg(feature = "transport")]
+    #[test]
+    fn checked_progress_tracker_prepays_and_keeps_metadata_flat_across_propagation() {
+        use crate::communication::checked_budget::CheckedBudget;
+        use crate::communication::checked_tasks::CheckedTaskOwner;
+        use crate::dataflow::channels::wake::WakeHandle;
+        use crate::progress::progress_channel::ProgressSender;
+        use crate::worker::WorkerContext;
+        use std::num::NonZeroUsize;
+
+        let budget = CheckedBudget::new(NonZeroUsize::new(128 * 1024).unwrap(), 4_096).unwrap();
+        let owner = CheckedTaskOwner::new(budget.clone(), 0).unwrap();
+        let tasks = owner.tasks();
+        let before = budget.snapshot().metadata_used;
+        {
+            let wakes = [WakeHandle::new(), WakeHandle::new()];
+            let shared_storage: Arc<dyn Any + Send + Sync> =
+                Arc::new(budget.try_reserve(128, BudgetClass::Metadata).unwrap());
+            let (tx01, rx01) = ProgressSender::checked_local_pair(
+                &tasks,
+                wakes[0].clone(),
+                wakes[1].clone(),
+                Arc::clone(&shared_storage),
+            );
+            let (tx10, rx10) = ProgressSender::checked_local_pair(
+                &tasks,
+                wakes[1].clone(),
+                wakes[0].clone(),
+                shared_storage,
+            );
+            let mut per_worker_channels = vec![
+                WorkerProgressChannels {
+                    senders: vec![None, Some(tx01)],
+                    receivers: vec![None, Some(rx10)],
+                },
+                WorkerProgressChannels {
+                    senders: vec![Some(tx10), None],
+                    receivers: vec![Some(rx01), None],
+                },
+            ];
+            let plan = crate::dataflow::plan::PhysicalPlan::for_hosts(2, &[(1, 2), (2, 2)]);
+            let mut trackers = Vec::new();
+            let mut caps = Vec::new();
+            for worker in 0..2 {
+                let mut builder = SubgraphBuilder::<u64>::new(0, 0);
+                let initial = vec![ChangeBatch::new_from(0u64, 1)];
+                let progress = builder
+                    .add_operator_with_capabilities(
+                        1,
+                        "src",
+                        0,
+                        1,
+                        PortConnectivity::new(0, 1),
+                        initial,
+                    )
+                    .unwrap();
+                let reporter = progress.reporter(0).clone();
+                builder
+                    .add_operator(2, "sink", 1, 0, PortConnectivity::new(1, 0))
+                    .unwrap();
+                builder.add_edge(Location::source(1, 0), Location::target(2, 0));
+                let mut tracker = builder.build();
+                tracker.operator_progress(1).unwrap().internal[0]
+                    .prepare_checked(&tasks, 2)
+                    .unwrap();
+                tracker.operator_progress(1).unwrap().produced[0]
+                    .prepare_checked(&tasks)
+                    .unwrap();
+                tracker.operator_progress(2).unwrap().consumed[0]
+                    .prepare_checked(&tasks)
+                    .unwrap();
+                let cap = Capability::seeded(0u64, reporter);
+                let channels = per_worker_channels.remove(0);
+                tracker
+                    .set_checked_progress_channels(
+                        channels,
+                        &tasks,
+                        wakes[worker].clone(),
+                        WorkerContext::new(worker, 2).unwrap(),
+                    )
+                    .unwrap();
+                tracker.initialize_for_plan(&plan, None, worker).unwrap();
+                trackers.push(tracker);
+                caps.push(Some(cap));
+            }
+            let paid = budget.snapshot().metadata_used;
+            assert!(paid > before);
+
+            caps[0].as_mut().unwrap().downgrade(&5).unwrap();
+            for _ in 0..3 {
+                for tracker in &mut trackers {
+                    tracker.propagate().unwrap();
+                }
+            }
+            assert_eq!(budget.snapshot().metadata_used, paid);
+            assert!(trackers[1].input_frontier(2, 0).less_equal(&0));
+
+            caps[1].as_mut().unwrap().downgrade(&5).unwrap();
+            for _ in 0..3 {
+                for tracker in &mut trackers {
+                    tracker.propagate().unwrap();
+                }
+            }
+            assert_eq!(budget.snapshot().metadata_used, paid);
+            assert!(!trackers[0].input_frontier(2, 0).less_equal(&4));
+            assert!(trackers[0].input_frontier(2, 0).less_equal(&5));
+
+            caps[0].take();
+            caps[1].take();
+            for _ in 0..3 {
+                for tracker in &mut trackers {
+                    tracker.propagate().unwrap();
+                }
+            }
+            assert_eq!(budget.snapshot().metadata_used, paid);
+            assert!(trackers[0].is_completed());
+            assert!(trackers[1].is_completed());
+            assert!(trackers[0].try_seal().unwrap());
+            assert!(trackers[1].try_seal().unwrap());
+            for tracker in &mut trackers {
+                tracker.propagate().unwrap();
+            }
+            assert!(!trackers[0].awaiting_checked_seals());
+            assert!(!trackers[1].awaiting_checked_seals());
+            assert_eq!(budget.snapshot().metadata_used, paid);
+        }
+        assert_eq!(budget.snapshot().metadata_used, before);
+        assert!(tasks.failure().is_none());
+    }
+
+    #[cfg(feature = "transport")]
+    #[test]
+    fn checked_converging_scope_sums_distinct_input_timestamps_without_overflow() {
+        use crate::communication::checked_budget::CheckedBudget;
+        use crate::communication::checked_tasks::CheckedTaskOwner;
+        use crate::dataflow::channels::wake::WakeHandle;
+        use crate::worker::WorkerContext;
+        use std::num::NonZeroUsize;
+
+        let budget = CheckedBudget::new(NonZeroUsize::new(128 * 1024).unwrap(), 4_096).unwrap();
+        let owner = CheckedTaskOwner::new(budget.clone(), 0).unwrap();
+        let tasks = owner.tasks();
+
+        let mut builder = SubgraphBuilder::<u64>::new(0, 0);
+        let mut reporters = Vec::new();
+        for (op, time) in [(1, 10u64), (2, 20u64), (3, 30u64)] {
+            let p = builder
+                .add_operator_with_capabilities(
+                    op,
+                    format!("src{op}"),
+                    0,
+                    1,
+                    PortConnectivity::new(0, 1),
+                    vec![ChangeBatch::new_from(time, 1)],
+                )
+                .unwrap();
+            reporters.push((time, p.reporter(0).clone()));
+        }
+        let mut merge_conn = PortConnectivity::new(3, 1);
+        merge_conn.path_mut(0, 0).insert(0);
+        merge_conn.path_mut(1, 0).insert(0);
+        merge_conn.path_mut(2, 0).insert(0);
+        let merge_p = builder
+            .add_operator_with_capabilities(
+                4,
+                "merge",
+                3,
+                1,
+                merge_conn,
+                vec![ChangeBatch::new_from(40u64, 1)],
+            )
+            .unwrap();
+        let merge_reporter = merge_p.reporter(0).clone();
+        builder
+            .add_operator(5, "sink", 1, 0, PortConnectivity::new(1, 0))
+            .unwrap();
+        builder.add_edge(Location::source(1, 0), Location::target(4, 0));
+        builder.add_edge(Location::source(2, 0), Location::target(4, 1));
+        builder.add_edge(Location::source(3, 0), Location::target(4, 2));
+        builder.add_edge(Location::source(4, 0), Location::target(5, 0));
+
+        let mut tracker = builder.build();
+        for op in 1..=4 {
+            tracker.operator_progress(op).unwrap().internal[0]
+                .prepare_checked(&tasks, 1)
+                .unwrap();
+            tracker.operator_progress(op).unwrap().produced[0]
+                .prepare_checked(&tasks)
+                .unwrap();
+        }
+        for port in 0..3 {
+            tracker.operator_progress(4).unwrap().consumed[port]
+                .prepare_checked(&tasks)
+                .unwrap();
+        }
+        tracker.operator_progress(5).unwrap().consumed[0]
+            .prepare_checked(&tasks)
+            .unwrap();
+
+        let caps: Vec<_> = reporters
+            .into_iter()
+            .map(|(t, r)| Capability::seeded(t, r))
+            .collect();
+        let merge_cap = Capability::seeded(40u64, merge_reporter);
+        tracker
+            .set_checked_progress_channels(
+                WorkerProgressChannels {
+                    senders: vec![None],
+                    receivers: vec![None],
+                },
+                &tasks,
+                WakeHandle::new(),
+                WorkerContext::single(),
+            )
+            .unwrap();
+        let plan = crate::dataflow::plan::PhysicalPlan::for_hosts(
+            1,
+            &[(1, 1), (2, 1), (3, 1), (4, 1), (5, 1)],
+        );
+        tracker.initialize_for_plan(&plan, None, 0).unwrap();
+        let paid = budget.snapshot().metadata_used;
+
+        // Sink sees the minimum of all 4 distinct upstream timestamps (10, 20, 30, 40).
+        assert_eq!(tracker.input_frontier(5, 0).elements(), &[10]);
+        let mut caps_iter = caps.into_iter();
+        drop(caps_iter.next());
+        tracker.propagate().unwrap();
+        assert_eq!(tracker.input_frontier(5, 0).elements(), &[20]);
+        drop(caps_iter.next());
+        tracker.propagate().unwrap();
+        assert_eq!(tracker.input_frontier(5, 0).elements(), &[30]);
+        drop(caps_iter.next());
+        tracker.propagate().unwrap();
+        assert_eq!(tracker.input_frontier(5, 0).elements(), &[40]);
+        drop(merge_cap);
+        tracker.propagate().unwrap();
+        assert!(tracker.input_frontier(5, 0).is_empty());
+        assert!(tracker.is_completed());
+        assert_eq!(budget.snapshot().metadata_used, paid);
+        assert!(tasks.failure().is_none());
     }
 }

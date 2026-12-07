@@ -17,6 +17,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use crate::dataflow::channels::wake::WakeHandle;
+use crate::dataflow::operators::handles::InputReceipt;
 use crate::dataflow::operators::input::InputEvent;
 use crate::dataflow::operators::output::OutputEvent;
 use crate::dataflow::shell::{CountedInput, CountedOutput, OperatorLogic, OperatorShell};
@@ -572,7 +573,7 @@ pub(crate) struct ChannelSinkLogic<T: Timestamp, D: Send + 'static, E: Send + 's
     make_event: Box<dyn Fn(T, Vec<D>) -> E + Send>,
     /// An event the full channel did not accept yet, with the credit of
     /// its batch.
-    pending_send: Option<(E, (T, i64))>,
+    pending_send: Option<(E, InputReceipt<T>)>,
     /// The receiver is gone; input is consumed and discarded.
     receiver_dropped: bool,
     /// Whether the last call left an event the channel did not accept.
@@ -608,20 +609,26 @@ impl<T: Timestamp, D: Send + 'static, E: Send + 'static> ChannelSinkLogic<T, D, 
     /// Forward an event unless the receiver is gone; the event's credit is
     /// redeemed once the channel accepts it or it is discarded. Returns
     /// `false` (and keeps the event) if the channel is full.
-    fn forward(&mut self, input: &mut CountedInput<T, D>, event: E, credit: (T, i64)) -> bool {
+    fn forward(
+        &mut self,
+        input: &mut CountedInput<T, D>,
+        event: E,
+        credit: InputReceipt<T>,
+    ) -> bool {
         if self.receiver_dropped {
-            input.redeem(credit);
+            drop(event);
+            input.redeem(credit.consumed);
             return true;
         }
         match self.sender.try_send(event) {
             Ok(()) => {
-                input.redeem(credit);
+                input.redeem(credit.consumed);
                 true
             }
             Err(SendError::Full(event)) => {
                 #[cfg(any(debug_assertions, feature = "progress-check"))]
                 if let Some(check) = &self.check_egress {
-                    check.add(&credit.0, credit.1 as usize);
+                    check.add(&credit.consumed.0, credit.consumed.1 as usize);
                 }
                 self.pending_send = Some((event, credit));
                 false
@@ -629,7 +636,7 @@ impl<T: Timestamp, D: Send + 'static, E: Send + 'static> ChannelSinkLogic<T, D, 
             Err(SendError::Disconnected(_)) => {
                 // Explicitly discarded: the output is no longer wanted.
                 self.receiver_dropped = true;
-                input.redeem(credit);
+                input.redeem(credit.consumed);
                 true
             }
         }
@@ -653,7 +660,7 @@ impl<T: Timestamp, D: Send + 'static, E: Send + 'static> OperatorLogic
         if let Some((event, credit)) = self.pending_send.take() {
             #[cfg(any(debug_assertions, feature = "progress-check"))]
             if let Some(check) = &self.check_egress {
-                check.remove(&credit.0, credit.1 as usize);
+                check.remove(&credit.consumed.0, credit.consumed.1 as usize);
             }
             if !self.forward(input, event, credit) {
                 self.blocked = true;
@@ -969,10 +976,17 @@ impl<T: Timestamp, D: Send + 'static> OutputReceiver<T, D> {
 /// a send blocked on capacity at that moment fails instead of enqueueing.
 #[derive(Clone)]
 pub struct AsyncInputSender<T: Timestamp, D: Send + 'static> {
-    sender: tokio::sync::mpsc::Sender<InputEvent<T, D>>,
+    sender: AsyncInputSend<T, D>,
     gate: Option<Arc<InputGate>>,
     // Keep this after sender so the EOF wake cannot precede disconnection.
     wake_on_drop: WakeOnDrop,
+}
+
+#[derive(Clone)]
+enum AsyncInputSend<T: Timestamp, D> {
+    Tokio(tokio::sync::mpsc::Sender<InputEvent<T, D>>),
+    #[cfg(feature = "transport")]
+    Checked(super::checked_port::PortSender<InputEvent<T, D>>),
 }
 
 impl<T: Timestamp, D: Send + 'static> AsyncInputSender<T, D> {
@@ -981,9 +995,18 @@ impl<T: Timestamp, D: Send + 'static> AsyncInputSender<T, D> {
         wake_handle: WakeHandle,
     ) -> Self {
         Self {
-            sender,
+            sender: AsyncInputSend::Tokio(sender),
             gate: None,
             wake_on_drop: WakeOnDrop(Some(wake_handle)),
+        }
+    }
+
+    #[cfg(feature = "transport")]
+    pub(super) fn checked(sender: super::checked_port::PortSender<InputEvent<T, D>>) -> Self {
+        Self {
+            sender: AsyncInputSend::Checked(sender),
+            gate: None,
+            wake_on_drop: WakeOnDrop(None),
         }
     }
 
@@ -995,10 +1018,33 @@ impl<T: Timestamp, D: Send + 'static> AsyncInputSender<T, D> {
 
     async fn enqueue(&self, event: InputEvent<T, D>) -> Result<()> {
         let _admission = Admission::enter(&self.gate, &self.wake_on_drop)?;
-        self.sender
-            .send(event)
-            .await
-            .map_err(|_| crate::error::Error::ChannelClosed)
+        match &self.sender {
+            AsyncInputSend::Tokio(sender) => sender
+                .send(event)
+                .await
+                .map_err(|_| crate::error::Error::ChannelClosed),
+            #[cfg(feature = "transport")]
+            AsyncInputSend::Checked(sender) => {
+                let bytes = match &event {
+                    InputEvent::Data { data, .. } if i64::try_from(data.len()).is_ok() => {
+                        data.capacity().checked_mul(std::mem::size_of::<D>())
+                    }
+                    InputEvent::Data { .. } => None,
+                    InputEvent::Frontier(_) => Some(0),
+                }
+                .and_then(|bytes| {
+                    bytes.checked_add(
+                    crate::dataflow::operators::handles::InputHandle::<T, D>::RECEIVE_SLOT_BYTES
+                )
+                })
+                .ok_or_else(|| {
+                    crate::error::CommunicationError::InvalidSetup(
+                        "checked input batch storage overflow".into(),
+                    )
+                })?;
+                sender.send_input(event, bytes).await
+            }
+        }
     }
 
     /// Send a batch of data at the given timestamp.
@@ -1057,6 +1103,8 @@ impl<T: Timestamp, D: Send + 'static> AsyncInputSender<T, D> {
 enum AsyncOutputRecv<T: Timestamp, D> {
     Typed(tokio::sync::mpsc::Receiver<OutputEvent<T, D>>),
     Projected(tokio::sync::mpsc::Receiver<ErasedOutputEvent<D>>),
+    #[cfg(feature = "transport")]
+    Checked(super::checked_port::PortReceiver<OutputEvent<T, D>>),
 }
 
 /// A handle for receiving output from a dataflow output port asynchronously.
@@ -1105,6 +1153,14 @@ impl<T: Timestamp, D: Send + 'static> AsyncOutputReceiver<T, D> {
         }
     }
 
+    #[cfg(feature = "transport")]
+    pub(super) fn checked(receiver: super::checked_port::PortReceiver<OutputEvent<T, D>>) -> Self {
+        Self {
+            receiver: AsyncOutputRecv::Checked(receiver),
+            wake_handle: None,
+        }
+    }
+
     /// Receive the next output event asynchronously.
     ///
     /// Returns `None` when the dataflow completes and the output channel is
@@ -1114,6 +1170,8 @@ impl<T: Timestamp, D: Send + 'static> AsyncOutputReceiver<T, D> {
         let result = match &mut self.receiver {
             AsyncOutputRecv::Typed(rx) => rx.recv().await,
             AsyncOutputRecv::Projected(rx) => rx.recv().await.map(unerase_event),
+            #[cfg(feature = "transport")]
+            AsyncOutputRecv::Checked(rx) => rx.recv().await.map(|item| item.event),
         };
         if result.is_some() {
             if let Some(wh) = &self.wake_handle {
@@ -1128,6 +1186,8 @@ impl<T: Timestamp, D: Send + 'static> AsyncOutputReceiver<T, D> {
         let result = match &mut self.receiver {
             AsyncOutputRecv::Typed(rx) => rx.try_recv().ok(),
             AsyncOutputRecv::Projected(rx) => rx.try_recv().ok().map(unerase_event),
+            #[cfg(feature = "transport")]
+            AsyncOutputRecv::Checked(rx) => rx.try_recv().ok().map(|item| item.event),
         };
         if result.is_some() {
             if let Some(wh) = &self.wake_handle {

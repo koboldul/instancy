@@ -30,6 +30,10 @@
 //! - `changes`: A [`ChangeBatch`] recording frontier deltas from the last `update_iter()`.
 //!   Callers read these to know what changed (e.g., to seed the propagation worklist).
 
+#[cfg(feature = "transport")]
+use crate::communication::checked_budget::{BudgetClass, BudgetLease, CheckedBudget};
+#[cfg(feature = "transport")]
+use crate::communication::checked_tasks::CheckedFailure;
 use crate::order::PartialOrder;
 use crate::progress::change_batch::ChangeBatch;
 use crate::progress::frontier::Antichain;
@@ -244,10 +248,206 @@ impl<T: Clone + PartialOrder + Ord> From<Antichain<T>> for MutableAntichain<T> {
     }
 }
 
+#[cfg(feature = "transport")]
+pub(super) struct PrepaidAntichain<T> {
+    inner: MutableAntichain<T>,
+    slots: usize,
+    _backing: BudgetLease,
+}
+
+#[cfg(feature = "transport")]
+impl<T: Clone + PartialOrder + Ord> PrepaidAntichain<T> {
+    pub(super) fn backing_bytes(slots: usize) -> Result<usize, CheckedFailure> {
+        // One count per timestamp, the current frontier, and both sides of
+        // a frontier replacement. Each frontier is no wider than the counts.
+        slots
+            .checked_mul(std::mem::size_of::<(T, i64)>())
+            .and_then(|bytes| bytes.checked_mul(3))
+            .and_then(|bytes| bytes.checked_add(slots.checked_mul(std::mem::size_of::<T>())?))
+            .filter(|&bytes| bytes <= isize::MAX as usize)
+            .ok_or(CheckedFailure::Protocol(
+                "checked frontier backing overflow",
+            ))
+    }
+
+    pub(super) fn new(budget: &CheckedBudget, slots: usize) -> Result<Self, CheckedFailure> {
+        let bytes = Self::backing_bytes(slots)?;
+        let backing = budget.try_reserve(bytes, BudgetClass::Metadata)?;
+        Ok(Self {
+            inner: MutableAntichain {
+                updates: ChangeBatch::with_capacity(slots),
+                frontier: Vec::with_capacity(slots),
+                changes: ChangeBatch::with_capacity(2 * slots),
+            },
+            slots,
+            _backing: backing,
+        })
+    }
+
+    pub(super) fn frontier(&self) -> &[T] {
+        self.inner.frontier()
+    }
+
+    /// Applies a sorted, coalesced batch and zeros its deltas on success.
+    /// The returned drain borrows the paid frontier-delta backing.
+    pub(super) fn apply(
+        &mut self,
+        changes: &mut [(T, i64)],
+    ) -> Result<std::vec::Drain<'_, (T, i64)>, CheckedFailure> {
+        self.inner.updates.merge_prepaid(changes, self.slots)?;
+        self.inner.rebuild();
+        Ok(self.inner.changes.drain())
+    }
+}
+
+/// Compact prepaid antichain whose backing is paid by its owning checked
+/// tracker and whose frontier-delta scratch is shared across ports.
+#[cfg(feature = "transport")]
+pub(super) struct CompactPrepaidAntichain<T> {
+    updates: ChangeBatch<T>,
+    frontier: Vec<T>,
+    slots: usize,
+    frontier_slots: usize,
+}
+
+#[cfg(feature = "transport")]
+impl<T: Clone + PartialOrder + Ord> CompactPrepaidAntichain<T> {
+    pub(super) fn backing_bytes(
+        slots: usize,
+        frontier_slots: usize,
+    ) -> Result<usize, CheckedFailure> {
+        slots
+            .checked_mul(std::mem::size_of::<(T, i64)>())
+            .and_then(|bytes| {
+                bytes.checked_add(frontier_slots.checked_mul(std::mem::size_of::<T>())?)
+            })
+            .filter(|&bytes| bytes <= isize::MAX as usize)
+            .ok_or(CheckedFailure::Protocol(
+                "checked frontier backing overflow",
+            ))
+    }
+
+    pub(super) fn with_slots(slots: usize, frontier_slots: usize) -> Self {
+        Self {
+            updates: ChangeBatch::with_capacity(slots),
+            frontier: Vec::with_capacity(frontier_slots),
+            slots,
+            frontier_slots,
+        }
+    }
+
+    #[inline]
+    pub(super) fn frontier(&self) -> &[T] {
+        &self.frontier
+    }
+
+    #[inline]
+    pub(super) fn is_zero(&self) -> bool {
+        self.updates.is_empty_clean()
+    }
+
+    pub(super) fn net_counts(&self) -> Vec<(T, i64)> {
+        self.updates.unstable_internal_updates().to_vec()
+    }
+
+    /// Applies a sorted, coalesced batch and emits frontier deltas into the
+    /// caller's prepaid scratch buffer without reallocating either buffer.
+    pub(super) fn apply_into<'a>(
+        &mut self,
+        changes: &mut [(T, i64)],
+        scratch: &'a mut ChangeBatch<T>,
+    ) -> Result<std::vec::Drain<'a, (T, i64)>, CheckedFailure> {
+        let needed_scratch = self
+            .frontier_slots
+            .checked_mul(2)
+            .ok_or(CheckedFailure::Protocol(
+                "checked frontier scratch overflow",
+            ))?;
+        if !scratch.is_empty_clean() || scratch.capacity() < needed_scratch {
+            return Err(CheckedFailure::Protocol(
+                "checked frontier scratch was not prepaid",
+            ));
+        }
+        self.updates.merge_prepaid(changes, self.slots)?;
+        for time in self.frontier.drain(..) {
+            scratch.update(time, -1);
+        }
+        for (time, count) in self.updates.iter() {
+            if *count > 0 && !self.frontier.iter().any(|f| f.less_equal(time)) {
+                if self.frontier.len() == self.frontier_slots {
+                    scratch.clear();
+                    let elem_bytes = std::mem::size_of::<T>();
+                    return Err(
+                        crate::communication::checked_budget::BudgetError::TooLarge {
+                            requested: (self.frontier.len() + 1).saturating_mul(elem_bytes),
+                            limit: self.frontier_slots.saturating_mul(elem_bytes),
+                        }
+                        .into(),
+                    );
+                }
+                self.frontier.push(time.clone());
+            }
+        }
+        for time in &self.frontier {
+            scratch.update(time.clone(), 1);
+        }
+        Ok(scratch.drain())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::order::Product;
+
+    #[cfg(feature = "transport")]
+    #[test]
+    fn checked_frontier_reuses_a_full_count_table_and_prepays_releases() {
+        let budget = CheckedBudget::new(65_536usize.try_into().unwrap(), 4_096).unwrap();
+        let before = budget.snapshot().metadata_used;
+        let (old, remaining, next) = (
+            Product::new(0u64, 1u64),
+            Product::new(1, 0),
+            Product::new(0, 0),
+        );
+        {
+            let mut live = PrepaidAntichain::new(&budget, 2).unwrap();
+            let paid = budget.snapshot().metadata_used;
+            assert!(paid > before);
+            assert_eq!(
+                live.apply(&mut [(old, 1), (remaining, 1)]).unwrap().len(),
+                2
+            );
+
+            let mut refused = [(next, 1)];
+            assert!(live.apply(&mut refused).is_err());
+            assert_eq!(refused, [(next, 1)]);
+            assert_eq!(live.frontier(), &[old, remaining]);
+
+            let changes: Vec<_> = live.apply(&mut [(next, 1), (old, -1)]).unwrap().collect();
+            assert_eq!(changes, [(next, 1), (old, -1), (remaining, -1)]);
+            assert_eq!(live.frontier(), &[next]);
+
+            let changes: Vec<_> = live.apply(&mut [(next, -1)]).unwrap().collect();
+            assert_eq!(changes, [(next, -1), (remaining, 1)]);
+            assert_eq!(live.frontier(), &[remaining]);
+            assert_eq!(budget.snapshot().metadata_used, paid);
+        }
+        assert_eq!(budget.snapshot().metadata_used, before);
+    }
+
+    #[cfg(feature = "transport")]
+    #[test]
+    fn checked_frontier_refuses_count_overflow_before_mutating_the_batch() {
+        let budget = CheckedBudget::new(65_536usize.try_into().unwrap(), 4_096).unwrap();
+        let mut live = PrepaidAntichain::new(&budget, 2).unwrap();
+        drop(live.apply(&mut [(0u64, i64::MAX)]).unwrap());
+        let mut refused = [(0, 1), (1, 1)];
+        assert!(live.apply(&mut refused).is_err());
+        assert_eq!(refused, [(0, 1), (1, 1)]);
+        drop(live.apply(&mut [(0, -i64::MAX)]).unwrap());
+        assert!(live.frontier().is_empty());
+    }
 
     // timely-dataflow 492787b, progress/frontier.rs::mutable_compaction.
     // Upstream license: instancy/examples/timely/LICENSE.

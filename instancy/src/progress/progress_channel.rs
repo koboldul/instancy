@@ -53,6 +53,15 @@ use crate::dataflow::channels::wake::WakeHandle;
 use crate::error::{DataflowError, LockResultExt};
 use crate::progress::timestamp::Timestamp;
 
+#[cfg(feature = "transport")]
+use super::checked_delivery::{CheckedProgressDelivery, ProgressApplySignal};
+#[cfg(feature = "transport")]
+use super::network_progress::{CheckedNetworkProgress, CheckedProgressCursor};
+#[cfg(feature = "transport")]
+use crate::communication::checked_budget::{BudgetClass, BudgetLease};
+#[cfg(feature = "transport")]
+use crate::communication::checked_tasks::{CheckedFailure, CheckedTasks};
+
 /// Whether a [`ProgressChange`] is a capability change at an operator output
 /// (a *source* pointstamp) or an in-flight message change at an operator input
 /// (a *target* pointstamp).
@@ -149,10 +158,121 @@ impl<T: std::fmt::Debug> std::fmt::Debug for ProgressBatch<T> {
     }
 }
 
+#[cfg(feature = "transport")]
+pub(crate) struct CheckedCommitSlot {
+    backing: Arc<CommitBacking>,
+}
+
+#[cfg(feature = "transport")]
+struct CommitBacking {
+    state: Mutex<CommitSlotState>,
+    wake: WakeHandle,
+    _lease: BudgetLease,
+}
+
+#[cfg(feature = "transport")]
+#[derive(Default)]
+struct CommitSlotState {
+    busy: bool,
+    waiting: bool,
+}
+
+#[cfg(feature = "transport")]
+impl CheckedCommitSlot {
+    /// Reserve one commit before workers run, including the largest root and
+    /// nested backing the admitted producer can build.
+    pub(crate) fn new<T>(
+        tasks: &CheckedTasks,
+        wake: WakeHandle,
+        max_storage_bytes: usize,
+    ) -> Result<Self, CheckedFailure> {
+        let arc_header = 2 * std::mem::size_of::<usize>();
+        let bytes = max_storage_bytes
+            .checked_add(std::mem::size_of::<CommitBacking>() + arc_header)
+            .and_then(|bytes| {
+                bytes.checked_add(
+                    std::mem::size_of::<CheckedProgressCommit<T>>()
+                        + arc_header
+                        + std::mem::align_of::<CheckedProgressCommit<T>>()
+                        - 1,
+                )
+            })
+            .ok_or(CheckedFailure::Protocol("checked commit storage overflow"))?;
+        let lease = tasks.budget().try_reserve(bytes, BudgetClass::Metadata)?;
+        Ok(Self {
+            backing: Arc::new(CommitBacking {
+                state: Mutex::new(CommitSlotState::default()),
+                wake,
+                _lease: lease,
+            }),
+        })
+    }
+
+    pub(crate) fn try_begin(&self) -> Option<CheckedCommitPermit> {
+        let mut state = self.backing.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.busy {
+            state.waiting = true;
+            return None;
+        }
+        state.busy = true;
+        Some(CheckedCommitPermit(Arc::clone(&self.backing)))
+    }
+}
+
+#[cfg(feature = "transport")]
+pub(crate) struct CheckedCommitPermit(Arc<CommitBacking>);
+
+#[cfg(feature = "transport")]
+impl CheckedCommitPermit {
+    pub(crate) fn finish<T>(
+        self,
+        build: impl FnOnce() -> ProgressBatch<T>,
+    ) -> Arc<CheckedProgressCommit<T>> {
+        Arc::new(CheckedProgressCommit {
+            batch: build(),
+            _permit: self,
+        })
+    }
+}
+
+#[cfg(feature = "transport")]
+impl Drop for CheckedCommitPermit {
+    fn drop(&mut self) {
+        let waiting = {
+            let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.busy = false;
+            std::mem::take(&mut state.waiting)
+        };
+        if waiting {
+            self.0.wake.notify();
+        }
+    }
+}
+
+#[cfg(feature = "transport")]
+pub(crate) struct CheckedProgressCommit<T> {
+    pub(crate) batch: ProgressBatch<T>,
+    _permit: CheckedCommitPermit,
+}
+
+#[cfg(feature = "transport")]
+impl<T> CheckedProgressCommit<T> {
+    pub(crate) fn belongs_to(&self, tasks: &CheckedTasks) -> bool {
+        self._permit
+            .0
+            ._lease
+            .belongs_to(tasks.budget(), BudgetClass::Metadata)
+    }
+}
+
 /// Shared buffer between a sender/receiver pair: the lane's queued batches
 /// and how the lane ended.
 pub(crate) struct SharedBuffer<T> {
     pub(crate) queue: VecDeque<ProgressBatch<T>>,
+    #[cfg(feature = "transport")]
+    pub(crate) checked: Option<CheckedMailbox<T>>,
+    #[cfg(feature = "transport")]
+    local: Option<CheckedLocalMailbox<T>>,
     /// The sender sealed its stream after the batches queued before it: it
     /// will send nothing more (design §2.2, seal markers).
     pub(crate) sealed: bool,
@@ -162,13 +282,106 @@ pub(crate) struct SharedBuffer<T> {
     pub(crate) closed: bool,
 }
 
+#[cfg(feature = "transport")]
+pub(crate) struct CheckedMailbox<T> {
+    pub(crate) signal: Arc<ProgressApplySignal>,
+    pub(crate) batch: Option<CheckedProgressDelivery<T>>,
+}
+
+#[cfg(feature = "transport")]
+struct CheckedLocalMailbox<T> {
+    batch: Option<Arc<CheckedProgressCommit<T>>>,
+    applying: bool,
+    receiver_alive: bool,
+    source_wake: WakeHandle,
+    tasks: CheckedTasks,
+    _storage: Arc<dyn std::any::Any + Send + Sync>,
+}
+
+#[cfg(feature = "transport")]
+pub(crate) enum CheckedIncomingProgress<T> {
+    Network(CheckedProgressDelivery<T>),
+    Local(CheckedLocalDelivery<T>),
+}
+
+#[cfg(feature = "transport")]
+impl<T> CheckedIncomingProgress<T> {
+    pub(crate) fn batch(&self) -> &ProgressBatch<T> {
+        match self {
+            Self::Network(message) => &message.batch,
+            Self::Local(message) => {
+                &message
+                    .batch
+                    .as_ref()
+                    .expect("pending local delivery")
+                    .batch
+            }
+        }
+    }
+
+    pub(crate) fn applied(self) {
+        match self {
+            Self::Network(message) => message.applied(),
+            Self::Local(mut message) => {
+                drop(message.batch.take());
+                {
+                    let mut buffer = message.buffer.lock().unwrap_or_else(|e| e.into_inner());
+                    let mailbox = buffer
+                        .local
+                        .as_mut()
+                        .expect("local checked progress mailbox");
+                    mailbox.applying = false;
+                }
+                message.source_wake.notify();
+            }
+        }
+    }
+}
+
+#[cfg(feature = "transport")]
+pub(crate) struct CheckedLocalDelivery<T> {
+    batch: Option<Arc<CheckedProgressCommit<T>>>,
+    buffer: Arc<Mutex<SharedBuffer<T>>>,
+    source_wake: WakeHandle,
+    tasks: CheckedTasks,
+}
+
+#[cfg(feature = "transport")]
+impl<T> Drop for CheckedLocalDelivery<T> {
+    fn drop(&mut self) {
+        if self.batch.is_some() {
+            self.tasks.fail(CheckedFailure::Protocol(
+                "local checked progress was dropped before application",
+            ));
+        }
+    }
+}
+
 impl<T> SharedBuffer<T> {
     /// An empty, open lane.
     pub(crate) fn new() -> Self {
         Self {
             queue: VecDeque::new(),
+            #[cfg(feature = "transport")]
+            checked: None,
+            #[cfg(feature = "transport")]
+            local: None,
             sealed: false,
             closed: false,
+        }
+    }
+
+    #[cfg(feature = "transport")]
+    pub(crate) fn new_checked(
+        tasks: CheckedTasks,
+        storage: Arc<dyn std::any::Any + Send + Sync>,
+    ) -> Self {
+        Self {
+            checked: Some(CheckedMailbox {
+                signal: ProgressApplySignal::new(tasks, storage),
+                batch: None,
+            }),
+            ..Self::new()
         }
     }
 }
@@ -217,6 +430,14 @@ pub(crate) enum SenderInner<T: Timestamp> {
         /// The stream was sealed (so dropping the sender abandons nothing).
         sealed: std::sync::atomic::AtomicBool,
     },
+    #[cfg(feature = "transport")]
+    CheckedNetwork(Box<CheckedNetworkProgress<T>>),
+    #[cfg(feature = "transport")]
+    CheckedLocal {
+        buffer: Arc<Mutex<SharedBuffer<T>>>,
+        target_wake: WakeHandle,
+        tasks: CheckedTasks,
+    },
 }
 
 /// Receives progress updates from a single peer worker.
@@ -229,6 +450,46 @@ pub(crate) enum SenderInner<T: Timestamp> {
 /// for both local and network progress.
 pub struct ProgressReceiver<T: Timestamp> {
     buffer: Arc<Mutex<SharedBuffer<T>>>,
+    #[cfg(feature = "transport")]
+    checked: bool,
+}
+
+#[cfg(feature = "transport")]
+impl<T: Timestamp> Drop for ProgressReceiver<T> {
+    fn drop(&mut self) {
+        if !self.checked {
+            return;
+        }
+        let (pending, signal, sealed) = {
+            let mut buffer = self
+                .buffer
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let sealed = buffer.sealed;
+            if let Some(mailbox) = buffer.local.as_mut() {
+                mailbox.receiver_alive = false;
+                let pending = mailbox.batch.take();
+                let abandoned = !sealed || pending.is_some() || mailbox.applying;
+                let tasks = mailbox.tasks.clone();
+                drop(buffer);
+                if abandoned {
+                    tasks.fail(CheckedFailure::Protocol(
+                        "local checked progress receiver was abandoned",
+                    ));
+                }
+                drop(pending);
+                return;
+            }
+            let Some(mailbox) = buffer.checked.as_mut() else {
+                return;
+            };
+            (mailbox.batch.take(), Arc::clone(&mailbox.signal), sealed)
+        };
+        if !sealed {
+            signal.abandon();
+        }
+        drop(pending);
+    }
 }
 
 /// Per-worker collection of progress exchange channels.
@@ -245,6 +506,101 @@ pub struct WorkerProgressChannels<T: Timestamp> {
     pub receivers: Vec<Option<ProgressReceiver<T>>>,
 }
 
+#[cfg(feature = "transport")]
+pub(crate) struct CheckedProgressBroadcast<T: Timestamp> {
+    pending: Option<Arc<CheckedProgressCommit<T>>>,
+    senders: Vec<Option<ProgressSender<T>>>,
+    cursors: Vec<CheckedProgressCursor>,
+    tasks: CheckedTasks,
+    sealed: bool,
+    _cursors_lease: BudgetLease,
+}
+
+#[cfg(feature = "transport")]
+impl<T: Timestamp> CheckedProgressBroadcast<T> {
+    pub(crate) fn new(
+        tasks: CheckedTasks,
+        senders: Vec<Option<ProgressSender<T>>>,
+    ) -> Result<Self, CheckedFailure> {
+        if senders.iter().flatten().any(|sender| !sender.is_checked()) {
+            return Err(CheckedFailure::Protocol(
+                "checked progress broadcast has a legacy sender",
+            ));
+        }
+        let bytes = senders
+            .len()
+            .checked_mul(std::mem::size_of::<CheckedProgressCursor>())
+            .ok_or(CheckedFailure::Protocol(
+                "checked progress cursor storage overflow",
+            ))?;
+        let cursors_lease = tasks.budget().try_reserve(bytes, BudgetClass::Metadata)?;
+        let cursors = (0..senders.len())
+            .map(|_| CheckedProgressCursor::default())
+            .collect();
+        Ok(Self {
+            pending: None,
+            senders,
+            cursors,
+            tasks,
+            sealed: false,
+            _cursors_lease: cursors_lease,
+        })
+    }
+
+    pub(crate) fn queue(
+        &mut self,
+        commit: Arc<CheckedProgressCommit<T>>,
+    ) -> Result<(), CheckedFailure> {
+        if self.sealed || self.pending.is_some() || !commit.belongs_to(&self.tasks) {
+            return Err(CheckedFailure::Protocol(
+                "checked progress cannot replace a pending or sealed commit",
+            ));
+        }
+        if commit.batch.is_empty() {
+            return Ok(());
+        }
+        self.cursors.fill_with(CheckedProgressCursor::default);
+        self.pending = Some(commit);
+        Ok(())
+    }
+
+    /// Retry every destination; one full lane does not stop another.
+    pub(crate) fn try_flush(&mut self) -> Result<bool, CheckedFailure> {
+        if let Some(error) = self.tasks.failure() {
+            return Err((*error).clone());
+        }
+        let Some(commit) = &self.pending else {
+            return Ok(true);
+        };
+        let mut complete = true;
+        for (sender, cursor) in self.senders.iter().zip(&mut self.cursors) {
+            if let Some(sender) = sender {
+                complete &= sender.try_send_checked(commit, cursor)?;
+            }
+        }
+        if complete {
+            self.pending = None;
+        }
+        Ok(complete)
+    }
+
+    pub(crate) fn try_seal(&mut self) -> Result<bool, CheckedFailure> {
+        if !self.try_flush()? {
+            return Ok(false);
+        }
+        if !self.sealed {
+            for sender in self.senders.iter().flatten() {
+                sender.seal();
+            }
+            if let Some(error) = self.tasks.failure() {
+                return Err((*error).clone());
+            }
+            self.sealed = true;
+        }
+        Ok(true)
+    }
+}
+
 impl<T: Timestamp> ProgressSender<T> {
     /// Create a local in-memory progress sender.
     pub(crate) fn local(buffer: Arc<Mutex<SharedBuffer<T>>>, target_wake: WakeHandle) -> Self {
@@ -254,6 +610,35 @@ impl<T: Timestamp> ProgressSender<T> {
                 target_wake,
             },
         }
+    }
+
+    #[cfg(feature = "transport")]
+    pub(crate) fn checked_local_pair(
+        tasks: &CheckedTasks,
+        source_wake: WakeHandle,
+        target_wake: WakeHandle,
+        storage: Arc<dyn std::any::Any + Send + Sync>,
+    ) -> (Self, ProgressReceiver<T>) {
+        let buffer = Arc::new(Mutex::new(SharedBuffer {
+            local: Some(CheckedLocalMailbox {
+                batch: None,
+                applying: false,
+                receiver_alive: true,
+                source_wake,
+                tasks: tasks.clone(),
+                _storage: storage,
+            }),
+            ..SharedBuffer::new()
+        }));
+        let receiver = ProgressReceiver::new_checked(Arc::clone(&buffer));
+        let sender = Self {
+            inner: SenderInner::CheckedLocal {
+                buffer,
+                target_wake,
+                tasks: tasks.clone(),
+            },
+        };
+        (sender, receiver)
     }
 
     /// Send a batch of progress changes to the peer.
@@ -298,7 +683,86 @@ impl<T: Timestamp> ProgressSender<T> {
             SenderInner::Network { send_fn, .. } => {
                 send_fn(changes);
             }
+            #[cfg(feature = "transport")]
+            SenderInner::CheckedNetwork(route) => route.fail(CheckedFailure::Protocol(
+                "checked progress requires retained commit admission",
+            )),
+            #[cfg(feature = "transport")]
+            SenderInner::CheckedLocal { tasks, .. } => tasks.fail(CheckedFailure::Protocol(
+                "checked progress requires retained commit admission",
+            )),
         }
+    }
+
+    #[cfg(feature = "transport")]
+    pub(crate) fn try_send_checked(
+        &self,
+        commit: &Arc<CheckedProgressCommit<T>>,
+        cursor: &mut CheckedProgressCursor,
+    ) -> Result<bool, CheckedFailure> {
+        match &self.inner {
+            SenderInner::CheckedNetwork(route) => route.try_send(commit, cursor),
+            SenderInner::CheckedLocal {
+                buffer,
+                target_wake,
+                tasks,
+            } => {
+                if let Some(failure) = tasks.failure() {
+                    return Err((*failure).clone());
+                }
+                if matches!(cursor, CheckedProgressCursor::Complete) {
+                    return Ok(true);
+                }
+                if !commit.belongs_to(tasks) {
+                    let error = CheckedFailure::Protocol("checked progress commit is not prepaid");
+                    tasks.fail(error.clone());
+                    return Err(error);
+                }
+                let accepted = tasks.with_admission(|| {
+                    let mut state = buffer.lock().map_err(|_| {
+                        CheckedFailure::Protocol("local checked progress lock poisoned")
+                    })?;
+                    if state.sealed || state.closed {
+                        return Err(CheckedFailure::Protocol(
+                            "local checked progress was sent after its seal",
+                        ));
+                    }
+                    let mailbox = state.local.as_mut().ok_or(CheckedFailure::Protocol(
+                        "missing local checked progress mailbox",
+                    ))?;
+                    if !mailbox.receiver_alive {
+                        return Err(CheckedFailure::Protocol(
+                            "local checked progress receiver stopped",
+                        ));
+                    }
+                    if mailbox.batch.is_some() || mailbox.applying {
+                        return Ok(false);
+                    }
+                    mailbox.batch = Some(Arc::clone(commit));
+                    Ok(true)
+                });
+                match accepted {
+                    Ok(true) => {
+                        *cursor = CheckedProgressCursor::Complete;
+                        target_wake.notify();
+                    }
+                    Ok(false) => {}
+                    Err(ref error) => tasks.fail(error.clone()),
+                }
+                accepted
+            }
+            _ => Err(CheckedFailure::Protocol(
+                "checked progress cannot use a legacy route",
+            )),
+        }
+    }
+
+    #[cfg(feature = "transport")]
+    pub(crate) fn is_checked(&self) -> bool {
+        matches!(
+            &self.inner,
+            SenderInner::CheckedNetwork(_) | SenderInner::CheckedLocal { .. }
+        )
     }
 }
 
@@ -323,6 +787,25 @@ impl<T: Timestamp> ProgressSender<T> {
             } => {
                 sealed.store(true, std::sync::atomic::Ordering::SeqCst);
                 seal_fn();
+            }
+            #[cfg(feature = "transport")]
+            SenderInner::CheckedNetwork(route) => route.seal(),
+            #[cfg(feature = "transport")]
+            SenderInner::CheckedLocal {
+                buffer,
+                target_wake,
+                tasks,
+            } => {
+                let previous = {
+                    let mut state = buffer.lock().unwrap_or_else(|error| error.into_inner());
+                    std::mem::replace(&mut state.sealed, true)
+                };
+                if previous {
+                    tasks.fail(CheckedFailure::Protocol(
+                        "local checked progress was sealed twice",
+                    ));
+                }
+                target_wake.notify();
             }
         }
     }
@@ -353,6 +836,26 @@ impl<T: Timestamp> Drop for ProgressSender<T> {
                     abandon_fn();
                 }
             }
+            #[cfg(feature = "transport")]
+            SenderInner::CheckedNetwork(_) => {}
+            #[cfg(feature = "transport")]
+            SenderInner::CheckedLocal {
+                buffer,
+                target_wake,
+                tasks,
+            } => {
+                let sealed = {
+                    let mut state = buffer.lock().unwrap_or_else(|error| error.into_inner());
+                    state.closed = true;
+                    state.sealed
+                };
+                if !sealed {
+                    tasks.fail(CheckedFailure::Protocol(
+                        "local checked progress producer was abandoned",
+                    ));
+                }
+                target_wake.notify();
+            }
         }
     }
 }
@@ -360,7 +863,53 @@ impl<T: Timestamp> Drop for ProgressSender<T> {
 impl<T: Timestamp> ProgressReceiver<T> {
     /// Create a progress receiver from a shared buffer.
     pub(crate) fn new(buffer: Arc<Mutex<SharedBuffer<T>>>) -> Self {
-        Self { buffer }
+        Self {
+            buffer,
+            #[cfg(feature = "transport")]
+            checked: false,
+        }
+    }
+
+    #[cfg(feature = "transport")]
+    pub(crate) fn new_checked(buffer: Arc<Mutex<SharedBuffer<T>>>) -> Self {
+        Self {
+            buffer,
+            checked: true,
+        }
+    }
+
+    #[cfg(feature = "transport")]
+    pub(crate) fn is_checked(&self) -> bool {
+        self.checked
+    }
+
+    #[cfg(feature = "transport")]
+    pub(crate) fn take_checked_with_state(
+        &self,
+    ) -> crate::Result<(Option<CheckedIncomingProgress<T>>, LaneState)> {
+        let mut buffer = self.buffer.lock().or_poison("checked progress channel")?;
+        let state = LaneState {
+            sealed: buffer.sealed,
+            closed: buffer.closed,
+        };
+        let batch = if let Some(mailbox) = buffer.local.as_mut() {
+            mailbox.batch.take().map(|batch| {
+                mailbox.applying = true;
+                CheckedIncomingProgress::Local(CheckedLocalDelivery {
+                    batch: Some(batch),
+                    buffer: Arc::clone(&self.buffer),
+                    source_wake: mailbox.source_wake.clone(),
+                    tasks: mailbox.tasks.clone(),
+                })
+            })
+        } else if let Some(mailbox) = buffer.checked.as_mut() {
+            mailbox.batch.take().map(CheckedIncomingProgress::Network)
+        } else {
+            return Err(crate::Error::Dataflow(DataflowError::InvalidConfig(
+                "checked progress receiver has no checked mailbox".into(),
+            )));
+        };
+        Ok((batch, state))
     }
 
     /// Drain all queued progress batches from this peer, in FIFO order.
@@ -374,6 +923,12 @@ impl<T: Timestamp> ProgressReceiver<T> {
     /// batches drained with it, because the sender records it after them.
     pub(crate) fn drain_with_state(&self) -> crate::Result<(Vec<ProgressBatch<T>>, LaneState)> {
         let mut buf = self.buffer.lock().or_poison("progress channel")?;
+        #[cfg(feature = "transport")]
+        if self.checked {
+            return Err(crate::Error::Dataflow(DataflowError::InvalidConfig(
+                "checked progress must retain its application guard".into(),
+            )));
+        }
         let batches = buf.queue.drain(..).collect();
         Ok((
             batches,
@@ -388,6 +943,14 @@ impl<T: Timestamp> ProgressReceiver<T> {
     #[cfg(test)]
     pub fn has_pending(&self) -> crate::Result<bool> {
         let buf = self.buffer.lock().or_poison("progress channel")?;
+        #[cfg(feature = "transport")]
+        if let Some(mailbox) = &buf.checked {
+            return Ok(mailbox.batch.is_some());
+        }
+        #[cfg(feature = "transport")]
+        if let Some(mailbox) = &buf.local {
+            return Ok(mailbox.batch.is_some());
+        }
         Ok(!buf.queue.is_empty())
     }
 }
@@ -448,6 +1011,63 @@ pub fn create_progress_channels<T: Timestamp>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "transport")]
+    #[tokio::test]
+    async fn checked_local_slot_and_commit_stay_owned_through_application() {
+        use crate::communication::checked_budget::CheckedBudget;
+        use crate::communication::checked_tasks::CheckedTaskOwner;
+        use std::{num::NonZeroUsize, time::Duration};
+
+        let budget = CheckedBudget::new(NonZeroUsize::new(1 << 20).unwrap(), 8192).unwrap();
+        let owner = CheckedTaskOwner::new(budget.clone(), 0).unwrap();
+        let tasks = owner.tasks();
+        let source_wake = WakeHandle::new();
+        let target_wake = WakeHandle::new();
+        let _ = source_wake.take_notification();
+        let _ = target_wake.take_notification();
+        let storage = budget.try_reserve(1024, BudgetClass::Metadata).unwrap();
+        let (sender, receiver) = ProgressSender::checked_local_pair(
+            &tasks,
+            source_wake.clone(),
+            target_wake.clone(),
+            Arc::new(storage),
+        );
+        let slot = CheckedCommitSlot::new::<u64>(
+            &tasks,
+            source_wake.clone(),
+            std::mem::size_of::<ProgressChange<u64>>(),
+        )
+        .unwrap();
+        let change = ProgressChange::source(0, 0, 7u64, 1);
+        let pending = slot
+            .try_begin()
+            .unwrap()
+            .finish(|| ProgressBatch::flat(vec![change.clone()]));
+        let mut broadcast =
+            CheckedProgressBroadcast::new(tasks.clone(), vec![Some(sender)]).unwrap();
+        broadcast.queue(pending).unwrap();
+        assert!(broadcast.try_flush().unwrap());
+        assert!(target_wake.take_notification());
+
+        let delivery = receiver.take_checked_with_state().unwrap().0.unwrap();
+        assert_eq!(delivery.batch().root, [change]);
+        assert!(slot.try_begin().is_none());
+        assert!(!source_wake.take_notification());
+        delivery.applied();
+        assert!(source_wake.take_notification());
+        assert!(slot.try_begin().is_some());
+
+        assert!(broadcast.try_seal().unwrap());
+        let (batch, state) = receiver.take_checked_with_state().unwrap();
+        assert!(state.sealed && batch.is_none());
+        drop(broadcast);
+        drop(receiver);
+        owner
+            .join_until(tokio::time::Instant::now() + Duration::from_secs(1))
+            .await
+            .unwrap();
+    }
 
     #[test]
     fn send_and_receive_progress() {

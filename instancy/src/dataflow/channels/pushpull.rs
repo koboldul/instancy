@@ -36,6 +36,33 @@ use crate::progress::timestamp::Timestamp;
 
 use super::envelope::Envelope;
 
+/// Native receive storage transferred with an envelope to the operator shell.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct ReceiveLease(
+    #[cfg(feature = "transport")] Option<crate::communication::checked_budget::BudgetLease>,
+);
+
+#[cfg(feature = "transport")]
+impl ReceiveLease {
+    pub(crate) fn new(lease: crate::communication::checked_budget::BudgetLease) -> Self {
+        Self(Some(lease))
+    }
+
+    pub(crate) fn is_accounted(&self) -> bool {
+        self.0.is_some()
+    }
+
+    pub(crate) fn into_budget(self) -> Option<crate::communication::checked_budget::BudgetLease> {
+        self.0
+    }
+}
+
+#[cfg(feature = "transport")]
+#[doc(hidden)]
+pub type AccountedPushResult<T, D, M> =
+    std::result::Result<(), (crate::Error, Envelope<T, D, M>, ReceiveLease)>;
+
 /// Seals [`Push`] and [`Pull`] (see the module docs).
 pub(crate) mod sealed {
     /// Implemented by every channel half in this crate.
@@ -67,6 +94,17 @@ pub trait Push<T: Timestamp, D, M = ()>: sealed::Sealed + Send {
         &mut self,
         envelope: Envelope<T, D, M>,
     ) -> std::result::Result<(), (crate::error::Error, Envelope<T, D, M>)>;
+
+    #[cfg(feature = "transport")]
+    #[doc(hidden)]
+    fn try_push_accounted(
+        &mut self,
+        envelope: Envelope<T, D, M>,
+        storage: ReceiveLease,
+    ) -> AccountedPushResult<T, D, M> {
+        self.try_push(envelope)
+            .map_err(|(error, envelope)| (error, envelope, storage))
+    }
 
     /// Flush all buffered messages, ensuring they are visible to the receiver.
     ///
@@ -141,6 +179,12 @@ pub trait Pull<T: Timestamp, D, M = ()>: sealed::Sealed + Send {
     /// Returns `Some(envelope)` if a message is available.
     /// Returns `None` if no message is currently available (non-blocking).
     fn pull(&mut self) -> Option<Envelope<T, D, M>>;
+
+    #[doc(hidden)]
+    fn pull_accounted(&mut self) -> Option<(Envelope<T, D, M>, ReceiveLease)> {
+        self.pull()
+            .map(|envelope| (envelope, ReceiveLease::default()))
+    }
 
     /// Pull all available envelopes into the provided buffer.
     ///
