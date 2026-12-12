@@ -39,13 +39,16 @@ cargo clippy -p instancy-integration --all-targets -- -D warnings
 cargo fmt -p instancy-integration -- --check
 ```
 
-Tests use Cargo's `CARGO_BIN_EXE_instancy-test-node` path, including custom target
-directories and release profiles; the coordinator never invokes Cargo.
-Node stdout/stderr are written directly to per-run log files, so diagnostic
-output cannot fill a pipe and block a node. Logs are retained under
-`INSTANCY_INTEGRATION_LOG_DIR` (default: `instancy-integration` in the system
-temporary directory). Failure messages identify the log directory. CI uploads
-these logs and progress traces on failure.
+Tests locate the node binary in Cargo's active target directory and build
+profile; the coordinator never invokes Cargo. Node stdout/stderr are
+continuously drained into bounded per-node in-memory buffers. The coordinator
+dumps those buffers to stderr when unwinding after a panic; forced termination
+can prevent the dump.
+
+CI runs the harness once with cargo-nextest, capturing test-step output in
+`integration-tests.log`. On job failure, any produced log and progress traces
+are uploaded as the `cross-process-diagnostics` artifact. A failure before the
+test step may leave neither path to upload.
 
 ## Quick Start
 
