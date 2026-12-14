@@ -97,7 +97,8 @@ builder
         Ok(())
     })
     .map("normalize", |_t, x| x * 2)
-    .output("results");
+    .output("results")
+    .expect("register results output");
 ```
 
 An error returned with `?` (here from `fetch_batch`) fails the dataflow with that error, naming the source. To end the input on a condition you expect, return `Ok(())`: dropping the sender alone does not end it.
@@ -128,7 +129,8 @@ builder
         }
         Ok(())
     })
-    .output("pages_out");
+    .output("pages_out")
+    .expect("register pages output");
 ```
 
 ### Poll a database or HTTP endpoint on a timer
@@ -152,7 +154,8 @@ builder
         }
         Ok(())
     })
-    .output("rows_out");
+    .output("rows_out")
+    .expect("register rows output");
 ```
 
 ### Make async sources cancellation-aware
@@ -180,7 +183,8 @@ builder
             Ok(())
         }
     })
-    .output("events_out");
+    .output("events_out")
+    .expect("register events output");
 ```
 
 ## 6. Performance Tips
