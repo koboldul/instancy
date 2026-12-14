@@ -1,0 +1,711 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="A source-linked visual walkthrough of Instancy: worker setup, the main data path, operators, progress, and shuffling.">
+  <title>How Instancy works</title>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&amp;family=Geist:wght@400;500;600&amp;family=Geist+Mono:wght@400;500;600&amp;display=swap" rel="stylesheet">
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    :root {
+      --paper: #f5f5f5;
+      --paper-2: #ececec;
+      --ink: #2d3142;
+      --muted: #4f5d75;
+      --soft: #5a6580;
+      --rule: rgba(45, 49, 66, 0.12);
+      --accent: #bf4520;
+      --link: #2e5aa8;
+      --sans: 'Geist', system-ui, sans-serif;
+      --serif: 'Instrument Serif', serif;
+      --mono: 'Geist Mono', ui-monospace, monospace;
+    }
+    html { color-scheme: light; }
+    body { margin: 0; background: var(--paper); color: var(--ink); font: 15px/1.65 var(--sans); }
+    main { width: 100%; max-width: 1360px; min-width: 0; margin: 0 auto; padding: 48px 40px; }
+    h1, h2 { font-family: var(--serif); font-size: 28px; font-weight: 400; line-height: 1.15; }
+    h1 { margin: 12px 0 20px; }
+    h2 { margin: 8px 0 16px; }
+    h3 { margin: 0 0 8px; font-size: 16px; font-weight: 600; }
+    p { margin: 0 0 16px; }
+    a { color: var(--link); text-underline-offset: 3px; }
+    a:focus-visible { outline: 2px solid var(--link); outline-offset: 4px; }
+    code { font: 0.88em var(--mono); overflow-wrap: anywhere; }
+    strong { font-weight: 600; }
+    .eyebrow, .meta { font-family: var(--mono); font-size: 10px; color: var(--muted); }
+    .eyebrow { letter-spacing: 0.14em; text-transform: uppercase; margin: 0; }
+    .lede { max-width: 88ch; font-size: 16px; }
+    .meta { margin: 20px 0; }
+    .source { font: 10px/1.6 var(--mono); white-space: normal; }
+    nav { display: flex; flex-wrap: wrap; gap: 12px 28px; padding: 20px 0; border-top: 1px solid var(--rule); border-bottom: 1px solid var(--rule); }
+    nav a { font-size: 13px; font-weight: 500; text-decoration: none; }
+    nav span { font: 10px var(--mono); color: var(--muted); margin-right: 8px; }
+    section { padding-top: 48px; }
+    section + section { margin-top: 40px; border-top: 1px solid var(--rule); }
+    .section-lede { max-width: 94ch; }
+    .diagram-container { width: 100%; max-width: 100%; min-width: 0; overflow-x: auto; }
+    figure { min-width: 0; margin: 24px 0 28px; }
+    svg { display: block; width: 100%; min-width: 1280px; height: auto; }
+    svg text { fill: var(--ink); font-family: var(--sans); }
+    .node-name { font-size: 12px; font-weight: 600; text-anchor: middle; }
+    .sub { fill: var(--muted); font: 9px var(--mono); text-anchor: middle; }
+    .tag { fill: var(--muted); font: 8px var(--mono); letter-spacing: 0.06em; text-anchor: middle; }
+    .group { font-size: 14px; font-weight: 600; }
+    .boundary { fill: var(--soft); font: 8px var(--mono); letter-spacing: 0.12em; }
+    .edge-label { fill: var(--soft); font: 8px var(--mono); letter-spacing: 0.06em; text-anchor: middle; }
+    .callout { fill: var(--muted); font: italic 14px var(--serif); }
+    .legend { fill: var(--muted); font: 9px var(--mono); }
+    .edge { fill: none; stroke: var(--muted); stroke-width: 1.2; }
+    .passive { stroke-dasharray: 5 4; }
+    .remote { stroke: var(--link); }
+    .zone { fill: rgba(45, 49, 66, 0.02); stroke: rgba(45, 49, 66, 0.12); stroke-width: 1; }
+    figcaption { margin-top: 12px; max-width: 110ch; color: var(--muted); font-size: 12px; }
+    .columns { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 40px; }
+    .columns > * { min-width: 0; }
+    ol, ul { margin: 0; padding-left: 22px; }
+    li { padding-left: 4px; margin-bottom: 14px; }
+    li:last-child { margin-bottom: 0; }
+    .note { border-left: 2px solid var(--accent); padding: 4px 0 4px 20px; }
+    .note p:last-child { margin-bottom: 0; }
+    .table-container { width: 100%; overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th { text-align: left; font-weight: 600; }
+    th, td { padding: 12px 16px 12px 0; border-bottom: 1px solid var(--rule); vertical-align: top; }
+    th:first-child, td:first-child { width: 24%; }
+    .formula { font: 14px/1.7 var(--mono); padding: 16px 20px; border: 1px solid var(--rule); border-radius: 6px; background: #ffffff; overflow-x: auto; }
+    footer { border-top: 1px solid var(--rule); margin-top: 48px; padding-top: 20px; color: var(--muted); font-size: 12px; }
+    @media (max-width: 720px) {
+      main { padding: 32px 20px; }
+      .columns { grid-template-columns: minmax(0, 1fr); gap: 28px; }
+      nav { gap: 12px 20px; }
+      section { padding-top: 36px; }
+    }
+    @media print {
+      body { background: #ffffff; }
+      main { max-width: none; padding: 0; }
+      .diagram-container { overflow-x: visible; }
+      svg { min-width: 0; }
+      figure { break-inside: avoid; }
+      section { break-before: page; }
+      nav { display: none; }
+      a { color: inherit; }
+    }
+  </style>
+</head>
+<body>
+<main>
+  <header>
+    <p class="eyebrow">Instancy / implementation walkthrough</p>
+    <h1>How Instancy works</h1>
+    <p class="lede">Instancy lets a Rust application send timestamped records through a graph of computations, spread that work across workers or machines, and determine when no more records can arrive for a time. Keep three things separate: <strong>the graph describes the work; logical workers own instances of that work; pool threads execute those instances.</strong>
+      <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/dataflow/plan.rs#L1-L31">[worker assignment]</a>
+      <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/worker_pool.rs#L428-L466">[pool execution]</a>
+      <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/progress/notificator.rs#L76-L175">[time completion]</a>
+    </p>
+    <p class="meta">Source snapshot: <a href="https://github.com/koboldul/instancy/commit/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054">76eea79</a> / main / 2026-12-11. Four static architecture views, each 1280 x 720. Scroll individual diagrams on narrow screens.</p>
+    <nav aria-label="Walkthrough sections">
+      <a href="#setup"><span>01</span>Worker setup</a>
+      <a href="#main-flow"><span>02</span>Main flow</a>
+      <a href="#operators"><span>03</span>Operators</a>
+      <a href="#shuffling"><span>04</span>Shuffling</a>
+      <a href="#completion"><span>05</span>Completion and limits</a>
+    </nav>
+  </header>
+
+  <section id="setup" aria-labelledby="setup-heading">
+    <p class="eyebrow">01 / construction and worker setup</p>
+    <h2 id="setup-heading">Build the graph once. Materialize work for each worker.</h2>
+    <p class="section-lede"><code>DataflowBuilder</code> and <code>Pipe</code> record operators, channel factories, and progress connectivity. <code>build()</code> validates that graph and infers stages. <code>spawn_multi</code> builds it once, computes a <code>PhysicalPlan</code>, and materializes independent operator instances only on the workers assigned to them.
+      <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/dataflow/dataflow_builder.rs#L1116-L1205">[build]</a>
+      <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/runtime.rs#L1914-L1953">[spawn_multi]</a>
+      <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/dataflow/executor.rs#L799-L853">[per-worker instances]</a>
+    </p>
+    <figure>
+      <div class="diagram-container">
+        <svg viewBox="0 0 1280 720" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="instancy-walkthrough-setup-title instancy-walkthrough-setup-desc">
+          <title id="instancy-walkthrough-setup-title">Worker setup in Instancy</title>
+          <desc id="instancy-walkthrough-setup-desc">A logical graph becomes a physical worker assignment and independent worker executors, which share a custom thread pool while Tokio handles asynchronous I/O.</desc>
+          <defs>
+            <marker id="setup-arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/></marker>
+            <marker id="setup-arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#bf4520"/></marker>
+            <marker id="setup-arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#2e5aa8"/></marker>
+          </defs>
+          <rect width="1280" height="720" fill="#f5f5f5"/>
+          <text x="88" y="56" class="boundary">BUILD AND ASSIGN / NO RECORDS EXECUTED YET</text>
+          <text x="88" y="320" class="boundary">EXECUTE / ONE HOST PROCESS SHOWN</text>
+          <g class="edge" marker-end="url(#setup-arrow)">
+            <line x1="328" y1="144" x2="376" y2="144"/>
+            <line x1="616" y1="144" x2="664" y2="144"/>
+            <line x1="904" y1="144" x2="952" y2="144"/>
+            <path d="M 1072 192 V 264 Q 1072 272 1064 272 H 792 Q 784 272 784 280 V 352"/>
+            <line x1="328" y1="416" x2="376" y2="416"/>
+            <line x1="616" y1="416" x2="664" y2="416"/>
+            <line x1="952" y1="416" x2="904" y2="416" class="passive"/>
+            <path d="M 208 480 V 544 Q 208 552 216 552 H 1064 Q 1072 552 1072 544 V 480" class="passive"/>
+          </g>
+          <g>
+            <rect x="888" y="252" width="80" height="12" rx="2" fill="#f5f5f5"/><text x="928" y="261" class="edge-label">REGISTER</text>
+            <rect x="334" y="396" width="36" height="12" rx="2" fill="#f5f5f5"/><text x="352" y="405" class="edge-label">OWNS</text>
+            <rect x="622" y="396" width="36" height="12" rx="2" fill="#f5f5f5"/><text x="640" y="405" class="edge-label">POLL</text>
+            <rect x="910" y="396" width="36" height="12" rx="2" fill="#f5f5f5"/><text x="928" y="405" class="edge-label">WAKE</text>
+            <rect x="600" y="532" width="80" height="12" rx="2" fill="#f5f5f5"/><text x="640" y="541" class="edge-label">RESOLVES I/O</text>
+          </g>
+          <g data-node-id="setup-declare">
+            <rect x="88" y="96" width="240" height="96" rx="6" fill="#f5f5f5"/>
+            <rect x="88" y="96" width="240" height="96" rx="6" fill="#ffffff" stroke="#2d3142"/>
+            <rect x="100" y="104" width="32" height="12" rx="2" fill="#ececec"/><text x="116" y="113" class="tag">01</text>
+            <text x="208" y="140" class="node-name">Declare graph</text>
+            <text x="208" y="162" class="sub">DataflowBuilder + Pipe</text>
+          </g>
+          <g data-node-id="setup-build">
+            <rect x="376" y="96" width="240" height="96" rx="6" fill="#f5f5f5"/>
+            <rect x="376" y="96" width="240" height="96" rx="6" fill="#ffffff" stroke="#2d3142"/>
+            <rect x="388" y="104" width="32" height="12" rx="2" fill="#ececec"/><text x="404" y="113" class="tag">02</text>
+            <text x="496" y="140" class="node-name">Validate + infer stages</text>
+            <text x="496" y="162" class="sub">build() -&gt; LogicalDataflow</text>
+          </g>
+          <g data-node-id="setup-plan">
+            <rect x="664" y="96" width="240" height="96" rx="6" fill="#f5f5f5"/>
+            <rect x="664" y="96" width="240" height="96" rx="6" fill="rgba(191,69,32,0.08)" stroke="#bf4520"/>
+            <rect x="676" y="104" width="32" height="12" rx="2" fill="#f5f5f5"/><text x="692" y="113" class="tag">03</text>
+            <text x="784" y="140" class="node-name">Assign logical workers</text>
+            <text x="784" y="162" class="sub">PhysicalPlan / stage parallelism</text>
+          </g>
+          <g data-node-id="setup-materialize">
+            <rect x="952" y="96" width="240" height="96" rx="6" fill="#f5f5f5"/>
+            <rect x="952" y="96" width="240" height="96" rx="6" fill="#ffffff" stroke="#2d3142"/>
+            <rect x="964" y="104" width="32" height="12" rx="2" fill="#ececec"/><text x="980" y="113" class="tag">04</text>
+            <text x="1072" y="140" class="node-name">Materialize worker instances</text>
+            <text x="1072" y="162" class="sub">typed channels + operator factories</text>
+          </g>
+          <g data-node-id="setup-runtime">
+            <rect x="88" y="352" width="240" height="128" rx="6" fill="#f5f5f5"/>
+            <rect x="88" y="352" width="240" height="128" rx="6" fill="rgba(45,49,66,0.05)" stroke="#4f5d75"/>
+            <rect x="100" y="364" width="64" height="12" rx="2" fill="#f5f5f5"/><text x="132" y="373" class="tag">RUNTIME</text>
+            <text x="208" y="412" class="node-name">RuntimeHandle</text>
+            <text x="208" y="434" class="sub">pool + executor registry</text>
+            <text x="208" y="454" class="sub">cancellation + Tokio handle</text>
+          </g>
+          <g data-node-id="setup-pool">
+            <rect x="376" y="352" width="240" height="128" rx="6" fill="#f5f5f5"/>
+            <rect x="376" y="352" width="240" height="128" rx="6" fill="#ffffff" stroke="#2d3142"/>
+            <rect x="388" y="364" width="40" height="12" rx="2" fill="#ececec"/><text x="408" y="373" class="tag">CPU</text>
+            <text x="496" y="412" class="node-name">Worker pool</text>
+            <text x="496" y="434" class="sub">configured OS threads</text>
+            <text x="496" y="454" class="sub">poll ready ExecutorTask futures</text>
+          </g>
+          <g data-node-id="setup-executors">
+            <rect x="664" y="352" width="240" height="128" rx="6" fill="#f5f5f5"/>
+            <rect x="664" y="352" width="240" height="128" rx="6" fill="rgba(191,69,32,0.08)" stroke="#bf4520"/>
+            <rect x="676" y="364" width="64" height="12" rx="2" fill="#f5f5f5"/><text x="708" y="373" class="tag">LOGICAL</text>
+            <text x="784" y="412" class="node-name">Worker executors xW</text>
+            <text x="784" y="434" class="sub">one DataflowExecutor per worker</text>
+            <text x="784" y="454" class="sub">assigned ops + whole-graph tracker</text>
+          </g>
+          <g data-node-id="setup-tokio">
+            <rect x="952" y="352" width="240" height="128" rx="6" fill="#f5f5f5"/>
+            <rect x="952" y="352" width="240" height="128" rx="6" fill="rgba(45,49,66,0.02)" stroke="#4f5d75" stroke-dasharray="4 3"/>
+            <rect x="964" y="364" width="48" height="12" rx="2" fill="#f5f5f5"/><text x="988" y="373" class="tag">ASYNC</text>
+            <text x="1072" y="412" class="node-name">Tokio I/O</text>
+            <text x="1072" y="434" class="sub">async sources + transport bridges</text>
+            <text x="1072" y="454" class="sub">create or reuse a Tokio runtime</text>
+          </g>
+          <text x="88" y="604" class="callout">A logical worker is not an OS thread.</text>
+          <text x="720" y="604" class="callout">One graph; independent operator instances.</text>
+          <line x1="40" y1="660" x2="1240" y2="660" stroke="rgba(45,49,66,0.12)"/>
+          <line x1="64" y1="684" x2="88" y2="684" stroke="#4f5d75"/><text x="100" y="687" class="legend">build / ownership / polling</text>
+          <line x1="432" y1="684" x2="456" y2="684" stroke="#4f5d75" stroke-dasharray="5 4"/><text x="468" y="687" class="legend">async wake / runtime binding</text>
+          <rect x="856" y="678" width="12" height="12" rx="2" fill="rgba(191,69,32,0.08)" stroke="#bf4520"/><text x="880" y="687" class="legend">worker assignment + execution</text>
+        </svg>
+      </div>
+      <figcaption>Top: graph construction and physical assignment. Bottom: resources that run it. Each worker gets one executor and its own operator state, not a dedicated thread. Tokio wakeups make idle executors runnable again.
+        <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/runtime.rs#L1115-L1255">[runtime resources]</a>
+        <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/runtime.rs#L2235-L2240">[one executor per worker]</a>
+        <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/worker_pool.rs#L428-L466">[pool polling]</a>
+      </figcaption>
+    </figure>
+    <div class="columns">
+      <ol>
+        <li><strong>Choose logical parallelism separately from thread count.</strong> In automatic multi-worker mode, the default stage count is <code>max(input ports + async sources, requested workers, 1)</code>. Explicit stage counts override that default. Stage <code>s</code> runs on workers <code>0..parallelism(s)</code>; total workers are the largest stage count.
+          <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/dataflow/plan.rs#L10-L25">[hosting]</a>
+          <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/dataflow/plan.rs#L61-L88">[parallelism selection]</a>
+        </li>
+        <li><strong>Wire before running.</strong> Materialization creates channels, operator instances, wake handles, and per-worker progress/control wiring before registering the executors on the shared pool.
+          <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/runtime.rs#L2241-L2430">[multi-worker setup]</a>
+          <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/dataflow/executor.rs#L726-L853">[materialization]</a>
+        </li>
+      </ol>
+      <div class="note">
+        <h3>Cluster startup adds an agreement gate</h3>
+        <p>Peers use a common <code>DataflowId</code>, verify compatible graph/plan fingerprints, materialize their local workers, and pass a ready barrier before registering workers and starting async sources. Async hosts use <code>spawn_cluster_async</code>.
+          <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/runtime.rs#L3025-L3050">[handshake]</a>
+          <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/runtime.rs#L3375-L3475">[ready barrier and registration]</a>
+        </p>
+      </div>
+    </div>
+  </section>
+
+  <section id="main-flow" aria-labelledby="flow-heading">
+    <p class="eyebrow">02 / the main execution path</p>
+    <h2 id="flow-heading">Records move forward. Progress proves what can still arrive.</h2>
+    <p class="section-lede">A stage groups operators connected by worker-local pipeline edges. A repartition edge starts another stage, which can have a different worker count. Each worker's executor drives its assigned operators and commits progress changes after activation.
+      <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/dataflow/stage.rs#L1-L14">[stages]</a>
+      <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/dataflow/executor.rs#L2514-L2563">[activation and commit]</a>
+    </p>
+    <figure>
+      <div class="diagram-container">
+        <svg viewBox="0 0 1280 720" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="instancy-walkthrough-flow-title instancy-walkthrough-flow-desc">
+          <title id="instancy-walkthrough-flow-title">The main record and progress paths</title>
+          <desc id="instancy-walkthrough-flow-desc">Timestamped records pass through local operators and an exchange into another stage while each worker's executor commits accounting and receives updated frontiers.</desc>
+          <defs>
+            <marker id="flow-arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/></marker>
+            <marker id="flow-arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#bf4520"/></marker>
+            <marker id="flow-arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#2e5aa8"/></marker>
+          </defs>
+          <rect width="1280" height="720" fill="#f5f5f5"/>
+          <text x="64" y="64" class="boundary">LOGICAL GRAPH / ONE INSTANCE OF EACH OPERATOR SHOWN</text>
+          <text x="64" y="92" class="group">The exchange changes placement, not the meaning of the record.</text>
+          <rect x="64" y="160" width="496" height="208" rx="8" class="zone"/>
+          <rect x="720" y="160" width="496" height="208" rx="8" class="zone"/>
+          <text x="88" y="190" class="group">Stage 0</text>
+          <text x="536" y="190" class="sub" style="text-anchor:end">M source-side workers</text>
+          <text x="744" y="190" class="group">Stage 1</text>
+          <text x="1192" y="190" class="sub" style="text-anchor:end">N destination-side workers</text>
+          <g class="edge" marker-end="url(#flow-arrow)">
+            <line x1="288" y1="272" x2="336" y2="272"/>
+            <line x1="536" y1="272" x2="568" y2="272"/>
+            <line x1="712" y1="272" x2="744" y2="272"/>
+            <line x1="944" y1="272" x2="992" y2="272"/>
+            <path d="M 480 432 H 444 Q 436 432 436 424 V 320" class="passive"/>
+            <path d="M 800 432 H 836 Q 844 432 844 424 V 320" class="passive"/>
+            <line x1="586.6667" y1="472" x2="586.6667" y2="536" class="passive"/>
+            <line x1="693.3333" y1="536" x2="693.3333" y2="472" class="passive"/>
+          </g>
+          <rect x="516" y="496" width="64" height="12" rx="2" fill="#f5f5f5"/><text x="548" y="505" class="edge-label">LEDGERS</text>
+          <rect x="700" y="496" width="64" height="12" rx="2" fill="#f5f5f5"/><text x="732" y="505" class="edge-label">FRONTIERS</text>
+          <g data-node-id="flow-input">
+            <rect x="88" y="224" width="200" height="96" rx="6" fill="#f5f5f5"/>
+            <rect x="88" y="224" width="200" height="96" rx="6" fill="rgba(79,93,117,0.10)" stroke="#5a6580"/>
+            <rect x="100" y="232" width="48" height="12" rx="2" fill="#f5f5f5"/><text x="124" y="241" class="tag">INPUT</text>
+            <text x="188" y="268" class="node-name">Timestamped input</text>
+            <text x="188" y="290" class="sub">source / input()</text>
+          </g>
+          <g data-node-id="flow-transforms">
+            <rect x="336" y="224" width="200" height="96" rx="6" fill="#f5f5f5"/>
+            <rect x="336" y="224" width="200" height="96" rx="6" fill="#ffffff" stroke="#2d3142"/>
+            <rect x="348" y="232" width="48" height="12" rx="2" fill="#ececec"/><text x="372" y="241" class="tag">LOCAL</text>
+            <text x="436" y="268" class="node-name">Local transforms</text>
+            <text x="436" y="290" class="sub">map / filter / unary</text>
+          </g>
+          <g data-node-id="flow-exchange">
+            <rect x="568" y="224" width="144" height="96" rx="6" fill="#f5f5f5"/>
+            <rect x="568" y="224" width="144" height="96" rx="6" fill="rgba(191,69,32,0.08)" stroke="#bf4520"/>
+            <rect x="580" y="232" width="48" height="12" rx="2" fill="#f5f5f5"/><text x="604" y="241" class="tag">EDGE</text>
+            <text x="640" y="268" class="node-name">Exchange</text>
+            <text x="640" y="290" class="sub">repartition</text>
+          </g>
+          <g data-node-id="flow-stateful">
+            <rect x="744" y="224" width="200" height="96" rx="6" fill="#f5f5f5"/>
+            <rect x="744" y="224" width="200" height="96" rx="6" fill="#ffffff" stroke="#2d3142"/>
+            <rect x="756" y="232" width="48" height="12" rx="2" fill="#ececec"/><text x="780" y="241" class="tag">STATE</text>
+            <text x="844" y="268" class="node-name">Keyed computation</text>
+            <text x="844" y="290" class="sub">aggregate / join logic</text>
+          </g>
+          <g data-node-id="flow-output">
+            <rect x="992" y="224" width="200" height="96" rx="6" fill="#f5f5f5"/>
+            <rect x="992" y="224" width="200" height="96" rx="6" fill="rgba(79,93,117,0.10)" stroke="#5a6580"/>
+            <rect x="1004" y="232" width="56" height="12" rx="2" fill="#f5f5f5"/><text x="1032" y="241" class="tag">OUTPUT</text>
+            <text x="1092" y="268" class="node-name">Application output</text>
+            <text x="1092" y="290" class="sub">drain while running</text>
+          </g>
+          <g data-node-id="flow-executor">
+            <rect x="480" y="392" width="320" height="80" rx="6" fill="#f5f5f5"/>
+            <rect x="480" y="392" width="320" height="80" rx="6" fill="#ffffff" stroke="#2d3142"/>
+            <rect x="492" y="400" width="64" height="12" rx="2" fill="#ececec"/><text x="524" y="409" class="tag">WORKER</text>
+            <text x="640" y="436" class="node-name">DataflowExecutor</text>
+            <text x="640" y="456" class="sub">activate assigned operators / commit / decide</text>
+          </g>
+          <g data-node-id="flow-progress">
+            <rect x="480" y="536" width="320" height="80" rx="6" fill="#f5f5f5"/>
+            <rect x="480" y="536" width="320" height="80" rx="6" fill="rgba(45,49,66,0.05)" stroke="#4f5d75"/>
+            <rect x="492" y="544" width="72" height="12" rx="2" fill="#f5f5f5"/><text x="528" y="553" class="tag">PROGRESS</text>
+            <text x="640" y="578" class="node-name">Whole-graph progress view</text>
+            <text x="640" y="598" class="sub">capabilities + in-flight records + peer changes</text>
+          </g>
+          <text x="88" y="472" class="callout">Two paths run together:</text>
+          <text x="88" y="492" class="callout">records move; progress proves time.</text>
+          <text x="888" y="472" class="callout">An idle worker may still receive data.</text>
+          <line x1="40" y1="660" x2="1240" y2="660" stroke="rgba(45,49,66,0.12)"/>
+          <line x1="64" y1="684" x2="88" y2="684" stroke="#4f5d75"/><text x="100" y="687" class="legend">record path</text>
+          <line x1="352" y1="684" x2="376" y2="684" stroke="#4f5d75" stroke-dasharray="5 4"/><text x="388" y="687" class="legend">activation / progress</text>
+          <rect x="752" y="678" width="12" height="12" rx="2" fill="rgba(191,69,32,0.08)" stroke="#bf4520"/><text x="776" y="687" class="legend">worker-placement boundary</text>
+        </svg>
+      </div>
+      <figcaption>The keyed computation is application logic, not something exchange computes for you. The worker box represents each worker's executor; no one executor drives remote workers. Each progress view incorporates the changes from all participating workers.
+        <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/dataflow/channels/pact.rs#L17-L40">[routing semantics]</a>
+        <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/dataflow/plan.rs#L10-L25">[per-worker ownership]</a>
+        <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/dataflow/executor.rs#L2540-L2563">[progress commit]</a>
+      </figcaption>
+    </figure>
+    <div class="columns">
+      <ol>
+        <li><strong>Feed timestamped batches.</strong> External senders enqueue data and frontier updates. A successful async send means enqueued, not yet validated or processed. Close the last sender when that input is finished.
+          <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/dataflow/channel_operators.rs#L965-L1101">[input contract]</a>
+        </li>
+        <li><strong>Activate ready work.</strong> An executor runs bounded sweeps of its operators. It yields when its poll budget is spent, and parks when waiting for input; channel or async wakeups enqueue it again.
+          <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/dataflow/executor.rs#L2660-L2736">[polling and wakeups]</a>
+          <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/executor_task.rs#L1-L29">[task state machine]</a>
+        </li>
+        <li><strong>Commit before deciding.</strong> Produced records add downstream obligations; consumed records remove them; held capabilities preserve the right to produce later. The executor exchanges changes, updates frontiers, and only then evaluates shutdown or success.
+          <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/progress/subgraph.rs#L2930-L3030">[counted progress]</a>
+          <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/dataflow/executor.rs#L2540-L2563">[commit then decide]</a>
+        </li>
+      </ol>
+      <div>
+        <h3>What is a frontier?</h3>
+        <p>A frontier is the set of earliest times that might still arrive. It is an <em>antichain</em>: a set of minimal times that need not be comparable. A notification for time <code>t</code> becomes ready only when no frontier element is less than or equal to <code>t</code>. Equality does not complete that time.
+          <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/progress/frontier.rs#L22-L115">[antichains]</a>
+          <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/progress/notificator.rs#L76-L175">[notification readiness]</a>
+        </p>
+        <p><strong>Example with scalar time:</strong> advancing an input to <code>8</code> promises that its future records have time at least <code>8</code>. Time <code>7</code> is globally complete only after every relevant input, capability, message, and loop can no longer produce at <code>7</code>.
+          <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/dataflow/channel_operators.rs#L1073-L1101">[input frontier]</a>
+          <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/progress/subgraph.rs#L1440-L1479">[outstanding work]</a>
+        </p>
+      </div>
+    </div>
+  </section>
+
+  <section id="operators" aria-labelledby="operators-heading">
+    <p class="eyebrow">03 / operators, not worker infrastructure</p>
+    <h2 id="operators-heading">An operator is typed logic inside a counted I/O shell.</h2>
+    <p class="section-lede">The builder's wired operators are <code>OperatorLogic</code> values inside an <code>OperatorShell</code>. The shell owns counted inputs and outputs. The executor sees only the <code>SchedulableOperator</code> interface: pull input, call logic, push output, and report an activation outcome.
+      <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/dataflow/wired_operators.rs#L1-L15">[wired operator model]</a>
+      <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/dataflow/schedulable.rs#L54-L139">[runtime contract]</a>
+    </p>
+    <figure>
+      <div class="diagram-container">
+        <svg viewBox="0 0 1280 720" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="instancy-walkthrough-operators-title instancy-walkthrough-operators-desc">
+          <title id="instancy-walkthrough-operators-title">Inside a running operator</title>
+          <desc id="instancy-walkthrough-operators-desc">The executor activates typed user logic inside a shell with counted input and output ports, and frontier notifications make deferred-time work ready.</desc>
+          <defs>
+            <marker id="operator-arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/></marker>
+            <marker id="operator-arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#bf4520"/></marker>
+            <marker id="operator-arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#2e5aa8"/></marker>
+          </defs>
+          <rect width="1280" height="720" fill="#f5f5f5"/>
+          <rect x="240" y="176" width="800" height="288" rx="8" class="zone"/>
+          <text x="272" y="204" class="group">OperatorShell</text>
+          <text x="1008" y="204" class="sub" style="text-anchor:end">one instance per hosted operator / worker</text>
+          <g class="edge" marker-end="url(#operator-arrow)">
+            <line x1="208" y1="296" x2="272" y2="296"/>
+            <line x1="472" y1="296" x2="520" y2="296"/>
+            <line x1="760" y1="296" x2="808" y2="296"/>
+            <line x1="1008" y1="296" x2="1072" y2="296"/>
+            <line x1="640" y1="144" x2="640" y2="240" class="passive"/>
+            <line x1="640" y1="528" x2="640" y2="352" class="passive"/>
+          </g>
+          <rect x="648" y="184" width="72" height="12" rx="2" fill="#f5f5f5"/><text x="684" y="193" class="edge-label">ACTIVATE</text>
+          <rect x="648" y="424" width="88" height="12" rx="2" fill="#f5f5f5"/><text x="692" y="433" class="edge-label">TIME READY</text>
+          <g data-node-id="operator-executor">
+            <rect x="520" y="64" width="240" height="80" rx="6" fill="#f5f5f5"/>
+            <rect x="520" y="64" width="240" height="80" rx="6" fill="#ffffff" stroke="#2d3142"/>
+            <rect x="532" y="72" width="40" height="12" rx="2" fill="#ececec"/><text x="552" y="81" class="tag">CPU</text>
+            <text x="640" y="108" class="node-name">DataflowExecutor</text>
+            <text x="640" y="128" class="sub">activate() -&gt; outcome</text>
+          </g>
+          <g data-node-id="operator-upstream">
+            <rect x="64" y="240" width="144" height="112" rx="6" fill="#f5f5f5"/>
+            <rect x="64" y="240" width="144" height="112" rx="6" fill="rgba(45,49,66,0.05)" stroke="#4f5d75"/>
+            <rect x="76" y="248" width="48" height="12" rx="2" fill="#f5f5f5"/><text x="100" y="257" class="tag">QUEUE</text>
+            <text x="136" y="288" class="node-name">Upstream queue</text>
+            <text x="136" y="310" class="sub">(time, batch)</text>
+          </g>
+          <g data-node-id="operator-counted-input">
+            <rect x="272" y="240" width="200" height="112" rx="6" fill="#f5f5f5"/>
+            <rect x="272" y="240" width="200" height="112" rx="6" fill="#ffffff" stroke="#2d3142"/>
+            <rect x="284" y="248" width="40" height="12" rx="2" fill="#ececec"/><text x="304" y="257" class="tag">PORT</text>
+            <text x="372" y="288" class="node-name">Counted input</text>
+            <text x="372" y="310" class="sub">pull + consume</text>
+          </g>
+          <g data-node-id="operator-logic">
+            <rect x="520" y="240" width="240" height="112" rx="6" fill="#f5f5f5"/>
+            <rect x="520" y="240" width="240" height="112" rx="6" fill="rgba(191,69,32,0.08)" stroke="#bf4520"/>
+            <rect x="532" y="248" width="48" height="12" rx="2" fill="#f5f5f5"/><text x="556" y="257" class="tag">LOGIC</text>
+            <text x="640" y="288" class="node-name">Your logic + local state</text>
+            <text x="640" y="310" class="sub">map / unary / binary / notify</text>
+          </g>
+          <g data-node-id="operator-counted-output">
+            <rect x="808" y="240" width="200" height="112" rx="6" fill="#f5f5f5"/>
+            <rect x="808" y="240" width="200" height="112" rx="6" fill="#ffffff" stroke="#2d3142"/>
+            <rect x="820" y="248" width="40" height="12" rx="2" fill="#ececec"/><text x="840" y="257" class="tag">PORT</text>
+            <text x="908" y="288" class="node-name">Counted output</text>
+            <text x="908" y="310" class="sub">produce + hand off</text>
+          </g>
+          <g data-node-id="operator-downstream">
+            <rect x="1072" y="240" width="144" height="112" rx="6" fill="#f5f5f5"/>
+            <rect x="1072" y="240" width="144" height="112" rx="6" fill="rgba(45,49,66,0.05)" stroke="#4f5d75"/>
+            <rect x="1084" y="248" width="48" height="12" rx="2" fill="#f5f5f5"/><text x="1108" y="257" class="tag">QUEUE</text>
+            <text x="1144" y="288" class="node-name">Downstream queue</text>
+            <text x="1144" y="310" class="sub">(time, batch)</text>
+          </g>
+          <g data-node-id="operator-notification">
+            <rect x="520" y="528" width="240" height="80" rx="6" fill="#f5f5f5"/>
+            <rect x="520" y="528" width="240" height="80" rx="6" fill="rgba(45,49,66,0.05)" stroke="#4f5d75"/>
+            <rect x="532" y="536" width="48" height="12" rx="2" fill="#f5f5f5"/><text x="556" y="545" class="tag">TIME</text>
+            <text x="640" y="572" class="node-name">Frontier notification</text>
+            <text x="640" y="592" class="sub">Notificator / NotifyContext</text>
+          </g>
+          <text x="272" y="388" class="boundary">ACTIVATION OUTCOMES</text>
+          <text x="272" y="408" class="legend">MadeProgress / Idle / WaitingForAsync</text>
+          <text x="272" y="428" class="legend">BlockedOnBackpressure / Done</text>
+          <text x="808" y="408" class="legend">Failures return Result::Err</text>
+          <text x="64" y="528" class="callout">Bound each activation.</text>
+          <text x="896" y="528" class="callout">Retry only unsent output.</text>
+          <line x1="40" y1="660" x2="1240" y2="660" stroke="rgba(45,49,66,0.12)"/>
+          <line x1="64" y1="684" x2="88" y2="684" stroke="#4f5d75"/><text x="100" y="687" class="legend">typed record handoff</text>
+          <line x1="416" y1="684" x2="440" y2="684" stroke="#4f5d75" stroke-dasharray="5 4"/><text x="452" y="687" class="legend">activation / notification</text>
+          <rect x="856" y="678" width="12" height="12" rx="2" fill="rgba(191,69,32,0.08)" stroke="#bf4520"/><text x="880" y="687" class="legend">application computation</text>
+        </svg>
+      </div>
+      <figcaption>The shell is not another worker or a Tokio task. It is the operator instance called by the worker's executor. For notifying logic, input frontier updates make requested times ready; the notification context holds capabilities while deferred output is pending.
+        <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/dataflow/wired_operators.rs#L1-L105">[logic inside shells]</a>
+        <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/dataflow/schedulable.rs#L125-L139">[frontier updates]</a>
+        <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/dataflow/operators/handles.rs#L850-L928">[notification capabilities]</a>
+      </figcaption>
+    </figure>
+    <div class="columns">
+      <div>
+        <h3>Simple logic versus stateful logic</h3>
+        <p><code>map</code> changes values; <code>filter</code> keeps selected values. Custom <code>unary</code> and <code>binary</code> logic use typed input/output handles. For a keyed aggregation or join, shuffle first so relevant keys meet, then update worker-local state in the operator.
+          <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/dataflow/dataflow_builder.rs#L1350-L1387">[map and filter]</a>
+          <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/dataflow/wired_operators.rs#L35-L56">[typed user logic]</a>
+          <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/dataflow/channels/pact.rs#L17-L40">[key placement]</a>
+        </p>
+        <p>If logic saves records for output in a later activation, it must preserve the right to emit at that time: retain a capability or request a notification. A capability is a counted permission to produce output; dropping or advancing it changes downstream progress.
+          <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/dataflow/operators/handles.rs#L479-L531">[retained capabilities]</a>
+          <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/dataflow/operators/handles.rs#L703-L759">[deferred output]</a>
+          <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/progress/capability.rs#L41-L133">[capability accounting]</a>
+        </p>
+      </div>
+      <div>
+        <h3>Backpressure is not completion</h3>
+        <p>A full downstream channel causes <code>BlockedOnBackpressure</code>; unsent output remains pending and is retried when capacity is available. Exchange remembers partially delivered batches so retries do not resend the already delivered buckets.
+          <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/dataflow/schedulable.rs#L23-L67">[activation outcomes]</a>
+          <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/dataflow/channels/exchange_channel.rs#L754-L902">[partial-delivery retry]</a>
+        </p>
+        <p>Even <code>Done</code> is an operator's hint, not permission to end the computation. The executor shuts it down only when it has nothing left to hand over and its input frontiers are empty.
+          <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/dataflow/schedulable.rs#L23-L27">[Done is a hint]</a>
+          <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/dataflow/schedulable.rs#L92-L114">[shutdown conditions]</a>
+        </p>
+      </div>
+    </div>
+  </section>
+
+  <section id="shuffling" aria-labelledby="shuffle-heading">
+    <p class="eyebrow">04 / shuffling, step by step</p>
+    <h2 id="shuffle-heading">Choose the logical destination first. Deliver it locally or remotely.</h2>
+    <p class="section-lede"><code>exchange</code> hashes the key you extract. <code>exchange_by_hash</code> uses the <code>u64</code> routing hash you return directly. For both, the destination is that hash modulo the <strong>downstream stage's worker count</strong>, not the number of pool threads or machines.
+      <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/dataflow/dataflow_builder.rs#L3803-L3870">[exchange APIs]</a>
+      <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/dataflow/channels/pact.rs#L46-L96">[key hashing and modulo]</a>
+      <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/runtime.rs#L2292-L2321">[source and target counts]</a>
+    </p>
+    <p class="formula">target_worker = routing_hash(record) % target_worker_count</p>
+    <figure>
+      <div class="diagram-container">
+        <svg viewBox="0 0 1280 720" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="instancy-walkthrough-shuffle-title instancy-walkthrough-shuffle-desc">
+          <title id="instancy-walkthrough-shuffle-title">Local and remote shuffle delivery</title>
+          <desc id="instancy-walkthrough-shuffle-desc">One source partitions example routing hashes between two target workers, sending one bucket through memory and the other through encoded, ordered peer transport.</desc>
+          <defs>
+            <marker id="shuffle-arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/></marker>
+            <marker id="shuffle-arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#bf4520"/></marker>
+            <marker id="shuffle-arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#2e5aa8"/></marker>
+          </defs>
+          <rect width="1280" height="720" fill="#f5f5f5"/>
+          <text x="64" y="64" class="boundary">ILLUSTRATIVE ROUTING HASHES / TWO TARGET WORKERS</text>
+          <text x="64" y="92" class="legend">4 % 2 = 0 / 5 % 2 = 1 / 6 % 2 = 0 / 7 % 2 = 1</text>
+          <rect x="40" y="120" width="736" height="464" rx="8" class="zone"/>
+          <rect x="992" y="120" width="248" height="464" rx="8" class="zone"/>
+          <text x="64" y="148" class="group">Node A</text>
+          <text x="1016" y="148" class="group">Node B</text>
+          <g class="edge" marker-end="url(#shuffle-arrow)">
+            <line x1="264" y1="224" x2="312" y2="224"/>
+            <line x1="552" y1="224" x2="600" y2="224"/>
+            <line x1="432" y1="272" x2="432" y2="432"/>
+            <line x1="1116" y1="272" x2="1116" y2="432"/>
+          </g>
+          <g class="edge remote" marker-end="url(#shuffle-arrow-link)">
+            <line x1="760" y1="224" x2="808" y2="224"/>
+            <line x1="968" y1="224" x2="1016" y2="224"/>
+          </g>
+          <rect x="440" y="344" width="88" height="12" rx="2" fill="#f5f5f5"/><text x="484" y="353" class="edge-label">IN MEMORY</text>
+          <rect x="1124" y="344" width="88" height="12" rx="2" fill="#f5f5f5"/><text x="1168" y="353" class="edge-label">PEER INPUT</text>
+          <g data-node-id="shuffle-source">
+            <rect x="64" y="176" width="200" height="96" rx="6" fill="#f5f5f5"/>
+            <rect x="64" y="176" width="200" height="96" rx="6" fill="#ffffff" stroke="#2d3142"/>
+            <rect x="76" y="184" width="64" height="12" rx="2" fill="#ececec"/><text x="108" y="193" class="tag">PRODUCER</text>
+            <text x="164" y="220" class="node-name">Source worker i</text>
+            <text x="164" y="240" class="sub">hashes 4, 5, 6, 7</text>
+            <text x="164" y="258" class="sub">batch timestamp = t</text>
+          </g>
+          <g data-node-id="shuffle-router">
+            <rect x="312" y="176" width="240" height="96" rx="6" fill="#f5f5f5"/>
+            <rect x="312" y="176" width="240" height="96" rx="6" fill="rgba(191,69,32,0.08)" stroke="#bf4520"/>
+            <rect x="324" y="184" width="72" height="12" rx="2" fill="#f5f5f5"/><text x="360" y="193" class="tag">PER SOURCE</text>
+            <text x="432" y="220" class="node-name">Route + bucket</text>
+            <text x="432" y="240" class="sub">routing hash % 2</text>
+            <text x="432" y="258" class="sub">ExchangePush</text>
+          </g>
+          <g data-node-id="shuffle-encode">
+            <rect x="600" y="176" width="160" height="96" rx="6" fill="#f5f5f5"/>
+            <rect x="600" y="176" width="160" height="96" rx="6" fill="#ffffff" stroke="#2d3142"/>
+            <rect x="612" y="184" width="56" height="12" rx="2" fill="#ececec"/><text x="640" y="193" class="tag">REMOTE</text>
+            <text x="680" y="220" class="node-name">Encode + enqueue</text>
+            <text x="680" y="240" class="sub">NetworkPush</text>
+            <text x="680" y="258" class="sub">codec + frame</text>
+          </g>
+          <g data-node-id="shuffle-lane">
+            <rect x="808" y="176" width="160" height="96" rx="6" fill="#f5f5f5"/>
+            <rect x="808" y="176" width="160" height="96" rx="6" fill="rgba(45,49,66,0.02)" stroke="#4f5d75" stroke-dasharray="4 3"/>
+            <rect x="820" y="184" width="40" height="12" rx="2" fill="#f5f5f5"/><text x="840" y="193" class="tag">I/O</text>
+            <text x="888" y="220" class="node-name">Payload lane</text>
+            <text x="888" y="240" class="sub">data + progress</text>
+            <text x="888" y="258" class="sub">ordered peer I/O</text>
+          </g>
+          <g data-node-id="shuffle-decode">
+            <rect x="1016" y="176" width="200" height="96" rx="6" fill="#f5f5f5"/>
+            <rect x="1016" y="176" width="200" height="96" rx="6" fill="#ffffff" stroke="#2d3142"/>
+            <rect x="1028" y="184" width="64" height="12" rx="2" fill="#ececec"/><text x="1060" y="193" class="tag">RECEIVER</text>
+            <text x="1116" y="220" class="node-name">Decode + demux</text>
+            <text x="1116" y="240" class="sub">NetworkPull / inbound bridge</text>
+            <text x="1116" y="258" class="sub">DataflowId + channel</text>
+          </g>
+          <g data-node-id="shuffle-local-target">
+            <rect x="312" y="432" width="240" height="112" rx="6" fill="#f5f5f5"/>
+            <rect x="312" y="432" width="240" height="112" rx="6" fill="rgba(45,49,66,0.05)" stroke="#4f5d75"/>
+            <rect x="324" y="440" width="48" height="12" rx="2" fill="#f5f5f5"/><text x="348" y="449" class="tag">LOCAL</text>
+            <text x="432" y="480" class="node-name">Target worker 0</text>
+            <text x="432" y="502" class="sub">hashes 4, 6</text>
+            <text x="432" y="522" class="sub">in-memory / no serialization</text>
+          </g>
+          <g data-node-id="shuffle-remote-target">
+            <rect x="1016" y="432" width="200" height="112" rx="6" fill="#f5f5f5"/>
+            <rect x="1016" y="432" width="200" height="112" rx="6" fill="rgba(45,49,66,0.05)" stroke="#4f5d75"/>
+            <rect x="1028" y="440" width="56" height="12" rx="2" fill="#f5f5f5"/><text x="1056" y="449" class="tag">REMOTE</text>
+            <text x="1116" y="480" class="node-name">Target worker 1</text>
+            <text x="1116" y="502" class="sub">hashes 5, 7</text>
+            <text x="1116" y="522" class="sub">wake executor + pull</text>
+          </g>
+          <text x="608" y="464" class="callout">Equal routing hashes meet</text>
+          <text x="608" y="484" class="callout">at the same target worker.</text>
+          <text x="64" y="616" class="callout">Every producer applies the same rule; there is no central shuffle service.</text>
+          <line x1="40" y1="660" x2="1240" y2="660" stroke="rgba(45,49,66,0.12)"/>
+          <line x1="64" y1="684" x2="88" y2="684" stroke="#4f5d75"/><text x="100" y="687" class="legend">typed / local record path</text>
+          <line x1="432" y1="684" x2="456" y2="684" stroke="#2e5aa8"/><text x="468" y="687" class="legend">serialized peer path</text>
+          <rect x="856" y="678" width="12" height="12" rx="2" fill="rgba(191,69,32,0.08)" stroke="#bf4520"/><text x="880" y="687" class="legend">routing decision</text>
+        </svg>
+      </div>
+      <figcaption>Only one of the source-side routers is drawn. Hashes 4, 5, 6, and 7 are illustrative direct routing values, not claimed outputs of the key hasher. Each destination receives its bucket with the original batch timestamp. A shuffle groups records by destination; it is not a sort.
+        <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/dataflow/channels/exchange_channel.rs#L703-L721">[per-record buckets]</a>
+        <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/dataflow/channels/network.rs#L2646-L2810">[local versus remote endpoints]</a>
+        <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/communication/transport_session.rs#L1-L17">[ordered payload lane]</a>
+      </figcaption>
+    </figure>
+    <div class="columns">
+      <ol>
+        <li><strong>Partition each input batch.</strong> Each source worker has an <code>ExchangePush</code>. It evaluates the routing function per record and groups records into reusable per-target buckets. Equal keys, with the same key selector and target count, go to the same worker.
+          <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/dataflow/channels/pact.rs#L63-L96">[key-to-target rule]</a>
+          <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/dataflow/channels/exchange_channel.rs#L703-L721">[bucket construction]</a>
+        </li>
+        <li><strong>Use a channel for each source/target pair.</strong> Local multi-worker exchange builds an <code>M x N</code> matrix of bounded single-producer/single-consumer queues: each producer has <code>N</code> outputs and each receiver has <code>M</code> inputs. Merging their inputs is distributed work, not a central service.
+          <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/dataflow/channels/exchange_channel.rs#L270-L341">[exchange matrix]</a>
+        </li>
+        <li><strong>Resolve placement to delivery.</strong> In a cluster, topology maps worker IDs to nodes. Same-node endpoints use typed bounded queues; remote endpoints use timestamp/data codecs, frame channel IDs, Tokio transport bridges, and a receiver that wakes the target executor. The cross-node path requires the <code>transport</code> feature.
+          <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/dataflow/channels/network.rs#L2646-L2810">[endpoint selection and bridges]</a>
+        </li>
+        <li><strong>Keep progress behind the data it releases.</strong> Dedicated sessions share a FIFO lane for data and progress. Shared transport uses one sequenced, connection-pinned payload lane per dataflow and peer. Control traffic has a separate priority lane.
+          <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/communication/transport_session.rs#L1-L17">[dedicated ordering]</a>
+          <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/communication/shared_transport.rs#L7-L37">[shared ordering]</a>
+        </li>
+      </ol>
+      <div>
+        <h3>Other routing choices</h3>
+        <div class="table-container">
+          <table>
+            <thead><tr><th>Strategy</th><th>Destination rule</th></tr></thead>
+            <tbody>
+              <tr><td>Pipeline</td><td>Keep the record on its worker.</td></tr>
+              <tr><td>Exchange</td><td>Routing hash modulo target worker count.</td></tr>
+              <tr><td>Rebalance</td><td>Round-robin across target workers.</td></tr>
+              <tr><td>Gather</td><td>Send everything to target worker 0.</td></tr>
+              <tr><td>Broadcast</td><td>Copy each record to every target worker; local broadcast restricts this to the process.</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p><a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/dataflow/channels/pact.rs#L17-L40">Source: PartitionStrategy</a></p>
+        <p><strong>Why shuffle before stateful work?</strong> If two producers see the same key, their local states are separate. Routing that key to the same destination makes one downstream operator instance see the relevant records. It still needs application logic to aggregate or join them.
+          <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/dataflow/executor.rs#L812-L853">[independent instances]</a>
+          <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/dataflow/channels/pact.rs#L22-L25">[key co-location]</a>
+        </p>
+      </div>
+    </div>
+  </section>
+
+  <section id="completion" aria-labelledby="completion-heading">
+    <p class="eyebrow">05 / invariants, errors, and boundaries</p>
+    <h2 id="completion-heading">Empty queues do not prove that the computation is finished.</h2>
+    <div class="columns">
+      <div>
+        <h3>What must remain true</h3>
+        <ul>
+          <li><strong>Every possible future output stays accounted for.</strong> Capabilities cover held output rights; in-flight records remain counted at their target ports. Completion requires exact zero outstanding counts across the root and nested scopes, not a cancellation of positive and negative counts at different locations.
+            <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/progress/subgraph.rs#L1440-L1479">[exact-zero accounting]</a>
+            <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/progress/subgraph.rs#L3276-L3390">[scope completion and peer lanes]</a>
+          </li>
+          <li><strong>Nested loops have two time coordinates.</strong> A <code>Product&lt;outer, inner&gt;</code> timestamp distinguishes outer input time from loop iteration. Progress compares both coordinates componentwise: <code>(1, 3)</code> and <code>(2, 2)</code> are incomparable. Rust's lexicographic <code>Ord</code> is not the progress order.
+            <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/order.rs#L51-L85">[Product ordering]</a>
+            <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/progress/subgraph.rs#L4530-L4633">[nested progress propagation]</a>
+          </li>
+          <li><strong>Feedback must advance time.</strong> Enter/leave and feedback connect nested iteration to its parent scope. A non-advancing progress cycle is rejected, and worker-local feedback requires matching worker sets at both ends.
+            <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/dataflow/operators/feedback.rs#L44-L111">[enter and leave]</a>
+            <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/progress/subgraph.rs#L705-L718">[cycle rejection]</a>
+            <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/dataflow/plan.rs#L262-L283">[feedback hosting]</a>
+          </li>
+        </ul>
+      </div>
+      <div>
+        <h3>How the host finishes a run</h3>
+        <p>Close all external input writers and drain bounded outputs while execution is running, rather than waiting for completion before reading them. The last writer closes an input; a blocked downstream output otherwise holds up the producer.
+          <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/dataflow/channel_operators.rs#L965-L1101">[last-writer closure]</a>
+          <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/dataflow/schedulable.rs#L39-L41">[backpressure]</a>
+        </p>
+        <p><strong>Errors are not successful exhaustion.</strong> Operator failures propagate as <code>Result::Err</code>; sibling failure or lost-peer cancellation stops a run rather than performing a graceful drain. A requested drain may finish accepted work, subject to its deadline.
+          <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/dataflow/schedulable.rs#L69-L77">[operator results]</a>
+          <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/dataflow/executor.rs#L2446-L2512">[failure versus drain]</a>
+        </p>
+        <div class="note">
+          <h3>Optional checked cluster completion</h3>
+          <p><code>spawn_cluster_checked_async</code> adds a run-wide native transport byte allowance and unanimous terminal agreement. Local worker completion is not cluster success: required outputs must reach EOF, the caller submits its input/sink verdict, peers provide delivery proofs, and <code>finish(...)</code> awaits agreement and cleanup.
+            <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/runtime/checked_cluster.rs#L324-L433">[checked finish]</a>
+          </p>
+          <p>This is a restricted, opt-in mode, not the promise of every spawn path. It requires dedicated async transport and a supported operator subset; shared transport, sync I/O, async sources, probes, and drain-on-cancel are rejected.
+            <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/runtime/checked_cluster.rs#L1987-L2006">[checked restrictions]</a>
+            <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/dataflow/executor.rs#L674-L694">[supported operators]</a>
+          </p>
+        </div>
+      </div>
+    </div>
+    <h3 style="margin-top:32px">What this architecture does not provide</h3>
+    <p>Shuffling is not sorting or aggregation. Transport failure is not transparent replay: frames on a failed shared connection are not resent, and affected runs fail. Missing pooled connections can be re-established for a subsequent run through the application's connection factory, not used to silently recover the failed run.
+      <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/dataflow/channels/exchange_channel.rs#L703-L721">[routing only]</a>
+      <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/communication/shared_transport.rs#L39-L68">[fail-stop transport]</a>
+    </p>
+    <p>This walkthrough follows the current <code>DataflowBuilder</code>/<code>Pipe</code> runtime path. It deliberately omits an exhaustive API catalog, scheduler policies, metrics internals, and wire formats. Continue with the <a href="execution-model.md">execution model</a>, <a href="operators.md">operator reference</a>, <a href="progress-tracking.md">progress design</a>, or <a href="communication.md">communication design</a> for those details.</p>
+  </section>
+  <footer>
+    <p><a href="README.md">Back to the design overview</a>. Source citations are pinned to commit <code>76eea79ad1fb4e1e0d11abaf2f42d88ebe302054</code>, not a moving branch. Diagrams describe structure and causality, not measured throughput or elapsed time. All example routing values are illustrative.</p>
+    <p>Default Diagram Design light palette. Geist, Geist Mono, and Instrument Serif load from Google Fonts when reachable; system sans, monospace, and serif fallbacks remain available. No scripts or hidden interaction are required.</p>
+  </footer>
+</main>
+</body>
+</html>

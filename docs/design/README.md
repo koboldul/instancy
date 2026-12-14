@@ -4,6 +4,7 @@ This document is the entry point for the instancy design set. It keeps the archi
 
 ## Document Map
 
+- [Visual walkthrough](./instancy-walkthrough.html) — separate diagrams for worker setup, the main data path, operator internals, and local/remote shuffling, with source-linked progress and completion explanations.
 - [Execution model](./execution-model.md) — worker pool, logical workers, scheduling, inputs/outputs, load control, and per-stage parallelism.
 - [Communication layer](./communication.md) — intra-process channels, inter-process connections, pooling, shared connection mode, wire protocol, and dataflow isolation.
 - [Progress tracking](./progress-tracking.md) — reachability, frontier computation, notifications, loops, distributed progress exchange, and quiescence.
