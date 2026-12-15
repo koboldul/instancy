@@ -52,13 +52,6 @@ impl<T: Timestamp> Capability<T> {
         Self { time, reporter }
     }
 
-    pub(crate) fn try_new(time: T, reporter: ProgressReporter<T>) -> Result<Self> {
-        reporter.try_acquire(time.clone())?;
-        #[cfg(any(debug_assertions, feature = "progress-check"))]
-        reporter.check_hold(&time, 1);
-        Ok(Self { time, reporter })
-    }
-
     /// The capability an operator instance holds from the start: one of the
     /// initial capabilities its operator declares, which every progress
     /// tracker seeds from the physical plan (A4). Nothing is reported when
@@ -89,7 +82,7 @@ impl<T: Timestamp> Capability<T> {
                 to: format!("{:?}", new_time),
             }));
         }
-        Self::try_new(new_time.clone(), self.reporter.clone())
+        Ok(Self::new(new_time.clone(), self.reporter.clone()))
     }
 
     /// Like [`delayed`](Self::delayed) but returns `None` instead of an error.
@@ -112,8 +105,7 @@ impl<T: Timestamp> Capability<T> {
             }));
         }
         // Atomic paired update: no intermediate state visible.
-        self.reporter
-            .try_downgrade(self.time.clone(), new_time.clone())?;
+        self.reporter.downgrade(self.time.clone(), new_time.clone());
         #[cfg(any(debug_assertions, feature = "progress-check"))]
         self.reporter.check_hold(new_time, 1);
         self.time = new_time.clone();

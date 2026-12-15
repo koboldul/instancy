@@ -683,16 +683,9 @@
           <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/dataflow/schedulable.rs#L69-L77">[operator results]</a>
           <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/dataflow/executor.rs#L2446-L2512">[failure versus drain]</a>
         </p>
-        <div class="note">
-          <h3>Optional checked cluster completion</h3>
-          <p><code>spawn_cluster_checked_async</code> adds a run-wide native transport byte allowance and unanimous terminal agreement. Local worker completion is not cluster success: required outputs must reach EOF, the caller submits its input/sink verdict, peers provide delivery proofs, and <code>finish(...)</code> awaits agreement and cleanup.
-            <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/runtime/checked_cluster.rs#L324-L433">[checked finish]</a>
-          </p>
-          <p>This is a restricted, opt-in mode, not the promise of every spawn path. It requires dedicated async transport and a supported operator subset; shared transport, sync I/O, async sources, probes, and drain-on-cancel are rejected.
-            <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/runtime/checked_cluster.rs#L1987-L2006">[checked restrictions]</a>
-            <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/dataflow/executor.rs#L674-L694">[supported operators]</a>
-          </p>
-        </div>
+        <p>For cluster runs, <code>join()</code> returns a completion handle that waits for local workers and the cluster shutdown handshake before releasing transport resources.
+          <a class="source" href="https://github.com/koboldul/instancy/blob/76eea79ad1fb4e1e0d11abaf2f42d88ebe302054/instancy/src/runtime.rs#L5424-L5465">[cluster completion]</a>
+        </p>
       </div>
     </div>
     <h3 style="margin-top:32px">What this architecture does not provide</h3>

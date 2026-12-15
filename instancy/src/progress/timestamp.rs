@@ -23,10 +23,6 @@ pub trait Timestamp:
     /// The type of path summary that describes how this timestamp advances.
     type Summary: PathSummary<Self> + Send + Sync + 'static;
 
-    /// Whether `PartialOrder` on this timestamp is a total order (so every
-    /// antichain / frontier has at most one minimal element).
-    const IS_TOTAL_ORDER: bool = false;
-
     /// Returns the smallest possible timestamp value.
     fn minimum() -> Self;
 }
@@ -60,7 +56,6 @@ pub trait PathSummary<T: Timestamp>:
 
 impl Timestamp for () {
     type Summary = ();
-    const IS_TOTAL_ORDER: bool = true;
 
     fn minimum() -> Self {}
 }
@@ -82,7 +77,6 @@ macro_rules! impl_integer_timestamp {
         $(
             impl Timestamp for $t {
                 type Summary = $t;
-                const IS_TOTAL_ORDER: bool = true;
 
                 fn minimum() -> Self {
                     <$t>::MIN

@@ -15,10 +15,6 @@
 
 pub mod channel_operators;
 pub mod channels;
-#[cfg(feature = "transport")]
-mod checked_port;
-#[cfg(feature = "transport")]
-mod checked_producer;
 pub mod context;
 pub(crate) mod control;
 pub mod dataflow_builder;
@@ -41,8 +37,6 @@ pub(crate) mod wired_operators;
 pub use channel_operators::{AsyncInputSender, AsyncOutputReceiver};
 pub use channel_operators::{InputSender, OutputReceiver};
 pub use channels::{ControlSignal, Envelope, PartitionStrategy, Payload};
-#[cfg(feature = "transport")]
-pub use checked_producer::{CheckedNotifyEvent, CheckedNotifyOutput};
 pub use context::SharedContext;
 pub use control::{ControlReceiver, ControlSender, WorkerControl};
 pub use dataflow_builder::{
